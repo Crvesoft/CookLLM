@@ -248,9 +248,9 @@ export interface AppConfig {
   ninferConverterRepo?: string;
   /** 自定义本地 NInfer 转换器目录；缺省为应用数据目录下的 ninfer_converter */
   ninferConverterDir?: string;
-  /** 是否开启实验室功能与左侧「实验室」菜单（默认关闭） */
+  /** 是否开启实验室功能与左侧「实验室」菜单（默认开启） */
   labEnabled?: boolean;
-  /** 左侧菜单栏自定义顺序（不含固定置底的 settings） */
+  /** 左侧菜单栏自定义顺序（支持含 settings 在内的全部菜单项拖动排序） */
   sidebarNavOrder?: Page[];
   /** 左侧菜单栏已隐藏项（仅 explore / playground / logs / lab 允许隐藏；lab 仍以 labEnabled 为准） */
   sidebarHiddenPages?: Page[];
@@ -506,6 +506,10 @@ export interface ActiveDownload {
 }
 
 /* ---------------- GGUF → NInfer 转换 ---------------- */
+
+export type LabFeatureId = "convert";
+export type ConvertSubView = "models" | "history";
+export type AuxMode = "fetch" | "auto" | "local";
 
 export interface NinferConverterStatus {
   installed: boolean;

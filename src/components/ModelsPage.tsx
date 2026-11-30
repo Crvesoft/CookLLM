@@ -127,7 +127,7 @@ export default function ModelsPage(props: Props) {
   return <>
     <div className="models-toolbar">
       <div className="models-toolbar-left">
-        <label className="search-box" title="Ctrl+K 快速聚焦"><Search size={14} /><input ref={searchRef} value={props.query} onChange={(e) => props.onQuery(e.target.value)} placeholder={t("searchPlaceholder")} /><kbd>Ctrl+K</kbd></label>
+        <label className="search-box" title={t("searchShortcutHint")}><Search size={14} /><input ref={searchRef} value={props.query} onChange={(e) => props.onQuery(e.target.value)} placeholder={t("searchPlaceholder")} /><kbd>Ctrl+K</kbd></label>
         {searching ? (
           <span className="models-filter-badge">{t("resultsCount", { count: props.models.length })}</span>
         ) : (

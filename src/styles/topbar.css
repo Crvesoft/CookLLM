@@ -50,6 +50,12 @@
   border: 1px solid rgba(216, 138, 29, .42);
 }
 
+[data-theme="light"] .topbar-beta-pill {
+  color: #b4620a;
+  background: rgba(216, 138, 29, .14);
+  border-color: rgba(216, 138, 29, .34);
+}
+
 .topbar-actions {
   display: flex;
   align-items: center;

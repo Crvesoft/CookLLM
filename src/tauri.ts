@@ -810,3 +810,21 @@ export async function onNinferConvertLog(
   if (!isTauri()) return undefined;
   return listen<NinferConvertLogEvent>("ninfer-convert-log", (e) => handler(e.payload));
 }
+
+/* ==================== 窗口显示与启动计时 ==================== */
+
+/** 首帧绘制完成后显示主窗口 */
+export async function showMainWindow(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("show_main_window");
+}
+
+/** 上报首屏关键时间节点用于性能排查 */
+export async function reportStartupTiming(input: {
+  pageLoadMs: number;
+  splashShownMs: number;
+  reactMountedMs: number;
+}): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("report_startup_timing", input);
+}

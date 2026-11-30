@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  ArrowRight,
   ArrowRightLeft,
   Check,
   ChevronDown,
@@ -15,7 +14,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import {
   pickDirectory,
@@ -24,6 +23,7 @@ import {
   revealInFolder,
 } from "../tauri";
 import type {
+  AuxMode,
   HfModel,
   ModelAsset,
   NinferAuxConfigFetchResult,
@@ -35,8 +35,6 @@ import type {
   NinferConverterStatus,
 } from "../types";
 import { cn, formatBytes, modelTitle } from "../utils";
-
-type AuxMode = "fetch" | "auto" | "local";
 
 function formatCompactCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -170,6 +168,15 @@ export default function ConvertNinferModal({
   const [chatTemplatePath, setChatTemplatePath] = useState("");
   const [recipe, setRecipe] = useState("auto");
   const [showLogs, setShowLogs] = useState(false);
+  const logsRef = useRef<HTMLPreElement | null>(null);
+  const stickToBottomRef = useRef(true);
+
+  useLayoutEffect(() => {
+    if (!showLogs || minimized) return;
+    const el = logsRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [convertLogs, showLogs, minimized]);
 
   useEffect(() => {
     if (converting) {
@@ -268,11 +275,6 @@ export default function ConvertNinferModal({
       !convertResult,
   );
 
-  const showContextualFallback = Boolean(
-    inspection?.hasTokenizerKv &&
-      (auxMode === "local" || (auxMode === "fetch" && Boolean(auxFetchResult?.missingRequired.length))),
-  );
-
   const handleBrowseOutput = async () => {
     const slash = Math.max(outputPath.lastIndexOf("/"), outputPath.lastIndexOf("\\"));
     const dir = slash >= 0 ? outputPath.slice(0, slash) : undefined;
@@ -306,6 +308,7 @@ export default function ConvertNinferModal({
 
   const handleStart = async () => {
     if (!canStart) return;
+    stickToBottomRef.current = true;
     setShowLogs(true);
     await onStartConvert(
       {
@@ -313,7 +316,7 @@ export default function ConvertNinferModal({
         outputPath: outputPath.trim(),
         instanceName: instanceName.trim() || undefined,
         auxDir: effectiveAuxDir || undefined,
-        autoReconstruct: auxMode === "auto" || autoFallback,
+        autoReconstruct: Boolean(inspection?.hasTokenizerKv) && (auxMode === "auto" || autoFallback),
         includeMtp,
         visionPath: visionPath.trim() || undefined,
         dflash2Path: dflash2Path.trim() || undefined,
@@ -557,13 +560,6 @@ export default function ConvertNinferModal({
                     </button>
                   </div>
 
-                  {!auxFetchResult && !auxFetchError && !fetchingAux && (
-                    <div className="convert-step-tip">
-                      <ArrowRight size={13} />
-                      <span>{t("convert.auxPendingHint")}</span>
-                    </div>
-                  )}
-
                   {auxSearchError && <div className="convert-alert">{auxSearchError}</div>}
 
                   {(auxSearchResults.length > 0 || (auxSearchQueried && !searchingAux && !auxSearchError)) && (
@@ -690,12 +686,15 @@ export default function ConvertNinferModal({
                 </>
               )}
 
-              {showContextualFallback && (
-                <label className="convert-check">
+              {auxMode !== "auto" && (
+                <label
+                  className="convert-check"
+                  title={!inspection.hasTokenizerKv ? t("convert.auxAutoNoTok") : undefined}
+                >
                   <input
                     type="checkbox"
-                    checked={autoFallback}
-                    disabled={converting}
+                    checked={Boolean(inspection.hasTokenizerKv && autoFallback)}
+                    disabled={converting || !inspection.hasTokenizerKv}
                     onChange={(e) => setAutoFallback(e.target.checked)}
                   />
                   {t("convert.auxAutoFallback")}
@@ -947,13 +946,29 @@ export default function ConvertNinferModal({
                   <button
                     type="button"
                     className="convert-link-btn"
-                    onClick={() => setShowLogs((v) => !v)}
+                    onClick={() =>
+                      setShowLogs((v) => {
+                        const next = !v;
+                        if (next) stickToBottomRef.current = true;
+                        return next;
+                      })
+                    }
                   >
                     {t("convert.logsToggle", { count: convertLogs.length })}
                     {showLogs ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                   </button>
                   {showLogs && (
-                    <pre className="convert-logs">
+                    <pre
+                      ref={logsRef}
+                      className="convert-logs"
+                      onScroll={(e) => {
+                        if (minimized) return;
+                        const el = e.currentTarget;
+                        if (el.clientHeight <= 0) return;
+                        stickToBottomRef.current =
+                          el.scrollHeight - el.scrollTop - el.clientHeight <= 28;
+                      }}
+                    >
                       {convertLogs.map((l) => l.line).join("\n")}
                     </pre>
                   )}

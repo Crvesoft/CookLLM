@@ -1,9 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowRightLeft, Check, Loader2, Maximize2, X } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DEMO_CONFIG, DEFAULT_PROFILES, DEFAULT_NINFER_PROFILES, migrateConfig, resolvePerfConfig, resolveSidebarNav, uid } from "./data";
 import { setLocale, useI18n } from "./i18n";
-import { checkOrphanServer, exportConfigBackup, getServerStatus, isTauri, loadConfig, onConfigUpdated, onShortcutOpenEngineHub, onLlamaLog, onServerLifecycle, onTrayViewError, onWebUiState, openExternal, pathsExist, pickConfigBackup, pickDirectory, retryWebUi as requestWebUiRetry, saveConfig, setWindowTheme, type ConfigBackupEnvelope, type WebUiStatePayload } from "./tauri";
+import { checkOrphanServer, exportConfigBackup, getServerStatus, isTauri, loadConfig, onConfigUpdated, onShortcutOpenEngineHub, onLlamaLog, onServerLifecycle, onTrayViewError, onWebUiState, openExternal, pathsExist, pickConfigBackup, pickDirectory, reportStartupTiming, retryWebUi as requestWebUiRetry, saveConfig, setWindowTheme, showMainWindow, type ConfigBackupEnvelope, type WebUiStatePayload } from "./tauri";
 import { PAGE_LOG_MODE, type AppConfig, type Page, type ServerStatus, type Theme } from "./types";
 import { EMPTY_STATUS, cn, modelTitle, parseTokPerSec, isKeyboardEventMatchingShortcut, DEFAULT_SHORTCUTS } from "./utils";
 import LogDock from "./components/LogDock";
@@ -22,6 +20,7 @@ import EngineHubModal from "./components/EngineHubModal";
 import EngineModal from "./components/EngineModal";
 import BackupImportModal from "./components/BackupImportModal";
 import ConvertNinferModal from "./components/ConvertNinferModal";
+import ConvertMinimizedBar from "./components/lab/ConvertMinimizedBar";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 import { useDownloads } from "./hooks/useDownloads";
 import { useEngines } from "./hooks/useEngines";
@@ -38,6 +37,7 @@ import { useToast } from "./hooks/useToast";
  * 兜底日志文案随引擎版本变化的场景（如 Ninfer 未输出可匹配的监听行）。
  */
 const READY_LOG_RE = /is listening|listening on/i;
+const LAB_BETA_NOTICE_KEY = "cookllm.lab.betaNoticeSeen";
 
 /** 首帧主题：复用 index.html 启动脚本写入的本地缓存，避免深色配置异步读盘完成前先闪成浅色 */
 function readCachedTheme(): Theme {
@@ -63,6 +63,19 @@ export default function App() {
   const configRef = useRef(config);
   configRef.current = config;
   const [page, setPage] = useState<Page>("models");
+  const [labBetaNoticeVisible, setLabBetaNoticeVisible] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LAB_BETA_NOTICE_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  });
+  const dismissLabBetaNotice = useCallback(() => {
+    setLabBetaNoticeVisible(false);
+    try {
+      localStorage.setItem(LAB_BETA_NOTICE_KEY, "1");
+    } catch {}
+  }, []);
   /** page 镜像：生命周期事件等一次性注册的监听器读取实时页面，避免闭包过期 */
   const pageRef = useRef(page);
   pageRef.current = page;
@@ -272,10 +285,10 @@ export default function App() {
       if (cancelled) return;
       count++;
       if (count >= 2) {
-        invoke("show_main_window").catch(() => {});
+        showMainWindow().catch(() => {});
         const now = Date.now();
         const startup = window.__startup;
-        invoke("report_startup_timing", {
+        reportStartupTiming({
           pageLoadMs: startup?.wall0 ?? now,
           splashShownMs: startup?.domReady || now,
           reactMountedMs: now,
@@ -298,6 +311,27 @@ export default function App() {
   }, [page, zenMode]);
 
   const sidebarNav = useMemo(() => resolveSidebarNav(config), [config]);
+
+  // 实验室提示条仅在首次打开时展示：离开实验室页面或带提示关闭窗口后记为已读
+  const prevPageForNoticeRef = useRef<Page>(page);
+  useEffect(() => {
+    const prev = prevPageForNoticeRef.current;
+    prevPageForNoticeRef.current = page;
+    if (prev === "lab" && page !== "lab" && labBetaNoticeVisible) {
+      dismissLabBetaNotice();
+    }
+  }, [page, labBetaNoticeVisible]);
+
+  useEffect(() => {
+    if (page !== "lab" || !labBetaNoticeVisible) return;
+    const markSeen = () => {
+      try {
+        localStorage.setItem(LAB_BETA_NOTICE_KEY, "1");
+      } catch {}
+    };
+    window.addEventListener("beforeunload", markSeen);
+    return () => window.removeEventListener("beforeunload", markSeen);
+  }, [page, labBetaNoticeVisible]);
 
   // 菜单隐藏或关闭实验室开关时，自动切回「模型仓库」并按需收起转换弹窗
   useEffect(() => {
@@ -463,6 +497,8 @@ export default function App() {
       {page === "lab" && config.labEnabled !== false && (
         <LabPage
           config={config}
+          betaNoticeVisible={labBetaNoticeVisible}
+          onDismissBetaNotice={dismissLabBetaNotice}
           converterStatus={ninferConvert.converterStatus}
           remoteRelease={ninferConvert.remoteRelease}
           checkingRelease={ninferConvert.checkingRelease}
@@ -472,9 +508,6 @@ export default function App() {
           activeTargetModel={ninferConvert.targetModel}
           minimized={ninferConvert.minimized}
           converting={ninferConvert.converting}
-          convertProgress={ninferConvert.convertProgress}
-          convertResult={ninferConvert.convertResult}
-          convertError={ninferConvert.convertError}
           onRefreshConverterStatus={ninferConvert.refreshStatus}
           onCheckRelease={ninferConvert.checkRelease}
           onDownloadBundle={ninferConvert.installBundleFromGithub}
@@ -486,7 +519,6 @@ export default function App() {
           onResetRepo={ninferConvert.resetConverterRepo}
           onOpenConvert={(model) => void ninferConvert.openModal(model)}
           onExpandConvert={ninferConvert.expandModal}
-          onCloseConvert={ninferConvert.closeModal}
           onDeleteHistory={ninferConvert.deleteHistoryItem}
           onClearHistory={ninferConvert.clearHistory}
         />
@@ -494,71 +526,15 @@ export default function App() {
       <SettingsPage visible={page === "settings"} config={config} activeEngine={activeAppEngine} appUpdate={appUpdate} checkingUpdate={appUpdateChecking} onCheckUpdate={checkAppUpdate} onPersist={persist} onLog={appendLog} onOpenEngineHub={() => setEngineHubOpen(true)} onExportBackup={exportBackup} onImportBackup={importBackup} />
     </main>
       {config.labEnabled !== false && ninferConvert.targetModel && ninferConvert.minimized && (
-        <div
-          className={cn(
-            "convert-minimized-bar",
-            ninferConvert.convertResult && "done",
-            ninferConvert.convertError && "err",
-          )}
-        >
-          {ninferConvert.converting && ninferConvert.convertProgress && (
-            <div
-              className="convert-minimized-progress"
-              style={{ width: `${Math.min(100, ninferConvert.convertProgress.percent)}%` }}
-            />
-          )}
-          <div className="convert-minimized-main">
-            <div className="convert-minimized-icon">
-              {ninferConvert.converting ? (
-                <Loader2 size={14} className="spin" />
-              ) : ninferConvert.convertResult ? (
-                <Check size={14} />
-              ) : ninferConvert.convertError ? (
-                <AlertTriangle size={14} />
-              ) : (
-                <ArrowRightLeft size={14} />
-              )}
-            </div>
-            <div className="convert-minimized-text">
-              <strong>
-                {ninferConvert.converting
-                  ? t("convert.minimizedConverting", { model: modelTitle(ninferConvert.targetModel) })
-                  : ninferConvert.convertResult
-                    ? t("convert.minimizedDone", { model: modelTitle(ninferConvert.targetModel) })
-                    : ninferConvert.convertError
-                      ? t("convert.minimizedFailed", { model: modelTitle(ninferConvert.targetModel) })
-                      : t("convert.minimizedReady", { model: modelTitle(ninferConvert.targetModel) })}
-              </strong>
-              <span style={{ fontVariantNumeric: "tabular-nums" }}>
-                {ninferConvert.converting
-                  ? `${ninferConvert.convertProgress?.percent ?? 0}% · ${ninferConvert.convertProgress?.message || t("convert.converting")}`
-                  : ninferConvert.convertResult
-                    ? ninferConvert.convertResult.outputPath
-                    : ninferConvert.convertError || t("convert.minimizeHint")}
-              </span>
-            </div>
-          </div>
-          <div className="convert-minimized-actions">
-            <button
-              type="button"
-              className="secondary-button compact"
-              onClick={ninferConvert.expandModal}
-            >
-              <Maximize2 size={12} />
-              {t("convert.expand")}
-            </button>
-            {!ninferConvert.converting && (
-              <button
-                type="button"
-                className="ghost-icon"
-                aria-label={t("ariaClose")}
-                onClick={ninferConvert.closeModal}
-              >
-                <X size={14} />
-              </button>
-            )}
-          </div>
-        </div>
+        <ConvertMinimizedBar
+          targetModel={ninferConvert.targetModel}
+          converting={ninferConvert.converting}
+          convertProgress={ninferConvert.convertProgress}
+          convertResult={ninferConvert.convertResult}
+          convertError={ninferConvert.convertError}
+          onExpand={ninferConvert.expandModal}
+          onClose={ninferConvert.closeModal}
+        />
       )}
       {/* Dock 日志参与布局（收起=底部状态栏 / 展开=可调高度面板），各页面共用同一份状态，不遮挡内容；仅"日志"整页除外 */}
       {isDockPage && (
@@ -650,7 +626,7 @@ export default function App() {
         onPickFolder={pickDirectory}
       />
     )}
-    {Boolean(config.labEnabled) && ninferConvert.targetModel && (
+    {config.labEnabled !== false && ninferConvert.targetModel && (
       <ConvertNinferModal
         model={ninferConvert.targetModel}
         selectedProfileId={selectedProfiles[ninferConvert.targetModel.id]}

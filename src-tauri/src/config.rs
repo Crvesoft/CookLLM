@@ -366,10 +366,10 @@ pub(crate) struct AppConfig {
     /// 自定义本地 NInfer 转换器目录；缺省为应用数据目录下的 ninfer_converter
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ninfer_converter_dir: Option<String>,
-    /// 是否开启实验室功能与左侧「实验室」菜单（默认关闭）。
+    /// 是否开启实验室功能与左侧「实验室」菜单（默认开启）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lab_enabled: Option<bool>,
-    /// 左侧菜单栏自定义顺序（不含固定置底的 settings）。
+    /// 左侧菜单栏自定义顺序（支持含 settings 在内的全部菜单项拖动排序）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sidebar_nav_order: Option<Vec<String>>,
     /// 左侧菜单栏已隐藏项（仅允许 explore / playground / logs / lab）。

@@ -300,6 +300,8 @@ export function mergeImportedConfig(
         shortcuts: incoming.shortcuts
           ? { ...DEFAULT_SHORTCUTS, ...incoming.shortcuts }
           : current.shortcuts,
+        ninferConverterRepo: incoming.ninferConverterRepo ?? current.ninferConverterRepo,
+        ninferConverterDir: incoming.ninferConverterDir ?? current.ninferConverterDir,
         labEnabled: incoming.labEnabled ?? current.labEnabled,
         sidebarNavOrder: incoming.sidebarNavOrder ?? current.sidebarNavOrder,
         sidebarHiddenPages: incoming.sidebarHiddenPages ?? current.sidebarHiddenPages,
@@ -421,6 +423,12 @@ export function mergeImportedConfig(
     }
     if (incoming.llamacppDir && !current.llamacppDir) {
       mergedConfig.llamacppDir = incoming.llamacppDir;
+    }
+    if (incoming.ninferConverterRepo && !current.ninferConverterRepo) {
+      mergedConfig.ninferConverterRepo = incoming.ninferConverterRepo;
+    }
+    if (incoming.ninferConverterDir && !current.ninferConverterDir) {
+      mergedConfig.ninferConverterDir = incoming.ninferConverterDir;
     }
     if (incoming.theme && !current.theme) {
       mergedConfig.theme = incoming.theme;

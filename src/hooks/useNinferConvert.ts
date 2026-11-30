@@ -84,6 +84,8 @@ export function useNinferConvert({
   const [minimized, setMinimized] = useState(false);
   const cancelRequestedRef = useRef(false);
   const [converterStatus, setConverterStatus] = useState<NinferConverterStatus | null>(null);
+  const converterReadyRef = useRef(false);
+  converterReadyRef.current = Boolean(converterStatus?.ready);
   const [remoteRelease, setRemoteRelease] = useState<NinferConverterRelease | null>(null);
   const [checkingRelease, setCheckingRelease] = useState(false);
   const [downloadingBundle, setDownloadingBundle] = useState(false);
@@ -161,6 +163,15 @@ export function useNinferConvert({
     try {
       const rel = await checkNinferConverterRelease(repo);
       setRemoteRelease(rel);
+      if (!silent) {
+        if (rel.upToDate) {
+          setToast(t("convert.bundleUpToDateToast", { tag: rel.tag }));
+        } else if (converterReadyRef.current) {
+          setToast(t("convert.bundleUpdateToast", { tag: rel.tag }));
+        } else {
+          setToast(t("convert.bundleReleaseFetchedToast", { tag: rel.tag }));
+        }
+      }
       return rel;
     } catch (err) {
       if (!silent) {
@@ -170,7 +181,7 @@ export function useNinferConvert({
     } finally {
       setCheckingRelease(false);
     }
-  }, []);
+  }, [setToast, t]);
 
   const minimizeModal = useCallback(() => {
     setMinimized(true);
@@ -460,9 +471,11 @@ export function useNinferConvert({
         setToast(t("convert.successToast"));
         return result;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setConvertError(msg);
-        if (!cancelRequestedRef.current && msg !== "转换已取消") {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const isCancelled = cancelRequestedRef.current || rawMsg.startsWith("[COOKLLM_CANCELLED]");
+        const cleanMsg = isCancelled ? t("convert.cancelledError") : rawMsg;
+        setConvertError(cleanMsg);
+        if (!isCancelled) {
           await appendHistory({
             id: uid("conv"),
             sourcePath: options.ggufPath,
@@ -472,7 +485,7 @@ export function useNinferConvert({
             includeMtp: options.includeMtp,
             visionPath: options.visionPath,
             recipe: options.recipe || "auto",
-            error: msg,
+            error: cleanMsg,
             durationSec: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
             createdAt: Date.now(),
           });

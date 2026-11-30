@@ -585,21 +585,6 @@
   flex-wrap: wrap;
 }
 
-.convert-step-tip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 2px 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--muted);
-}
-
-.convert-step-tip>svg {
-  flex: none;
-  color: var(--conv-accent);
-}
-
 .convert-aux-feedback {
   display: flex;
   flex-direction: column;
