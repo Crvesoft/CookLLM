@@ -28,6 +28,7 @@ const NINFER_KV_DTYPES = [
   "nvfp4",
   "k8v4",
 ];
+const POLYSTRATA_KV_TYPES = ["f16", "q8_0", "fp8", "int8", "int8k"];
 const NINFER_CUDA_POLICIES = ["default", "mixed", "strict"];
 const NINFER_REASONING_EFFORTS = ["high", "xhigh", "medium", "low", "minimal", "none"];
 
@@ -159,8 +160,10 @@ export default function ProfileEditor({
   const targetEngine = selectedEngine || activeEngine;
 
   const engineType = targetEngine?.engineType || detectEngineType(targetEngine?.path) || (model?.path?.toLowerCase().endsWith(".ninfer") ? "ninfer" : "llamacpp");
-  const isNinfer = engineType === "ninfer" || engineType === "ninfer_kvmem" || Boolean(model?.path?.toLowerCase().endsWith(".ninfer"));
-  const isNinferKvmem = engineType === "ninfer_kvmem" || (isNinfer && Boolean(targetEngine?.path?.toLowerCase().includes("kvmem")));
+  const isPolystrataKvmem = engineType === "polystrata_kvmem";
+  const isPolystrata = engineType === "polystrata" || isPolystrataKvmem;
+  const isNinfer = !isPolystrata && (engineType === "ninfer" || engineType === "ninfer_kvmem" || Boolean(model?.path?.toLowerCase().endsWith(".ninfer")));
+  const isNinferKvmem = !isPolystrata && (engineType === "ninfer_kvmem" || (isNinfer && Boolean(targetEngine?.path?.toLowerCase().includes("kvmem"))));
 
   const activeEngineName = activeEngine?.name;
 
@@ -198,6 +201,15 @@ export default function ProfileEditor({
         mtpDraftPath: cur.mtpDraftPath ?? "",
         specDraftNMax: cur.specDraftNMax && cur.specDraftNMax > 0 ? cur.specDraftNMax : 3,
       }));
+    }
+  };
+
+  const attachExpertProfile = async () => {
+    try {
+      const files = await pickFiles(["txt"]);
+      if (files[0]?.path) update("expertProfilePath", files[0].path);
+    } catch {
+      // 用户取消选择
     }
   };
 
@@ -429,7 +441,37 @@ export default function ProfileEditor({
                 <p>{isNinfer ? t("ed.s2DescNinfer") : t("ed.s2Desc")}</p>
               </div>
             </div>
-            {isNinfer ? (
+            {isPolystrata ? (
+              <div className="form-grid three">
+                <Field label={t("f.contextLength")} hint={isPolystrataKvmem ? "--context" : "--max-context"}>
+                  <input type="number" min="512" step="512" value={draft.contextSize} onChange={number("contextSize")} />
+                </Field>
+                <Field label={t("f.parallelSlots")} hint={isPolystrataKvmem ? "--concurrency" : "--parallel"}>
+                  <input type="number" min="1" max="8" value={draft.parallel} onChange={number("parallel")} />
+                </Field>
+                <Field label={t("f.prefillChunk")} hint={isPolystrataKvmem ? "--prefill" : "--prompt-batch"}>
+                  <input type="number" min="64" step="64" value={draft.prefillChunk ?? 512} onChange={number("prefillChunk")} />
+                </Field>
+                <Field label={t("f.deviceIndex")} hint="--gpu">
+                  <input type="number" min="0" step="1" value={draft.deviceIndex ?? 0} onChange={number("deviceIndex")} />
+                </Field>
+                {isPolystrataKvmem ? (
+                  <Field label={t("f.defaultMaxTokens")} hint="--max-tokens">
+                    <input
+                      type="number"
+                      min="128"
+                      step="256"
+                      value={draft.defaultMaxTokens && draft.defaultMaxTokens > 0 ? draft.defaultMaxTokens : 4096}
+                      onChange={number("defaultMaxTokens")}
+                    />
+                  </Field>
+                ) : (
+                  <Field label={t("f.cpuThreads")} hint="--threads">
+                    <input type="number" min="1" value={draft.threads} onChange={number("threads")} />
+                  </Field>
+                )}
+              </div>
+            ) : isNinfer ? (
               <div className="section-grid-stack">
                 <div className="form-grid four">
                   <Field label={t("f.contextLength")} hint="--max-context">
@@ -501,7 +543,110 @@ export default function ProfileEditor({
                 <p>{isNinfer ? t("ed.s3DescNinfer") : t("ed.s3Desc")}</p>
               </div>
             </div>
-            {isNinfer ? (
+            {isPolystrata ? (
+              <div className="section-grid-stack">
+                <div className="form-grid three">
+                  <Field label={t("f.kvDtype")} hint={isPolystrataKvmem ? "--kv-type" : "--kv"}>
+                    {(() => {
+                      const defaultKv = isPolystrataKvmem ? "f16" : "q8_0";
+                      const currentKv = (draft.kvDtype || defaultKv).toLowerCase();
+                      const normalized = POLYSTRATA_KV_TYPES.includes(currentKv) ? currentKv : defaultKv;
+                      return (
+                        <select value={normalized} onChange={select("kvDtype")}>
+                          {POLYSTRATA_KV_TYPES.map((v) => (
+                            <option key={v} value={v}>
+                              {v}
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()}
+                  </Field>
+                  <Field label={t("f.vramReserveMib")} hint="--vram-reserve-mib">
+                    <input
+                      type="number"
+                      min="0"
+                      step="64"
+                      value={draft.vramReserveMib ?? (isPolystrataKvmem ? 256 : 768)}
+                      onChange={number("vramReserveMib")}
+                    />
+                  </Field>
+                  {isPolystrataKvmem ? (
+                    <>
+                      <Field label={t("f.kvmemBudget")} hint="--budget">
+                        <input type="number" min="1024" step="1024" value={draft.kvmemBudget ?? 16384} onChange={number("kvmemBudget")} />
+                      </Field>
+                      <Field label={t("f.kvmemGenReserve")} hint="--reserve">
+                        <input type="number" min="256" step="256" value={draft.kvmemGenReserve ?? 2048} onChange={number("kvmemGenReserve")} />
+                      </Field>
+                      <Field label={t("f.kvmemHostMib")} hint="--host-mib">
+                        <input type="number" min="1024" step="1024" value={draft.kvmemHostMib ?? 16384} onChange={number("kvmemHostMib")} />
+                      </Field>
+                      <Field label={t("f.kvmemSessions")} hint="--retained-sessions">
+                        <input type="number" min="1" max="16" step="1" value={draft.kvmemSessions ?? 4} onChange={number("kvmemSessions")} />
+                      </Field>
+                    </>
+                  ) : (
+                    <>
+                      <Field label={t("f.ramExpertsMib")} hint="--ram-experts-mib (-1 关 / -2 自动)">
+                        <input
+                          type="number"
+                          min="-2"
+                          step="1"
+                          value={draft.ramExpertsMib ?? -1}
+                          onChange={number("ramExpertsMib")}
+                        />
+                      </Field>
+                      <Field label={t("f.polyCacheBias")} hint="--cache-bias (0 关)">
+                        <input
+                          type="number"
+                          min="0"
+                          max="5"
+                          step="0.1"
+                          value={draft.polyCacheBias ?? 0}
+                          onChange={number("polyCacheBias")}
+                        />
+                      </Field>
+                      <Field label={t("f.polyTailSkip")} hint="--tail-skip (0 关)">
+                        <input
+                          type="number"
+                          min="0"
+                          max="16"
+                          step="1"
+                          value={draft.polyTailSkip ?? 0}
+                          onChange={number("polyTailSkip")}
+                        />
+                      </Field>
+                      <Field label={t("f.polyDeferRank")} hint="--defer-rank (-1 关)">
+                        <input
+                          type="number"
+                          min="-1"
+                          max="16"
+                          step="1"
+                          value={draft.polyDeferRank ?? -1}
+                          onChange={number("polyDeferRank")}
+                        />
+                      </Field>
+                    </>
+                  )}
+                </div>
+                {!isPolystrataKvmem && (
+                  <div className="form-grid">
+                    <Field label={t("f.expertProfilePath")} hint="--expert-profile">
+                      <PickerGroup
+                        value={draft.expertProfilePath ?? ""}
+                        placeholder={t("filePicker.expertProfilePlaceholder")}
+                        browseLabel={t("browse")}
+                        replaceLabel={t("filePicker.replace")}
+                        clearLabel={t("filePicker.clear")}
+                        onPick={attachExpertProfile}
+                        onClear={() => update("expertProfilePath", undefined)}
+                      />
+                    </Field>
+                  </div>
+                )}
+              </div>
+            ) : isNinfer ? (
               <div className="form-grid three">
                 <Field label={t("f.kvDtype")} hint="--kv-dtype" tooltip={t("f.kvDtypeTooltip")}>
                   {(() => {
@@ -897,7 +1042,93 @@ export default function ProfileEditor({
                 <p>{isNinfer ? t("ed.s8DescNinfer") : t("ed.s8Desc")}</p>
               </div>
             </div>
-            {isNinfer ? (
+            {isPolystrata ? (
+              <div className="section-grid-stack">
+                {(() => {
+                  const polySpec: "none" | "mtp" | "draft" =
+                    specMode === "draft" || specMode === "dflash"
+                      ? "draft"
+                      : specMode === "mtp"
+                        ? "mtp"
+                        : "none";
+                  return (
+                    <>
+                      <div className={polySpec !== "none" ? (isPolystrataKvmem ? "form-grid two" : "form-grid three") : "form-grid"}>
+                        <Field label={t("f.specMode")} hint={isPolystrataKvmem ? "--mtp-drafts" : "--draft-model / --no-draft"}>
+                          <select
+                            value={polySpec}
+                            onChange={(e) => {
+                              const next = e.target.value as "none" | "mtp" | "draft";
+                              changeSpecMode(next);
+                              update("specMtp", next !== "none");
+                            }}
+                          >
+                            <option value="none">{t("spec.off")}</option>
+                            <option value="mtp">{t("spec.builtin")}</option>
+                            <option value="draft">{t("spec.external")}</option>
+                          </select>
+                        </Field>
+                        {isPolystrataKvmem && polySpec !== "none" && (
+                          <Field label={t("f.draftTokens")} hint="--mtp-drafts (1-3)">
+                            <input
+                              type="number"
+                              min="1"
+                              max="3"
+                              step="1"
+                              value={Math.min(3, Math.max(1, draft.draftTokens ?? 2))}
+                              onChange={number("draftTokens")}
+                            />
+                          </Field>
+                        )}
+                        {!isPolystrataKvmem && polySpec !== "none" && (
+                          <>
+                            <Field label={t("f.polyWindow")} hint="--window (默认 8)">
+                              <input
+                                type="number"
+                                min="1"
+                                max="32"
+                                step="1"
+                                value={Math.min(32, Math.max(1, draft.draftTokens ?? 8))}
+                                onChange={number("draftTokens")}
+                              />
+                            </Field>
+                            <Field label={t("f.polyLookup")} hint="--lookup (默认 3, 0 关)">
+                              <input
+                                type="number"
+                                min="0"
+                                max="32"
+                                step="1"
+                                value={Math.min(32, Math.max(0, draft.ngramDraftTokens ?? 3))}
+                                onChange={number("ngramDraftTokens")}
+                              />
+                            </Field>
+                          </>
+                        )}
+                      </div>
+                      {polySpec === "draft" && (
+                        <div className="form-grid">
+                          <Field label={t("f.draftModelPath")} hint="--draft-model">
+                            <PickerGroup
+                              value={draft.mtpDraftPath ?? ""}
+                              placeholder={t("filePicker.externalPlaceholder")}
+                              browseLabel={t("browse")}
+                              replaceLabel={t("filePicker.replace")}
+                              clearLabel={t("filePicker.clear")}
+                              onPick={attachMtpDraft}
+                              onClear={() => {
+                                update("mtpDraftPath", undefined);
+                                setMtpDraftError(null);
+                              }}
+                            />
+                            {mtpDraftError && <p className="import-error">{mtpDraftError}</p>}
+                          </Field>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            ) : isNinfer ? (
               <div className="section-grid-stack">
                 <div className="form-grid two">
                   <Field label={t("f.specMtp")} hint={ninferSpecHint}>
@@ -1066,7 +1297,34 @@ export default function ProfileEditor({
                     mtpDraftPath: draft.mtpDraftPath?.trim() || undefined,
                     reasoningBudget: sanitizedBudget,
                     noMmprojOffload: Boolean(draft.noMmprojOffload),
-                    ...(isNinfer
+                    ...(isPolystrata
+                      ? {
+                        kvDtype: POLYSTRATA_KV_TYPES.includes((draft.kvDtype || "").toLowerCase()) ? (draft.kvDtype || (isPolystrataKvmem ? "f16" : "q8_0")).toLowerCase() : (isPolystrataKvmem ? "f16" : "q8_0"),
+                        prefillChunk: draft.prefillChunk ?? 512,
+                        deviceIndex: draft.deviceIndex ?? 0,
+                        vramReserveMib: typeof draft.vramReserveMib === "number" && Number.isFinite(draft.vramReserveMib) ? Math.max(0, Math.trunc(draft.vramReserveMib)) : (isPolystrataKvmem ? 256 : 768),
+                        ramExpertsMib: typeof draft.ramExpertsMib === "number" && Number.isFinite(draft.ramExpertsMib) ? Math.max(-2, Math.trunc(draft.ramExpertsMib)) : -1,
+                        expertProfilePath: draft.expertProfilePath?.trim() || undefined,
+                        polyCacheBias: typeof draft.polyCacheBias === "number" && Number.isFinite(draft.polyCacheBias) ? Math.max(0, draft.polyCacheBias) : 0,
+                        polyTailSkip: typeof draft.polyTailSkip === "number" && Number.isFinite(draft.polyTailSkip) ? Math.max(0, Math.trunc(draft.polyTailSkip)) : 0,
+                        polyDeferRank: typeof draft.polyDeferRank === "number" && Number.isFinite(draft.polyDeferRank) ? Math.max(-1, Math.trunc(draft.polyDeferRank)) : -1,
+                        kvmemBudget: draft.kvmemBudget ?? 16384,
+                        kvmemGenReserve: draft.kvmemGenReserve ?? 2048,
+                        kvmemHostMib: draft.kvmemHostMib ?? 16384,
+                        kvmemSessions: Math.min(16, Math.max(1, Math.trunc(draft.kvmemSessions ?? 4))),
+                        specType: specMode === "draft" || specMode === "dflash" ? "draft" : specMode === "mtp" ? "mtp" : "none",
+                        specMtp: specMode !== "none",
+                        mtp: specMode === "mtp",
+                        draftTokens: isPolystrataKvmem
+                          ? Math.min(3, Math.max(1, Math.trunc(draft.draftTokens ?? 2)))
+                          : Math.min(32, Math.max(1, Math.trunc(draft.draftTokens ?? 8))),
+                        ngramDraftTokens: isPolystrataKvmem
+                          ? undefined
+                          : Math.min(32, Math.max(0, Math.trunc(draft.ngramDraftTokens ?? 3))),
+                        defaultMaxTokens: draft.defaultMaxTokens && draft.defaultMaxTokens > 0 ? Math.trunc(draft.defaultMaxTokens) : 4096,
+                        preserveThinking: draft.preserveThinking ?? true,
+                      }
+                      : isNinfer
                       ? {
                         kvDtype: draft.kvDtype || "k8v4",
                         prefillChunk: draft.prefillChunk ?? 512,

@@ -854,6 +854,107 @@ fn model_download_dest(root: &Path, repo: &str, file: &str) -> Result<PathBuf, S
 struct DownloadTaskControl {
     cancel: AtomicBool,
     pause: AtomicBool,
+    dest_path: Mutex<Option<PathBuf>>,
+}
+
+impl DownloadTaskControl {
+    fn set_dest(&self, dest: &Path) {
+        if let Ok(mut guard) = self.dest_path.lock() {
+            *guard = Some(dest.to_path_buf());
+        }
+    }
+}
+
+pub(crate) fn staging_part_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let resolved = if path.exists() {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        parent
+            .canonicalize()
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let raw = resolved.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        raw.trim_start_matches("\\\\?\\").replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw.into_owned()
+    }
+}
+
+fn same_split_group(a: &Path, b: &Path) -> bool {
+    let (Some(pa), Some(pb), Some(fa), Some(fb)) = (
+        a.parent(),
+        b.parent(),
+        a.file_name().and_then(|s| s.to_str()),
+        b.file_name().and_then(|s| s.to_str()),
+    ) else {
+        return false;
+    };
+    if normalize_path_key(pa) != normalize_path_key(pb) {
+        return false;
+    }
+    let Some((pref_a, _, total_a)) = crate::parse_split_filename(fa) else {
+        return false;
+    };
+    let Some((pref_b, _, total_b)) = crate::parse_split_filename(fb) else {
+        return false;
+    };
+    total_a == total_b && pref_a.eq_ignore_ascii_case(&pref_b)
+}
+
+/// 检查目标文件（及其同组 GGUF 分卷）是否存在未完成的 `.part` 缓存文件。
+pub(crate) fn has_incomplete_part_for_path(path: &Path) -> bool {
+    if staging_part_path(path).is_file() || path.with_extension("part").is_file() {
+        return true;
+    }
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some((target_prefix, _, target_total)) = crate::parse_split_filename(fname) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if !candidate.is_file() {
+            continue;
+        }
+        let Some(cname) = candidate.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if cname.len() <= 5 || !cname[cname.len() - 5..].eq_ignore_ascii_case(".part") {
+            continue;
+        }
+        let stripped = &cname[..cname.len() - 5];
+        let parsed = crate::parse_split_filename(stripped).or_else(|| {
+            // 兼容旧版 <stem>.part（替换了 .gguf 后缀）
+            let fallback = format!("{stripped}.gguf");
+            crate::parse_split_filename(&fallback)
+        });
+        if let Some((pref, _, total)) = parsed {
+            if total == target_total && pref.eq_ignore_ascii_case(&target_prefix) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 下载任务注册表：taskId -> 任务控制器。
@@ -901,6 +1002,23 @@ impl DownloadRegistry {
         if let Ok(mut guard) = self.0.lock() {
             guard.remove(task_id);
         }
+    }
+
+    /// 判断目标路径（或其所属 GGUF 分卷组）当前是否仍有活跃下载任务。
+    pub(crate) fn is_downloading_path(&self, path: &Path) -> bool {
+        let target_key = normalize_path_key(path);
+        let Ok(guard) = self.0.lock() else {
+            return false;
+        };
+        guard.values().any(|ctrl| {
+            let Ok(dest_guard) = ctrl.dest_path.lock() else {
+                return false;
+            };
+            let Some(ref active_dest) = *dest_guard else {
+                return false;
+            };
+            normalize_path_key(active_dest) == target_key || same_split_group(active_dest, path)
+        })
     }
 }
 
@@ -972,6 +1090,33 @@ mod download_error_tests {
         let unknown = DownloadCommandError::from_message("网络中断".into());
         assert_eq!(unknown.code, "download_failed");
         assert_eq!(unknown.message, "网络中断");
+    }
+
+    #[test]
+    fn registry_detects_active_split_group_and_content_range() {
+        use super::{parse_content_range_total, staging_part_path, DownloadRegistry};
+        let dir = std::env::temp_dir().join(format!("cookllm-dl-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = dir.join("Qwen4-00001-of-00002.gguf");
+        let p2 = dir.join("Qwen4-00002-of-00002.gguf");
+        let other = dir.join("Other-00001-of-00002.gguf");
+        assert_eq!(staging_part_path(&p1), dir.join("Qwen4-00001-of-00002.gguf.part"));
+
+        let reg = DownloadRegistry::default();
+        let ctrl = reg.register("t1");
+        ctrl.set_dest(&p1);
+        assert!(reg.is_downloading_path(&p1));
+        assert!(reg.is_downloading_path(&p2));
+        assert!(!reg.is_downloading_path(&other));
+
+        reg.unregister_if_current("t1", &ctrl);
+        assert!(!reg.is_downloading_path(&p2));
+
+        assert_eq!(parse_content_range_total("bytes 100-199/1024"), Some(1024));
+        assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1412,9 +1557,31 @@ pub(crate) async fn ms_avatar(app: AppHandle, author: String) -> Result<Option<S
     Ok(data_uri)
 }
 
+fn is_gguf_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false)
+}
+
+fn parse_content_range_total(header_value: &str) -> Option<u64> {
+    let total_str = header_value.trim().rsplit('/').next()?.trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+fn promote_part_to_dest(part_path: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|error| format!("替换旧模型文件失败：{}", error))?;
+    }
+    fs::rename(part_path, dest).map_err(|error| format!("保存完整模型文件失败：{}", error))
+}
+
 /// HF / 直链下载共用的传输核心：带鉴权发起请求 → 状态检查（gated 错误协议）→
-/// （可选）Range 断点续传 → 流式落盘（200ms 节流进度 + 速度平滑 + 每任务独立的取消/暂停处理）。
-/// allow_resume：HF 仓库下载启用「文件已存在直接返回」与 Range 续传；直链下载行为保持原样（false）。
+/// 写入 `.part` 临时文件 +（可选）Range 断点续传 → 校验总字节与 GGUF 完整性后才转正为最终文件。
+/// 下载期间绝不生成半截最终 `.gguf` 文件，避免被分卷探测或启动逻辑误判为已就绪。
 #[allow(clippy::too_many_arguments)]
 fn hf_transfer_loop(
     app: &AppHandle,
@@ -1430,6 +1597,9 @@ fn hf_transfer_loop(
     allow_resume: bool,
 ) -> Result<u64, String> {
     use std::io::{Read as _, Write as _};
+    let part_path = staging_part_path(dest);
+    let legacy_part = dest.with_extension("part");
+
     let mut request = net_client.get(url).timeout(std::time::Duration::from_secs(3600));
     if !hf_token.is_empty() && is_hf_url(url) {
         request = request.bearer_auth(hf_token);
@@ -1449,20 +1619,48 @@ fn hf_transfer_loop(
         return Err(format!("下载失败：HTTP {}", code));
     }
     let mut full_total: u64 = response.content_length().unwrap_or(0);
-    // 已完整下载过：直接返回，不重复走网络（仅断点续传路径启用）
-    if allow_resume && dest.exists() && full_total > 0 {
+    let is_gguf = is_gguf_file_path(dest);
+
+    if allow_resume && dest.exists() {
         let existing_len = fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
-        if existing_len >= full_total {
-            emit_model_progress(app, task_id, repo_label, file_label, "done", 100, existing_len, full_total, 0, "文件已存在");
-            return Ok(existing_len);
+        if full_total > 0 && existing_len == full_total {
+            if !is_gguf || crate::verify_gguf_file_complete(dest).is_ok() {
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&legacy_part);
+                emit_model_progress(app, task_id, repo_label, file_label, "done", 100, existing_len, full_total, 0, "文件已存在");
+                return Ok(existing_len);
+            }
+            // 与远端大小一致但 GGUF 结构已损坏：清理后重新下载
+            let _ = fs::remove_file(dest);
+        } else if full_total > 0 && existing_len > 0 && existing_len < full_total && !part_path.exists() {
+            // 兼容旧版中断遗留的半截最终文件：迁移回 .part 继续断点续传，不再保留伪装的完整 .gguf
+            let _ = fs::rename(dest, &part_path);
         }
     }
 
-    // 断点续传：目标已存在则携带 Range 续传；服务器忽略 Range（返回 200）时从头覆盖
-    let mut downloaded: u64 = 0;
-    if allow_resume && dest.exists() {
-        downloaded = fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
+    if allow_resume && !part_path.exists() && legacy_part.exists() {
+        let _ = fs::rename(&legacy_part, &part_path);
     }
+
+    // 断点续传：仅从 .part 临时文件恢复；若已完整下载但上次尚未转正，直接校验转正
+    let mut downloaded: u64 = 0;
+    if allow_resume && part_path.exists() {
+        let part_len = fs::metadata(&part_path).map(|meta| meta.len()).unwrap_or(0);
+        if full_total > 0 && part_len == full_total {
+            if !is_gguf || crate::verify_gguf_file_complete(&part_path).is_ok() {
+                promote_part_to_dest(&part_path, dest)?;
+                let _ = fs::remove_file(&legacy_part);
+                emit_model_progress(app, task_id, repo_label, file_label, "done", 100, part_len, full_total, 0, "下载完成");
+                return Ok(part_len);
+            }
+            let _ = fs::remove_file(&part_path);
+        } else if full_total > 0 && part_len > full_total {
+            let _ = fs::remove_file(&part_path);
+        } else {
+            downloaded = part_len;
+        }
+    }
+
     let mut file_handle: fs::File;
     if downloaded > 0 {
         let range = format!("bytes={}-", downloaded);
@@ -1471,21 +1669,41 @@ fn hf_transfer_loop(
             ranged_request = ranged_request.bearer_auth(hf_token);
         }
         let ranged = ranged_request.send().map_err(|error| format!("下载失败：{}", error))?;
-        if ranged.status().as_u16() == 206 {
-            response = ranged;
-            file_handle = fs::OpenOptions::new().append(true).create(true).open(dest).map_err(|error| format!("打开下载文件失败：{}", error))?;
+        let status_code = ranged.status().as_u16();
+        if status_code == 206 {
+            if let Some(cr) = ranged.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+                if let Some(total_from_range) = parse_content_range_total(cr) {
+                    if full_total == 0 {
+                        full_total = total_from_range;
+                    } else if total_from_range != full_total {
+                        // 远端文件大小发生变化：重置为从头下载，避免拼接出损坏文件
+                        downloaded = 0;
+                        full_total = total_from_range;
+                    }
+                }
+            }
+            if downloaded > 0 {
+                response = ranged;
+                file_handle = fs::OpenOptions::new().append(true).create(true).open(&part_path).map_err(|error| format!("打开下载缓存文件失败：{}", error))?;
+            } else {
+                file_handle = fs::File::create(&part_path).map_err(|error| format!("创建下载缓存文件失败：{}", error))?;
+            }
         } else if ranged.status().is_success() {
             response = ranged;
             downloaded = 0;
             if let Some(total) = response.content_length() {
                 full_total = total;
             }
-            file_handle = fs::File::create(dest).map_err(|error| format!("创建下载文件失败：{}", error))?;
+            file_handle = fs::File::create(&part_path).map_err(|error| format!("创建下载缓存文件失败：{}", error))?;
+        } else if status_code == 416 {
+            // Range 越界：沿用初始 200 响应从头覆盖重下
+            downloaded = 0;
+            file_handle = fs::File::create(&part_path).map_err(|error| format!("创建下载缓存文件失败：{}", error))?;
         } else {
             return Err(format!("下载失败：HTTP {}", ranged.status()));
         }
     } else {
-        file_handle = fs::File::create(dest).map_err(|error| format!("创建下载文件失败：{}", error))?;
+        file_handle = fs::File::create(&part_path).map_err(|error| format!("创建下载缓存文件失败：{}", error))?;
     }
 
     let mut buffer = [0u8; 128 * 1024];
@@ -1503,23 +1721,27 @@ fn hf_transfer_loop(
         }
         if task.cancel.load(Ordering::Relaxed) {
             drop(file_handle);
-            let _ = fs::remove_file(dest);
-            let _ = fs::remove_file(dest.with_extension("part"));
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&legacy_part);
             emit_model_progress(app, task_id, repo_label, file_label, "cancelled", 0, 0, 0, 0, "下载已取消");
             return Err("下载已取消".into());
         }
         if task.pause.load(Ordering::Relaxed) {
-            // 暂停：保留 .part 断点文件（前端「继续」时按 Range 续传），清掉暂停标志
+            // 暂停：数据本来就在 .part 临时文件，刷盘后直接关闭句柄即可
             task.pause.store(false, Ordering::Relaxed);
             file_handle.flush().ok();
             drop(file_handle);
-            let part = dest.with_extension("part");
-            let _ = fs::remove_file(&part);
-            let _ = fs::rename(dest, &part);
             emit_model_progress(app, task_id, repo_label, file_label, "paused", 0, downloaded, full_total, 0, "已暂停，剩余部分保留在 .part 断点文件");
             return Err("下载已暂停".into());
         }
-        let count = response.read(&mut buffer).map_err(|error| format!("下载中断：{}", error))?;
+        let count = match response.read(&mut buffer) {
+            Ok(n) => n,
+            Err(error) => {
+                file_handle.flush().ok();
+                drop(file_handle);
+                return Err(format!("下载中断：{}", error));
+            }
+        };
         if count == 0 {
             break;
         }
@@ -1541,6 +1763,25 @@ fn hf_transfer_loop(
         }
     }
     file_handle.flush().map_err(|error| error.to_string())?;
+    drop(file_handle);
+
+    if full_total > 0 && downloaded != full_total {
+        if downloaded > full_total {
+            let _ = fs::remove_file(&part_path);
+        }
+        return Err(format!(
+            "下载未完成（已接收 {} / {} 字节），请点击重试继续断点续传",
+            downloaded, full_total
+        ));
+    }
+    if is_gguf {
+        if let Err(err) = crate::verify_gguf_file_complete(&part_path) {
+            return Err(format!("{}（暂未写入模型目录，请点击重试继续或重新下载）", err));
+        }
+    }
+
+    promote_part_to_dest(&part_path, dest)?;
+    let _ = fs::remove_file(&legacy_part);
     emit_model_progress(app, task_id, repo_label, file_label, "done", 100, downloaded, full_total, 0, "下载完成");
     Ok(downloaded)
 }
@@ -1564,11 +1805,7 @@ pub(crate) async fn hf_download(app: AppHandle, state: State<'_, DownloadRegistr
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("创建下载目录失败：{}", error))?;
         }
-        // 恢复上次暂停留下的 .part 断点文件（暂停时 dest 被改名 dest.part，先改回以便断点续传）
-        let part_path = dest.with_extension("part");
-        if !dest.exists() && part_path.exists() {
-            let _ = fs::rename(&part_path, &dest);
-        }
+        task.set_dest(&dest);
         let url = format!("{}/{}/resolve/main/{}", HF_DL_BASE, hf_repo_id(&repo), file);
         emit_model_progress(&app, &closure_task_id, &repo, &file, "download", 0, 0, 0, 0, "开始下载");
         // 多通道兜底：配置代理 → 直连 → 本机代理端口 → hf-mirror 镜像（浏览器常走 TUN / 软路由透明代理）
@@ -1607,11 +1844,7 @@ pub(crate) async fn ms_download(app: AppHandle, state: State<'_, DownloadRegistr
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("创建下载目录失败：{}", error))?;
         }
-        // 恢复上次暂停留下的 .part 断点文件
-        let part_path = dest.with_extension("part");
-        if !dest.exists() && part_path.exists() {
-            let _ = fs::rename(&part_path, &dest);
-        }
+        task.set_dest(&dest);
         let url = format!("{}/api/v1/models/{}/repo?Revision=master&FilePath={}", MS_DL_BASE, hf_repo_id(&repo), file);
         emit_model_progress(&app, &closure_task_id, &repo, &file, "download", 0, 0, 0, 0, "开始下载");
         // 多通道兜底：直连 → 配置网络 → 本地代理
@@ -1654,11 +1887,7 @@ pub(crate) async fn hf_download_url(app: AppHandle, state: State<'_, DownloadReg
             .collect();
         let file_name = if file_name.to_lowercase().ends_with(".gguf") { file_name } else { format!("{}.gguf", file_name) };
         let dest = root.join(&file_name);
-        // 恢复上次暂停留下的 .part 断点文件
-        let part_path = dest.with_extension("part");
-        if !dest.exists() && part_path.exists() {
-            let _ = fs::rename(&part_path, &dest);
-        }
+        task.set_dest(&dest);
         let repo_id = "direct-url";
         emit_model_progress(&app, &closure_task_id, repo_id, &file_name, "download", 0, 0, 0, 0, "开始下载");
         // 多通道兜底：配置代理 → 直连 → 本机代理端口 → hf-mirror 镜像

@@ -375,6 +375,10 @@ export default function App() {
     if (!activeProfile) return false;
     if (status.engineType === "ninfer_kvmem") return activeProfile.specMtp ?? true;
     if (status.engineType === "ninfer") return activeProfile.specMtp ?? activeProfile.mtp;
+    if (status.engineType === "polystrata" || status.engineType === "polystrata_kvmem") {
+      if (activeProfile.specType) return activeProfile.specType !== "none";
+      return activeProfile.mtp || Boolean(activeProfile.mtpDraftPath?.trim());
+    }
     if (activeProfile.specType) {
       return activeProfile.specType !== "none";
     }

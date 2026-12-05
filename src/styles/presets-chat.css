@@ -216,6 +216,7 @@
 
 .playground-layout {
   display: flex;
+  min-width: 0;
   height: 100%
 }
 
@@ -223,6 +224,7 @@
    深色 neutral-925 #0d0d0d，浅色 neutral-25 #fbfbfb（见 components.css） */
 .chat-panel {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -235,11 +237,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 8px 14px;
   background: #0d0d0d;
 }
 
 .playground-actions {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px
@@ -254,6 +258,21 @@
 
 .chat-header>div {
   font-size: 15px
+}
+
+.chat-header>div:first-child {
+  min-width: 0;
+}
+
+.chat-header>div:first-child svg {
+  flex: none;
+}
+
+.chat-header>div:first-child span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .messages-empty {

@@ -1,7 +1,8 @@
 /* 可伸缩侧边菜单：宽度由 --sidebar-w 驱动，收起态为 64px 图标轨；收放平滑过渡 */
 .app-shell {
   display: grid;
-  grid-template-columns: var(--sidebar-w, 250px) 1fr;
+  grid-template-columns: var(--sidebar-w, 250px) minmax(0, 1fr);
+  width: 100%;
   height: 100vh;
   background: var(--bg);
   transition: grid-template-columns .18s ease;
@@ -13,7 +14,7 @@
 
 .app-shell.zen-mode {
   --sidebar-w: 0px;
-  grid-template-columns: 0px 1fr;
+  grid-template-columns: 0px minmax(0, 1fr);
 }
 
 .app-shell.zen-mode .sidebar {

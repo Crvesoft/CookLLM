@@ -1,11 +1,16 @@
 import { Check, Loader2, Star, X } from "lucide-react";
 import { useI18n } from "../../i18n";
+import type { GpuVramStatus, HardwareInfo } from "../../tauri";
 import type { HfFile, ModelDownloadProgress } from "../../types";
 import { cn, fileName, formatBytes, humanSpeed } from "../../utils";
-import { quantBadge, vramTag } from "./modelUtils";
+import { quantBadge } from "./modelUtils";
+import { assessExploreFileVram } from "./vramFit";
 
 interface FileRowProps {
   file: HfFile;
+  allFiles?: HfFile[] | null;
+  hardware?: HardwareInfo | null;
+  vramStatus?: GpuVramStatus | null;
   progress?: ModelDownloadProgress;
   disabled: boolean;
   queued: boolean;
@@ -46,12 +51,13 @@ function fileFormatBadge(name: string, t: ReturnType<typeof useI18n>["t"]) {
   };
 }
 
-export default function FileRow({ file, progress, disabled, queued, preferred, onDownload, onCancel }: FileRowProps) {
+export default function FileRow({ file, allFiles, hardware, vramStatus, progress, disabled, queued, preferred, onDownload, onCancel }: FileRowProps) {
   const { t } = useI18n();
   const active = progress !== undefined && progress.phase !== "paused" && progress.phase !== "cancelled" && progress.phase !== "error";
   const quant = quantBadge(file.name);
   const speed = active ? humanSpeed(progress.speedBps) : "";
   const fmt = fileFormatBadge(file.name, t);
+  const vram = assessExploreFileVram(file, allFiles, hardware, vramStatus, t);
 
   return (
     <div className={cn("hf-file-row", preferred && "hf-file-row-preferred", active && "downloading")}>
@@ -69,7 +75,7 @@ export default function FileRow({ file, progress, disabled, queued, preferred, o
       <div className="hf-file-side">
         <span className="hf-file-size">{formatBytes(file.sizeBytes)}</span>
         {speed ? <span className="hf-file-speed">{speed}</span> : null}
-        {(() => { const tag = vramTag(file, t); return tag ? <span className="hf-vram-tag">{tag}</span> : null; })()}
+        {vram ? <span className={cn("hf-vram-tag", vram.level)} title={vram.title}>{vram.label}</span> : null}
         {active ? (
           <button
             type="button"

@@ -863,6 +863,247 @@ fn read_gguf_meta(path: &str) -> GgufMeta {
     }
 }
 
+fn ggml_quant_block_bytes(ggml_type: u32) -> Option<(u64, u64)> {
+    Some(match ggml_type {
+        0 => (1, 4),      // F32
+        1 => (1, 2),      // F16
+        2 => (32, 18),    // Q4_0
+        3 => (32, 20),    // Q4_1
+        6 => (32, 22),    // Q5_0
+        7 => (32, 24),    // Q5_1
+        8 => (32, 34),    // Q8_0
+        9 => (32, 36),    // Q8_1
+        10 => (256, 84),  // Q2_K
+        11 => (256, 110), // Q3_K
+        12 => (256, 144), // Q4_K
+        13 => (256, 176), // Q5_K
+        14 => (256, 210), // Q6_K
+        15 => (256, 292), // Q8_K
+        16 => (256, 66),  // IQ2_XXS
+        17 => (256, 74),  // IQ2_XS
+        18 => (256, 98),  // IQ3_XXS
+        19 => (256, 50),  // IQ1_S
+        20 => (32, 18),   // IQ4_NL
+        21 => (256, 110), // IQ3_S
+        22 => (256, 82),  // IQ2_S
+        23 => (256, 136), // IQ4_XS
+        24 => (1, 1),     // I8
+        25 => (1, 2),     // I16
+        26 => (1, 4),     // I32
+        27 => (1, 8),     // I64
+        28 => (1, 8),     // F64
+        29 => (256, 56),  // IQ1_M
+        30 => (1, 2),     // BF16
+        34 => (256, 54),  // TQ1_0
+        35 => (256, 66),  // TQ2_0
+        39 => (32, 17),   // MXFP4
+        _ => return None,
+    })
+}
+
+/// 校验 GGUF 文件头与张量数据区边界是否完整，拦截下载中断或截断的损坏模型文件。
+pub(crate) fn verify_gguf_file_complete(path: &Path) -> Result<(), String> {
+    use std::io::{BufReader, Read};
+
+    struct CountingReader<R> {
+        inner: R,
+        read: u64,
+    }
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let file = fs::File::open(path).map_err(|e| format!("无法打开模型文件 {fname}：{e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("无法读取模型文件大小 {fname}：{e}"))?
+        .len();
+    if file_len < 24 {
+        return Err(format!("模型文件不完整或已损坏：{fname}（仅 {file_len} 字节）"));
+    }
+
+    let mut reader = CountingReader {
+        inner: BufReader::with_capacity(256 * 1024, file),
+        read: 0,
+    };
+
+    let mut header = [0u8; 24];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| format!("模型文件不完整或已截断：{fname}"))?;
+    if &header[0..4] != b"GGUF" {
+        return Err(format!("模型文件头无效（非 GGUF）：{fname}"));
+    }
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
+    if version < 2 {
+        return Err(format!("不支持的 GGUF 版本 v{version}：{fname}"));
+    }
+    let tensor_count = u64::from_le_bytes(header[8..16].try_into().unwrap_or([0; 8]));
+    let kv_count = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+    if tensor_count > 1_000_000 || kv_count > 100_000 {
+        return Err(format!("GGUF 文件头条目数异常：{fname}"));
+    }
+
+    let read_exact_arr = |r: &mut CountingReader<BufReader<fs::File>>, len: usize| -> Result<Vec<u8>, String> {
+        if len > 64 * 1024 * 1024 {
+            return Err(format!("GGUF 元数据字段过大：{fname}"));
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)
+            .map_err(|_| format!("模型文件不完整或已截断：{fname}"))?;
+        Ok(buf)
+    };
+    let skip_n = |r: &mut CountingReader<BufReader<fs::File>>, len: u64| -> Result<(), String> {
+        let remaining = file_len.saturating_sub(r.read);
+        if len > remaining {
+            return Err(format!("模型文件不完整或尚未下载完成：{fname}"));
+        }
+        let copied = std::io::copy(&mut r.by_ref().take(len), &mut std::io::sink())
+            .map_err(|_| format!("读取模型文件失败：{fname}"))?;
+        if copied != len {
+            return Err(format!("模型文件不完整或已截断：{fname}"));
+        }
+        Ok(())
+    };
+    let read_u32 = |r: &mut CountingReader<BufReader<fs::File>>| -> Result<u32, String> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)
+            .map_err(|_| format!("模型文件不完整或已截断：{fname}"))?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let read_u64 = |r: &mut CountingReader<BufReader<fs::File>>| -> Result<u64, String> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)
+            .map_err(|_| format!("模型文件不完整或已截断：{fname}"))?;
+        Ok(u64::from_le_bytes(b))
+    };
+    let skip_str = |r: &mut CountingReader<BufReader<fs::File>>| -> Result<(), String> {
+        let len = read_u64(r)?;
+        if len > 64 * 1024 * 1024 {
+            return Err(format!("GGUF 字符串字段过大：{fname}"));
+        }
+        skip_n(r, len)
+    };
+
+    let mut alignment: u32 = 32;
+    for _ in 0..kv_count {
+        let key_len = read_u64(&mut reader)?;
+        if key_len > 64 * 1024 * 1024 {
+            return Err(format!("GGUF 键名过长：{fname}"));
+        }
+        let is_alignment = if key_len == 17 {
+            let key_bytes = read_exact_arr(&mut reader, 17)?;
+            key_bytes.as_slice() == b"general.alignment"
+        } else {
+            skip_n(&mut reader, key_len)?;
+            false
+        };
+        let value_type = read_u32(&mut reader)?;
+        match value_type {
+            0 | 1 | 7 => skip_n(&mut reader, 1)?,
+            2 | 3 => skip_n(&mut reader, 2)?,
+            4 | 5 => {
+                let raw = read_u32(&mut reader)?;
+                if is_alignment && raw > 0 {
+                    alignment = raw;
+                }
+            }
+            6 => skip_n(&mut reader, 4)?,
+            8 => skip_str(&mut reader)?,
+            10 | 11 => {
+                let raw = read_u64(&mut reader)?;
+                if is_alignment && raw > 0 && raw <= u32::MAX as u64 {
+                    alignment = raw as u32;
+                }
+            }
+            12 => skip_n(&mut reader, 8)?,
+            9 => {
+                let arr_type = read_u32(&mut reader)?;
+                let len = read_u64(&mut reader)?;
+                if len > 5_000_000 {
+                    return Err(format!("GGUF 数组长度异常：{fname}"));
+                }
+                if arr_type == 8 {
+                    for _ in 0..len {
+                        skip_str(&mut reader)?;
+                    }
+                } else {
+                    let elem_size: u64 = match arr_type {
+                        0 | 1 | 7 => 1,
+                        2 | 3 => 2,
+                        4 | 5 | 6 => 4,
+                        10 | 11 | 12 => 8,
+                        _ => return Err(format!("不支持的 GGUF 数组元素类型 {arr_type}：{fname}")),
+                    };
+                    let total = elem_size
+                        .checked_mul(len)
+                        .ok_or_else(|| format!("GGUF 数组大小溢出：{fname}"))?;
+                    skip_n(&mut reader, total)?;
+                }
+            }
+            _ => return Err(format!("不支持的 GGUF 值类型 {value_type}：{fname}")),
+        }
+    }
+
+    let mut max_rel_end: u64 = 0;
+    for _ in 0..tensor_count {
+        skip_str(&mut reader)?;
+        let n_dims = read_u32(&mut reader)?;
+        if n_dims > 8 {
+            return Err(format!("GGUF 张量维度异常：{fname}"));
+        }
+        let mut nelements: u64 = if n_dims == 0 { 0 } else { 1 };
+        for _ in 0..n_dims {
+            let dim = read_u64(&mut reader)?;
+            nelements = nelements
+                .checked_mul(dim)
+                .ok_or_else(|| format!("GGUF 张量元素数溢出：{fname}"))?;
+        }
+        let ggml_type = read_u32(&mut reader)?;
+        let offset = read_u64(&mut reader)?;
+        let tensor_end = if nelements == 0 {
+            offset
+        } else if let Some((block_size, type_size)) = ggml_quant_block_bytes(ggml_type) {
+            let tensor_bytes = nelements
+                .div_ceil(block_size)
+                .checked_mul(type_size)
+                .ok_or_else(|| format!("GGUF 张量字节数溢出：{fname}"))?;
+            offset
+                .checked_add(tensor_bytes)
+                .ok_or_else(|| format!("GGUF 张量偏移溢出：{fname}"))?
+        } else {
+            offset.saturating_add(1)
+        };
+        max_rel_end = max_rel_end.max(tensor_end);
+    }
+
+    let header_end = reader.read;
+    let align = (alignment as u64).max(1);
+    let data_start = header_end
+        .div_ceil(align)
+        .checked_mul(align)
+        .ok_or_else(|| format!("GGUF 数据区对齐偏移溢出：{fname}"))?;
+    let required_len = data_start
+        .checked_add(max_rel_end)
+        .ok_or_else(|| format!("GGUF 所需总大小溢出：{fname}"))?;
+    if file_len < required_len {
+        return Err(format!(
+            "模型文件不完整或尚未下载完成：{fname}（当前 {} 字节，完整至少需要 {} 字节），请等待下载完成或重新下载后再启动",
+            file_len, required_len
+        ));
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 fn paths_exist(paths: Vec<String>) -> Vec<String> {
     paths.into_iter().filter(|path| !path.trim().is_empty() && Path::new(path).exists()).collect()
@@ -1462,6 +1703,87 @@ mod gguf_meta_tests {
         assert_eq!(parsed_v1["devices"][0]["routes"]["route1"], "kernel_a");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn build_test_gguf_bytes(tensor_dim: u64, payload_len: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        let push_u64 = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            push_u64(b, s.len() as u64);
+            b.extend_from_slice(s.as_bytes());
+        };
+        buf.extend_from_slice(b"GGUF");
+        push_u32(&mut buf, 3);
+        push_u64(&mut buf, 1); // 1 tensor
+        push_u64(&mut buf, 1); // 1 kv
+        push_str(&mut buf, "general.alignment");
+        push_u32(&mut buf, 4);
+        push_u32(&mut buf, 32);
+        // tensor header: Q8_0 (type 8: 32 elems -> 34 bytes)
+        push_str(&mut buf, "token_embd.weight");
+        push_u32(&mut buf, 1);
+        push_u64(&mut buf, tensor_dim);
+        push_u32(&mut buf, 8);
+        push_u64(&mut buf, 0);
+        let aligned = buf.len().div_ceil(32) * 32;
+        buf.resize(aligned + payload_len, 0);
+        buf
+    }
+
+    #[test]
+    fn verify_gguf_file_complete_accepts_full_and_rejects_truncated() {
+        let dir = std::env::temp_dir().join(format!("cookllm-gguf-complete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("valid.gguf");
+        let full = build_test_gguf_bytes(32, 34);
+        std::fs::write(&valid_path, &full).unwrap();
+        assert!(super::verify_gguf_file_complete(&valid_path).is_ok());
+
+        let truncated_data = dir.join("truncated-data.gguf");
+        std::fs::write(&truncated_data, &full[..full.len() - 1]).unwrap();
+        assert!(super::verify_gguf_file_complete(&truncated_data).is_err());
+
+        let truncated_hdr = dir.join("truncated-hdr.gguf");
+        std::fs::write(&truncated_hdr, &full[..30]).unwrap();
+        assert!(super::verify_gguf_file_complete(&truncated_hdr).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_launch_model_files_blocks_incomplete_split_and_part_files() {
+        use crate::downloads::{has_incomplete_part_for_path, staging_part_path, DownloadRegistry};
+        use crate::server_args::validate_launch_model_files;
+
+        let dir = std::env::temp_dir().join(format!("cookllm-launch-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part1 = dir.join("Qwen4-00001-of-00002.gguf");
+        let part2 = dir.join("Qwen4-00002-of-00002.gguf");
+        let valid_bytes = build_test_gguf_bytes(32, 34);
+        std::fs::write(&part2, &valid_bytes).unwrap();
+
+        // 1. 第 1 卷仍在 .part 缓存中、仅第 2 卷落地：必须拦截启动
+        let part1_staging = staging_part_path(&part1);
+        std::fs::write(&part1_staging, &valid_bytes[..30]).unwrap();
+        assert!(has_incomplete_part_for_path(&part2));
+        assert!(validate_launch_model_files(None, &part2.to_string_lossy(), None, None).is_err());
+
+        // 2. 删除 .part，把第 1 卷写成截断的 .gguf：GUGF 张量越界必须拦截
+        let _ = std::fs::remove_file(&part1_staging);
+        std::fs::write(&part1, &valid_bytes[..valid_bytes.len() - 5]).unwrap();
+        assert!(validate_launch_model_files(None, &part1.to_string_lossy(), None, None).is_err());
+
+        // 3. 第 1 卷补齐但仍登记为活跃下载：活跃下载拦截
+        std::fs::write(&part1, &valid_bytes).unwrap();
+        let registry = DownloadRegistry::default();
+        assert!(validate_launch_model_files(Some(&registry), &part1.to_string_lossy(), None, None).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2551,7 +2873,7 @@ pub fn run() {
             react_mounted_ms: None,
             reported: false,
         })))
-        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, process::read_ninfer_request_log, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files])
+        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, process::read_ninfer_request_log, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files])
         .setup(|app| {
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()

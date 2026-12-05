@@ -4,7 +4,7 @@ use std::process::Command;
 use tauri::{AppHandle, Manager};
 
 use crate::config::read_config;
-use crate::engines::detect_engine_type;
+use crate::engines::{detect_engine_type, find_polystrata_kvmem_root, find_polystrata_terminal_dir};
 
 /// NInfer 结构化请求日志的增量读取游标：offset 指向下一次读取起点
 pub(crate) struct RequestLogTail {
@@ -274,6 +274,186 @@ fn find_official_device_profile(engine_path: &str, is_kvmem: bool) -> Option<std
     found
 }
 
+/// 在原版 PolyStrata 的 terminal/strata-*.json 中查找同模型已有的 expert-profile.txt
+fn find_existing_polystrata_expert_profile(terminal_dir: &std::path::Path, model_path: &str) -> Option<String> {
+    let target_norm = model_path.replace('\\', "/").to_ascii_lowercase();
+    let entries = std::fs::read_dir(terminal_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("strata-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&p) else { continue };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else { continue };
+        let Some(args) = json.get("args").and_then(|v| v.as_array()) else { continue };
+        let mut matched_model = false;
+        let mut found_profile: Option<String> = None;
+        let mut i = 0;
+        while i + 1 < args.len() {
+            let flag = args[i].as_str().unwrap_or("");
+            let val = args[i + 1].as_str().unwrap_or("");
+            if flag == "--model" && val.replace('\\', "/").to_ascii_lowercase() == target_norm {
+                matched_model = true;
+            } else if flag == "--expert-profile" && !val.trim().is_empty() {
+                found_profile = Some(val.trim().to_string());
+            }
+            i += 1;
+        }
+        if matched_model {
+            if let Some(ep) = found_profile {
+                if std::path::Path::new(&ep).is_file() {
+                    return Some(ep);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 收集原版 PolyStrata 虚拟环境内的 NVIDIA CUDA / ROCm 动态库目录（供 config.json 的 lib_dirs 使用）
+fn collect_polystrata_lib_dirs(terminal_dir: &std::path::Path, worker_dir: &std::path::Path) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let rocm_bin = worker_dir.join("rocm").join("bin");
+    if rocm_bin.is_dir() {
+        dirs.push(rocm_bin.to_string_lossy().to_string());
+    }
+    let nvidia_pkg = if cfg!(windows) {
+        terminal_dir.join(".venv").join("Lib").join("site-packages").join("nvidia")
+    } else {
+        terminal_dir.join(".venv").join("lib")
+    };
+    if nvidia_pkg.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&nvidia_pkg) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let bin_x64 = p.join("bin").join("x86_64");
+                let bin_plain = p.join("bin");
+                if bin_x64.is_dir() {
+                    dirs.push(bin_x64.to_string_lossy().to_string());
+                } else if bin_plain.is_dir() {
+                    dirs.push(bin_plain.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// 校验路径是否为纯 ASCII（KVMem PolyStrata 官方明确要求运行包与模型路径不含中文字符）
+fn ensure_ascii_path(label: &str, path: &str) -> Result<(), String> {
+    if !path.is_ascii() {
+        return Err(format!(
+            "PolyStrata 要求{label}为纯英文路径（不能包含中文或非 ASCII 字符），请移至全英文目录后重试：{path}"
+        ));
+    }
+    Ok(())
+}
+
+/// 启动前统一校验模型主体、分卷完整度、`.part` 残留及 GGUF 二进制完整性；
+/// 覆盖前端点击、托盘启动、全局快捷键与前端预检，返回最终用于启动的主文件路径。
+pub(crate) fn validate_launch_model_files(
+    registry: Option<&crate::downloads::DownloadRegistry>,
+    model_path: &str,
+    mmproj_path: Option<&str>,
+    draft_path: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = model_path.trim();
+    if trimmed.is_empty() {
+        return Err("模型文件路径为空".into());
+    }
+    let model_p = std::path::Path::new(trimmed);
+    if registry.map(|r| r.is_downloading_path(model_p)).unwrap_or(false) {
+        return Err("模型或分卷仍在下载中，请等待下载全部完成后再启动".into());
+    }
+    if crate::downloads::has_incomplete_part_for_path(model_p) {
+        return Err("模型或分卷尚未下载完整（存在未完成的 .part 缓存文件），请先在下载任务中继续完成或清理后再启动".into());
+    }
+
+    let resolved_model_path = if trimmed.to_ascii_lowercase().ends_with(".gguf") {
+        if let Some(group) = crate::find_split_group_impl(model_p) {
+            if !group.missing_parts.is_empty() {
+                let missing = group.missing_parts.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "分卷不完整：共 {} 卷，已找到 {} 卷，缺失第 {} 卷，请补齐后再启动",
+                    group.total, group.found, missing
+                ));
+            }
+            for part in &group.parts {
+                let part_p = std::path::Path::new(part);
+                if registry.map(|r| r.is_downloading_path(part_p)).unwrap_or(false)
+                    || crate::downloads::has_incomplete_part_for_path(part_p)
+                {
+                    return Err("模型分卷仍在下载中或存在未完成的 .part 缓存文件，请等待下载完成后再启动".into());
+                }
+                crate::verify_gguf_file_complete(part_p)?;
+            }
+            group.primary_path
+        } else {
+            if !model_p.exists() {
+                return Err(format!("模型文件不存在：{}", trimmed));
+            }
+            crate::verify_gguf_file_complete(model_p)?;
+            trimmed.to_string()
+        }
+    } else if trimmed.to_ascii_lowercase().ends_with(".ninfer") {
+        if !model_p.exists() {
+            return Err(format!("模型文件不存在：{}", trimmed));
+        }
+        use std::io::Read as _;
+        let mut magic = [0u8; 6];
+        let mut f = std::fs::File::open(model_p)
+            .map_err(|e| format!("无法打开模型文件 {}：{e}", trimmed))?;
+        if f.read_exact(&mut magic).is_err() || &magic != b"NINFER" {
+            return Err(format!("NInfer 模型文件头损坏或不完整：{}", trimmed));
+        }
+        trimmed.to_string()
+    } else {
+        if !model_p.exists() {
+            return Err(format!("模型文件不存在：{}", trimmed));
+        }
+        trimmed.to_string()
+    };
+
+    if let Some(mmproj) = mmproj_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let mp = std::path::Path::new(mmproj);
+        if registry.map(|r| r.is_downloading_path(mp)).unwrap_or(false)
+            || crate::downloads::has_incomplete_part_for_path(mp)
+        {
+            return Err("图像识别模型（mmproj）仍在下载中或尚未完成，请等待下载完成后再启动".into());
+        }
+        if !mp.exists() {
+            return Err(format!("图像识别模型（mmproj）不存在：{}", mmproj));
+        }
+        if mmproj.to_ascii_lowercase().ends_with(".gguf") {
+            crate::verify_gguf_file_complete(mp)?;
+        }
+    }
+
+    if let Some(draft) = draft_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let dp = std::path::Path::new(draft);
+        if registry.map(|r| r.is_downloading_path(dp)).unwrap_or(false)
+            || crate::downloads::has_incomplete_part_for_path(dp)
+        {
+            return Err("草稿模型（-md）仍在下载中或尚未完成，请等待下载完成后再启动".into());
+        }
+        if !dp.exists() {
+            return Err(format!("Draft/DFlash 草稿模型不存在：{}", draft));
+        }
+        if draft.to_ascii_lowercase().ends_with(".gguf") {
+            crate::verify_gguf_file_complete(dp)?;
+        }
+    }
+
+    Ok(resolved_model_path)
+}
+
 pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &str) -> Result<ServerLaunchPlan, String> {
     let config = read_config(app)?;
     let model = config.models.iter().find(|item| item.id == model_id).cloned().ok_or("未找到模型配置")?;
@@ -309,32 +489,10 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
     if !PathBuf::from(&chosen_path).exists() {
         return Err(format!("引擎 Server 文件不存在：{}", chosen_path));
     }
-    if !PathBuf::from(&model.path).exists() {
-        return Err(format!("模型文件不存在：{}", model.path));
-    }
-    // 分卷 GGUF：统一从第 1 卷启动（llama.cpp 会自动追加后续分卷），并在启动前拦截缺失分卷。
-    // 校验放在构建启动计划阶段，可覆盖界面启动与托盘启动，且在杀掉旧进程之前返回明确错误。
-    let mut model_path = model.path.clone();
-    if model_path.to_ascii_lowercase().ends_with(".gguf") {
-        if let Some(group) = crate::find_split_group_impl(std::path::Path::new(&model_path)) {
-            if !group.missing_parts.is_empty() {
-                let missing = group.missing_parts.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-                return Err(format!(
-                    "分卷不完整：共 {} 卷，已找到 {} 卷，缺失第 {} 卷，请补齐后再启动",
-                    group.total, group.found, missing
-                ));
-            }
-            model_path = group.primary_path;
-        }
-    }
-    let mmproj_path = profile.mmproj_path.as_deref().filter(|p| !p.trim().is_empty());
-    if let Some(mmproj) = mmproj_path {
-        if !PathBuf::from(mmproj).exists() {
-            return Err(format!("图像识别模型（mmproj）不存在：{}", mmproj));
-        }
-    }
+
     let engine_type = detect_engine_type(&chosen_path);
     let effective_api_key = resolve_api_key(&profile.extra_args, profile.api_key.as_deref());
+    let mmproj_path = profile.mmproj_path.as_deref().filter(|p| !p.trim().is_empty());
     let mtp_draft_path = profile.mtp_draft_path.as_deref().filter(|p| !p.trim().is_empty());
     let resolved_spec_mode = profile.spec_type.as_deref().unwrap_or_else(|| {
         if profile.mtp {
@@ -345,20 +503,39 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             "none"
         }
     });
-    if engine_type != "ninfer" && engine_type != "ninfer_kvmem" {
-        if resolved_spec_mode == "dflash" || resolved_spec_mode == "draft" {
+    let required_draft_path = if engine_type == "polystrata" || engine_type == "polystrata_kvmem" {
+        // PolyStrata / KVMem PolyStrata：仅在「外置草稿（draft）」模式下要求草稿 GGUF；内置 MTP（mtp）无需外置草稿
+        if resolved_spec_mode == "draft" {
             let draft = mtp_draft_path.ok_or_else(|| {
-                if resolved_spec_mode == "dflash" {
-                    "已启用 DFlash 投机采样，但未指定伴随草稿模型路径（-md）".to_string()
-                } else {
-                    "已启用外置草稿模型，但未指定草稿模型路径（-md）".to_string()
-                }
+                "已启用外置草稿模型（--draft-model），但未指定草稿模型 GGUF 路径".to_string()
             })?;
-            if !PathBuf::from(draft).exists() {
-                return Err(format!("Draft/DFlash 草稿模型不存在：{}", draft));
-            }
+            Some(draft)
+        } else {
+            None
         }
-    }
+    } else if engine_type != "ninfer" && engine_type != "ninfer_kvmem"
+        && (resolved_spec_mode == "dflash" || resolved_spec_mode == "draft")
+    {
+        let draft = mtp_draft_path.ok_or_else(|| {
+            if resolved_spec_mode == "dflash" {
+                "已启用 DFlash 投机采样，但未指定伴随草稿模型路径（-md）".to_string()
+            } else {
+                "已启用外置草稿模型，但未指定草稿模型路径（-md）".to_string()
+            }
+        })?;
+        Some(draft)
+    } else {
+        None
+    };
+
+    // 启动前校验：分卷完整、无活跃下载与 .part 残片、GGUF 张量边界未截断（在杀掉旧进程之前返回明确错误）
+    let registry = app.try_state::<crate::downloads::DownloadRegistry>();
+    let model_path = validate_launch_model_files(
+        registry.as_deref(),
+        &model.path,
+        mmproj_path,
+        required_draft_path,
+    )?;
 
     // 解析 extra_args 用于防冲突去重检测与后续参数拼接
     let extra_tokens = shlex::split(&profile.extra_args).unwrap_or_default();
@@ -366,50 +543,616 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         extra_tokens.iter().any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
     };
 
-    let mut command = Command::new(&chosen_path);
-    // 自动将子进程工作目录（Cwd）切换到引擎根目录（如 E:\AI\ninfer-run），
-    // 确保与 NInferManager 官方启动机制 100% 一致，使相对路径（如 config/...）与引擎模块平滑加载
-    if let Some(engine_dir) = std::path::Path::new(&chosen_path).parent() {
-        let working_dir = if (engine_type == "ninfer" || engine_type == "ninfer_kvmem")
-            && engine_dir.parent().map(|p| p.join("config").is_dir()).unwrap_or(false)
-        {
-            engine_dir.parent().unwrap()
-        } else {
-            engine_dir
-        };
-        command.current_dir(working_dir);
-
-        // 自动探测并注入 unified 包自带的 runtime/cuda 动态库目录至 PATH，
-        // 解决 CUDA 13/12 等外部 cuBLAS 依赖 (如 cublas64_13.dll、cublasLt64_13.dll) 缺失导致的弹窗与退出
-        let mut current_ancestor = Some(engine_dir);
-        let mut found_cuda_dir = None;
-        for _ in 0..4 {
-            if let Some(dir) = current_ancestor {
-                let cand = dir.join("runtime").join("cuda");
-                if cand.is_dir() {
-                    found_cuda_dir = Some(cand);
-                    break;
-                }
-                current_ancestor = dir.parent();
-            } else {
-                break;
-            }
-        }
-        if let Some(cuda_dir) = found_cuda_dir {
-            let current_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut new_path = cuda_dir.into_os_string();
-            #[cfg(windows)]
-            new_path.push(";");
-            #[cfg(not(windows))]
-            new_path.push(":");
-            new_path.push(&current_path);
-            command.env("PATH", new_path);
-        }
-    }
-    // NInfer 结构化请求日志 tail 游标（第 14 节填充；llama.cpp 引擎保持 None）
+    // NInfer 结构化请求日志 tail 游标（第 14 节填充；llama.cpp / polystrata 引擎保持 None）
     let mut ninfer_request_log_tail: Option<RequestLogTail> = None;
 
-    if engine_type == "ninfer" || engine_type == "ninfer_kvmem" {
+    let mut command = if engine_type == "polystrata_kvmem" {
+        let worker_path = std::path::Path::new(&chosen_path);
+        let worker_dir = worker_path
+            .parent()
+            .ok_or_else(|| format!("无法解析 PolyStrata Worker 所在目录：{chosen_path}"))?;
+        let poly_root = find_polystrata_kvmem_root(worker_path).ok_or_else(|| {
+            format!(
+                "未在 KVMem PolyStrata 目录树中找到 tools/polystrata/server.py（当前选择：{chosen_path}），请确认导入的是官方 KVMem PolyStrata 完整解压包"
+            )
+        })?;
+        let server_py = poly_root.join("tools").join("polystrata").join("server.py");
+        let source_dir = poly_root.join("backends").join("polystrata");
+        if !source_dir.is_dir() {
+            return Err(format!(
+                "缺少 PolyStrata 前端目录：{}，请确认运行包解压完整",
+                source_dir.display()
+            ));
+        }
+
+        let bundled_python = if cfg!(windows) {
+            poly_root.join("runtime").join("python").join("python.exe")
+        } else {
+            poly_root.join("runtime").join("python").join("bin").join("python3")
+        };
+        if !bundled_python.is_file() {
+            return Err(format!(
+                "未找到 PolyStrata 内置便携 Python（{}），请下载官方完整预编译包",
+                bundled_python.display()
+            ));
+        }
+
+        // 官方硬约束：运行包与模型文件路径不能包含中文等非 ASCII 字符
+        ensure_ascii_path("PolyStrata 运行包目录", &poly_root.to_string_lossy())?;
+        ensure_ascii_path("模型文件路径", &model_path)?;
+        if let Some(mmproj) = mmproj_path {
+            ensure_ascii_path("视觉模型（mmproj）路径", mmproj)?;
+        }
+        if let Some(draft) = mtp_draft_path {
+            ensure_ascii_path("草稿模型路径", draft)?;
+        }
+
+        let rocm_dir = worker_dir.join("rocm");
+        let is_hip = rocm_dir.join("bin").join("amdhip64_7.dll").is_file()
+            || worker_dir.join("amdhip64_7.dll").is_file();
+        let poly_backend = if is_hip { "hip" } else { "cuda" };
+        let device_index = profile.device_index.unwrap_or(0) as usize;
+
+        let mut cmd = Command::new(&bundled_python);
+        cmd.current_dir(&poly_root);
+        cmd.env("PYTHONUNBUFFERED", "1");
+        cmd.env("PYTHONUTF8", "1");
+
+        if is_hip {
+            let rocm_bin = rocm_dir.join("bin");
+            if rocm_bin.is_dir() {
+                cmd.env("ROCM_PATH", &rocm_dir);
+                cmd.env("HIP_PATH", &rocm_dir);
+                let current_path = std::env::var_os("PATH").unwrap_or_default();
+                let mut new_path = rocm_bin.into_os_string();
+                #[cfg(windows)]
+                new_path.push(";");
+                #[cfg(not(windows))]
+                new_path.push(":");
+                new_path.push(&current_path);
+                cmd.env("PATH", new_path);
+            }
+        } else {
+            cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        }
+
+        if let Some(ref key) = effective_api_key {
+            cmd.env("STRATA_API_KEY", key);
+        }
+
+        // 1. 启动入口与核心资产
+        cmd.arg(&server_py)
+            .arg("--source").arg(&source_dir)
+            .arg("--worker").arg(worker_path)
+            .arg("--model").arg(&model_path)
+            .arg("--backend").arg(poly_backend);
+
+        // 2. GPU 选择：NVIDIA CUDA 需要完整 GPU UUID，AMD HIP 使用非负设备序号
+        if !has_extra_arg("--gpu") {
+            let gpu_arg = if is_hip {
+                device_index.to_string()
+            } else {
+                crate::system::query_nvidia_gpu_uuid(device_index).ok_or_else(|| {
+                    format!(
+                        "PolyStrata CUDA 版需要 NVIDIA GPU UUID，但未能通过 nvidia-smi 获取第 {device_index} 号显卡的 UUID；请确认 NVIDIA 驱动正常，或在附加参数中手动指定 --gpu GPU-xxxx"
+                    )
+                })?
+            };
+            cmd.arg("--gpu").arg(gpu_arg);
+        }
+
+        // 3. 网络监听与对外模型别名
+        cmd.arg("--host").arg(&profile.host)
+            .arg("--port").arg(profile.port.to_string());
+        if !has_extra_arg("--model-alias") {
+            cmd.arg("--model-alias").arg(&model_display_name);
+        }
+
+        // 4. 上下文、并发与 KVMem 分层显存预算（block=32 对齐）
+        if !has_extra_arg("--kvmem-block-tokens") {
+            cmd.arg("--kvmem-block-tokens").arg("32");
+        }
+        if !has_extra_arg("--context") {
+            cmd.arg("--context").arg(profile.context_size.to_string());
+        }
+        let concurrency = profile.parallel.clamp(1, 8);
+        if !has_extra_arg("--concurrency") {
+            cmd.arg("--concurrency").arg(concurrency.to_string());
+        }
+        if !has_extra_arg("--budget") {
+            let raw_budget = profile.kvmem_budget.unwrap_or(16384);
+            let aligned_budget = ((raw_budget / 32) * 32).max(64);
+            cmd.arg("--budget").arg(aligned_budget.to_string());
+        }
+        if !has_extra_arg("--reserve") {
+            let raw_reserve = profile.kvmem_gen_reserve.unwrap_or(2048);
+            let aligned_reserve = ((raw_reserve / 32) * 32).max(32);
+            cmd.arg("--reserve").arg(aligned_reserve.to_string());
+        }
+        if !has_extra_arg("--host-mib") {
+            let host_mib = profile.kvmem_host_mib.unwrap_or(16384);
+            cmd.arg("--host-mib").arg(host_mib.to_string());
+        }
+        if !has_extra_arg("--prefill") {
+            let prefill = profile.prefill_chunk.unwrap_or_else(|| {
+                if profile.batch_size > 0 { profile.batch_size } else { 512 }
+            });
+            cmd.arg("--prefill").arg(prefill.max(1).to_string());
+        }
+        if !has_extra_arg("--max-tokens") {
+            let max_tokens = match profile.default_max_tokens {
+                Some(n) if n > 0 => n,
+                _ => 4096,
+            };
+            cmd.arg("--max-tokens").arg(max_tokens.to_string());
+        }
+        if !has_extra_arg("--retained-sessions") {
+            let default_sessions = (concurrency + 1).max(4);
+            let sessions = profile.kvmem_sessions.unwrap_or(default_sessions).clamp(1, 16);
+            cmd.arg("--retained-sessions").arg(sessions.to_string());
+        }
+        if !has_extra_arg("--vram-reserve-mib") {
+            let vram_reserve = profile.vram_reserve_mib.unwrap_or(256);
+            cmd.arg("--vram-reserve-mib").arg(vram_reserve.to_string());
+        }
+
+        // 5. KV 缓存格式（支持 f16 / q8_0 / fp8 / int8 / int8k，缺省 f16 兼容全部架构）
+        if !has_extra_arg("--kv-type") {
+            let raw_kv = profile
+                .kv_dtype
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(profile.cache_type_k.as_str())
+                .to_ascii_lowercase();
+            let kv_type = match raw_kv.as_str() {
+                "f16" | "fp16" => "f16",
+                "q8_0" => "q8_0",
+                "fp8" => "fp8",
+                "int8" => "int8",
+                "int8k" => "int8k",
+                _ => "f16",
+            };
+            cmd.arg("--kv-type").arg(kv_type);
+        }
+
+        // 6. 投机采样（none 关闭 / mtp 内置 MTP / draft 外置草稿 dSpark，草稿上限 1..3）
+        let spec_enabled = resolved_spec_mode == "mtp" || resolved_spec_mode == "draft";
+        let mtp_drafts = if spec_enabled {
+            profile
+                .draft_tokens
+                .unwrap_or_else(|| if profile.spec_draft_n_max > 0 { profile.spec_draft_n_max } else { 2 })
+                .clamp(1, 3)
+        } else {
+            0
+        };
+        if !has_extra_arg("--mtp-drafts") {
+            cmd.arg("--mtp-drafts").arg(mtp_drafts.to_string());
+        }
+        if resolved_spec_mode == "draft" {
+            if let Some(draft) = mtp_draft_path {
+                if !has_extra_arg("--draft-model") {
+                    cmd.arg("--draft-model").arg(draft);
+                }
+            }
+        }
+
+        // 7. 深度思考控制（遵循 server.py 互斥规则：thinking-mode=off 时不传非 none 的 reasoning-effort）
+        let reasoning_mode = profile.reasoning.trim().to_ascii_lowercase();
+        let is_thinking_off = reasoning_mode == "off" || reasoning_mode == "force-off" || reasoning_mode == "none";
+        let is_thinking_on = reasoning_mode == "on" || reasoning_mode == "force-on";
+        if !has_extra_arg("--thinking-mode") {
+            let mode_val = if is_thinking_off {
+                "off"
+            } else if is_thinking_on {
+                "on"
+            } else {
+                "default"
+            };
+            cmd.arg("--thinking-mode").arg(mode_val);
+        }
+        if !is_thinking_off {
+            if !has_extra_arg("--reasoning-effort") {
+                let eff = profile.reasoning_effort.trim().to_ascii_lowercase();
+                let valid = match eff.as_str() {
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Some(eff.as_str()),
+                    "none" if !is_thinking_on => Some("none"),
+                    _ => None,
+                };
+                if let Some(v) = valid {
+                    cmd.arg("--reasoning-effort").arg(v);
+                }
+            }
+            if let Some(budget) = profile.reasoning_budget {
+                if budget >= 0 && !has_extra_arg("--thinking-budget") {
+                    cmd.arg("--thinking-budget").arg(budget.to_string());
+                }
+            }
+            if !has_extra_arg("--preserve-thinking") && !has_extra_arg("--no-preserve-thinking") {
+                if profile.preserve_thinking.unwrap_or(true) {
+                    cmd.arg("--preserve-thinking");
+                } else {
+                    cmd.arg("--no-preserve-thinking");
+                }
+            }
+        }
+
+        // 8. 自定义 Jinja 对话模板
+        if let Some(ref tpl) = profile.chat_template_path {
+            let p = tpl.trim();
+            if !p.is_empty() && !has_extra_arg("--chat-template-file") {
+                cmd.arg("--chat-template-file").arg(p);
+            }
+        }
+
+        // 9. 多模态视觉（mmproj + strata-vision / strata-vision-hip）
+        if let Some(mmproj) = mmproj_path {
+            if !has_extra_arg("--mmproj") {
+                let vision_cpu = profile.no_mmproj_offload
+                    || profile.vision_cpu.unwrap_or(false)
+                    || profile.vision_residency.as_deref().map(|s| s.trim() == "cpu").unwrap_or(false);
+                let vision_device = if vision_cpu { "cpu" } else { "gpu" };
+                let vision_worker = if is_hip && vision_device == "gpu" {
+                    let hip_vis = worker_dir.join("strata-vision-hip.exe");
+                    if hip_vis.is_file() { hip_vis } else { worker_dir.join("strata-vision.exe") }
+                } else {
+                    worker_dir.join("strata-vision.exe")
+                };
+                if !vision_worker.is_file() {
+                    return Err(format!(
+                        "已配置视觉模型（mmproj），但未在 PolyStrata 目录找到视觉编码器：{}",
+                        vision_worker.display()
+                    ));
+                }
+                cmd.arg("--vision-worker").arg(&vision_worker)
+                    .arg("--mmproj").arg(mmproj)
+                    .arg("--vision-device").arg(vision_device);
+                if let Some(max_tokens) = profile.vision_max_merged {
+                    if max_tokens > 0 && !has_extra_arg("--vision-tokens") {
+                        cmd.arg("--vision-tokens").arg(max_tokens.clamp(1, 16384).to_string());
+                    }
+                }
+            }
+        }
+
+        // 10. 用户附加参数（支持透传 wrapper 参数及 `-- <worker_args>`）
+        if !extra_tokens.is_empty() {
+            cmd.args(&extra_tokens);
+        }
+
+        cmd
+    } else if engine_type == "polystrata" {
+        // 原版 PolyStrata（simplexai-labs/PolyStrata）：动态生成 strata-config.json 并拉起 terminal/serve/server.py
+        let worker_path = std::path::Path::new(&chosen_path);
+        let worker_dir = worker_path
+            .parent()
+            .ok_or_else(|| format!("无法解析 PolyStrata Worker 所在目录：{chosen_path}"))?;
+        let terminal_dir = find_polystrata_terminal_dir(worker_path).ok_or_else(|| {
+            format!(
+                "未在 PolyStrata 目录树中找到 serve/server.py（当前选择：{chosen_path}），请确认导入的是完整的 PolyStrata 目录"
+            )
+        })?;
+        let serve_py = terminal_dir.join("serve").join("server.py");
+
+        let python_candidates = if cfg!(windows) {
+            vec![
+                terminal_dir.join(".venv").join("Scripts").join("python.exe"),
+                terminal_dir.join("runtime").join("python").join("python.exe"),
+            ]
+        } else {
+            vec![
+                terminal_dir.join(".venv").join("bin").join("python3"),
+                terminal_dir.join(".venv").join("bin").join("python"),
+            ]
+        };
+        let python_exe = python_candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                format!(
+                    "未找到原版 PolyStrata 虚拟环境 Python（期望位于 {}\\.venv），请先运行 PolyStrata 的 START-HERE 完成环境初始化",
+                    terminal_dir.display()
+                )
+            })?;
+
+        let app_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法获取应用数据目录：{e}"))?;
+
+        // 1. 按模型路径哈希准备本地 Tokenizer 缓存（缺 vocab.json 时调用 strata_tokenizer.py 从 GGUF 自动导出）
+        // 注意：strata_tokenizer.py --out <parent> 会在 <parent>/tokenizer/ 下写入 vocab.json
+        use std::hash::{Hash, Hasher};
+        let mut model_hasher = std::collections::hash_map::DefaultHasher::new();
+        model_path.to_lowercase().hash(&mut model_hasher);
+        let model_hash = format!("{:016x}", model_hasher.finish());
+        let tok_parent = app_dir.join("polystrata_tokenizers").join(&model_hash);
+        let tok_nested = tok_parent.join("tokenizer");
+        if !tok_nested.join("vocab.json").is_file()
+            && !tok_parent.join("vocab.json").is_file()
+            && model_path.to_ascii_lowercase().ends_with(".gguf")
+        {
+            let tok_script = terminal_dir.join("tools").join("strata_tokenizer.py");
+            if tok_script.is_file() {
+                let _ = std::fs::create_dir_all(&tok_parent);
+                let mut tok_cmd = Command::new(&python_exe);
+                tok_cmd
+                    .current_dir(&terminal_dir)
+                    .arg(&tok_script)
+                    .arg("--gguf").arg(&model_path)
+                    .arg("--out").arg(&tok_parent);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    tok_cmd.creation_flags(0x08000000);
+                }
+                let out = tok_cmd
+                    .output()
+                    .map_err(|e| format!("导出 PolyStrata Tokenizer 失败：{e}"))?;
+                let has_vocab = tok_nested.join("vocab.json").is_file()
+                    || tok_parent.join("vocab.json").is_file();
+                if !out.status.success() || !has_vocab {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let detail = if !stderr.trim().is_empty() {
+                        stderr.trim().to_string()
+                    } else {
+                        stdout.trim().to_string()
+                    };
+                    return Err(format!(
+                        "从 GGUF 导出 PolyStrata Tokenizer 失败：{detail}"
+                    ));
+                }
+            }
+        }
+        let tok_dir = if tok_nested.join("vocab.json").is_file() {
+            tok_nested
+        } else {
+            tok_parent
+        };
+
+        // 2. 组装 worker_args（传递给 strata-poly.exe）
+        let mut worker_args: Vec<String> = vec![
+            "--model".into(),
+            model_path.clone(),
+            "--max-context".into(),
+            profile.context_size.to_string(),
+        ];
+        if !has_extra_arg("--kv") {
+            let raw_kv = profile
+                .kv_dtype
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(profile.cache_type_k.as_str())
+                .to_ascii_lowercase();
+            let kv_val = match raw_kv.as_str() {
+                "f16" | "fp16" => "fp16",
+                "q8_0" => "q8_0",
+                "fp8" => "fp8",
+                "int8" => "int8",
+                "int8k" => "int8k",
+                _ => "q8_0",
+            };
+            worker_args.push("--kv".into());
+            worker_args.push(kv_val.into());
+        }
+        if !has_extra_arg("--prompt-batch") {
+            let prefill = profile.prefill_chunk.unwrap_or(profile.batch_size);
+            if prefill > 0 {
+                worker_args.push("--prompt-batch".into());
+                worker_args.push(prefill.to_string());
+            }
+        }
+        if !has_extra_arg("--threads") && profile.threads > 0 {
+            worker_args.push("--threads".into());
+            worker_args.push(profile.threads.to_string());
+        }
+        if !has_extra_arg("--conversation-cache-mib") {
+            worker_args.push("--conversation-cache-mib".into());
+            worker_args.push("auto".into());
+        }
+        if !has_extra_arg("--vram-reserve-mib") {
+            let vram_reserve = profile.vram_reserve_mib.unwrap_or(768);
+            worker_args.push("--vram-reserve-mib".into());
+            worker_args.push(vram_reserve.to_string());
+        }
+        if !has_extra_arg("--ram-experts-mib") {
+            let ram_experts = profile.ram_experts_mib.unwrap_or(-1);
+            worker_args.push("--ram-experts-mib".into());
+            worker_args.push(ram_experts.to_string());
+        }
+        if !has_extra_arg("--expert-profile") {
+            let resolved_ep = profile
+                .expert_profile_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| find_existing_polystrata_expert_profile(&terminal_dir, &model_path))
+                .unwrap_or_else(|| {
+                    let ep_dir = app_dir.join("polystrata_expert_profiles").join(&model_hash);
+                    let _ = std::fs::create_dir_all(&ep_dir);
+                    ep_dir.join("expert-profile.txt").to_string_lossy().to_string()
+                });
+            worker_args.push("--expert-profile".into());
+            worker_args.push(resolved_ep);
+        }
+        if !has_extra_arg("--cache-bias") {
+            if let Some(bias) = profile.poly_cache_bias {
+                if bias > 0.0 {
+                    worker_args.push("--cache-bias".into());
+                    worker_args.push(bias.to_string());
+                }
+            }
+        }
+        if !has_extra_arg("--tail-skip") {
+            if let Some(skip) = profile.poly_tail_skip {
+                if skip > 0 {
+                    worker_args.push("--tail-skip".into());
+                    worker_args.push(skip.to_string());
+                }
+            }
+        }
+        if !has_extra_arg("--defer-rank") {
+            if let Some(rank) = profile.poly_defer_rank {
+                if rank >= 0 {
+                    worker_args.push("--defer-rank".into());
+                    worker_args.push(rank.to_string());
+                }
+            }
+        }
+        // 投机采样：none 关闭（--no-draft）；mtp 内置 MTP；draft 外置草稿/DFlash2（--draft-model）
+        // 启用时支持 --window（推测窗口，默认 8）与 --lookup（N-gram 重复匹配，默认 3，0 关闭）
+        if resolved_spec_mode == "mtp" || resolved_spec_mode == "draft" {
+            if let Some(win) = profile.draft_tokens {
+                if win >= 1 && !has_extra_arg("--window") {
+                    worker_args.push("--window".into());
+                    worker_args.push(win.clamp(1, 32).to_string());
+                }
+            }
+            if let Some(lookup) = profile.ngram_draft_tokens {
+                if !has_extra_arg("--lookup") {
+                    worker_args.push("--lookup".into());
+                    worker_args.push(lookup.min(32).to_string());
+                }
+            }
+            if resolved_spec_mode == "draft" {
+                if let Some(draft) = mtp_draft_path {
+                    if !has_extra_arg("--draft-model") && !has_extra_arg("--dflash2") {
+                        worker_args.push("--draft-model".into());
+                        worker_args.push(draft.to_string());
+                    }
+                }
+            }
+        } else if !has_extra_arg("--no-draft") {
+            worker_args.push("--no-draft".into());
+        }
+        if !extra_tokens.is_empty() {
+            worker_args.extend(extra_tokens.iter().cloned());
+        }
+
+        // 3. 写入临时 strata-config.json
+        let is_hip = worker_dir.join("rocm").join("bin").join("amdhip64_7.dll").is_file()
+            || worker_dir.join("amdhip64_7.dll").is_file();
+        let lib_dirs = collect_polystrata_lib_dirs(&terminal_dir, worker_dir);
+        let gpu_index = profile.device_index.unwrap_or(0);
+
+        let configs_dir = app_dir.join("polystrata_configs");
+        let _ = std::fs::create_dir_all(&configs_dir);
+        let config_path = configs_dir.join(format!("launch_{model_hash}.json"));
+
+        let mut cfg_json = serde_json::json!({
+            "exe": chosen_path,
+            "args": worker_args,
+            "cwd": terminal_dir.to_string_lossy().to_string(),
+            "tokenizer": tok_dir.to_string_lossy().to_string(),
+            "model_name": model_display_name,
+            "display_name": model_display_name,
+            "lib_dirs": lib_dirs,
+            "port": profile.port,
+            "gpu": gpu_index,
+            "backend": if is_hip { "hip" } else { "cuda" },
+            "answer_room": false
+        });
+        let arch_hint = format!("{} {}", model.architecture, model_path).to_ascii_lowercase();
+        if arch_hint.contains("qwen4") {
+            cfg_json["arch"] = serde_json::json!("qwen4exp");
+        }
+
+        if let Some(mmproj) = mmproj_path {
+            let vision_cpu = profile.no_mmproj_offload
+                || profile.vision_cpu.unwrap_or(false)
+                || profile.vision_residency.as_deref().map(|s| s.trim() == "cpu").unwrap_or(false);
+            let vision_worker = if is_hip && !vision_cpu {
+                let hip_vis = worker_dir.join("strata-vision-hip.exe");
+                if hip_vis.is_file() { hip_vis } else { worker_dir.join("strata-vision.exe") }
+            } else {
+                worker_dir.join("strata-vision.exe")
+            };
+            if !vision_worker.is_file() {
+                return Err(format!(
+                    "已配置视觉模型（mmproj），但未在 PolyStrata 目录找到视觉编码器：{}",
+                    vision_worker.display()
+                ));
+            }
+            cfg_json["vision"] = serde_json::json!({
+                "exe": vision_worker.to_string_lossy().to_string(),
+                "mmproj": mmproj,
+                "model": model_path,
+                "gpu": !vision_cpu,
+            });
+        }
+
+        let serialized = serde_json::to_string_pretty(&cfg_json)
+            .map_err(|e| format!("序列化 PolyStrata 启动配置失败：{e}"))?;
+        std::fs::write(&config_path, serialized)
+            .map_err(|e| format!("写入 PolyStrata 启动配置失败：{e}"))?;
+
+        let mut cmd = Command::new(&python_exe);
+        cmd.current_dir(&terminal_dir);
+        cmd.env("PYTHONUNBUFFERED", "1");
+        cmd.env("PYTHONUTF8", "1");
+        if let Some(ref key) = effective_api_key {
+            cmd.env("STRATA_API_KEY", key);
+        }
+        cmd.arg(&serve_py)
+            .arg("--engine").arg("strata")
+            .arg("--config").arg(&config_path)
+            .arg("--host").arg(&profile.host)
+            .arg("--port").arg(profile.port.to_string())
+            .arg("--gpu").arg(gpu_index.to_string());
+        if profile.parallel > 1 {
+            cmd.arg("--parallel").arg(profile.parallel.clamp(1, 8).to_string());
+        }
+        cmd
+    } else {
+        let mut cmd = Command::new(&chosen_path);
+        // 自动将子进程工作目录（Cwd）切换到引擎根目录（如 E:\AI\ninfer-run），
+        // 确保与 NInferManager 官方启动机制 100% 一致，使相对路径（如 config/...）与引擎模块平滑加载
+        if let Some(engine_dir) = std::path::Path::new(&chosen_path).parent() {
+            let working_dir = if (engine_type == "ninfer" || engine_type == "ninfer_kvmem")
+                && engine_dir.parent().map(|p| p.join("config").is_dir()).unwrap_or(false)
+            {
+                engine_dir.parent().unwrap()
+            } else {
+                engine_dir
+            };
+            cmd.current_dir(working_dir);
+
+            // 自动探测并注入 unified 包自带的 runtime/cuda 动态库目录至 PATH，
+            // 解决 CUDA 13/12 等外部 cuBLAS 依赖 (如 cublas64_13.dll、cublasLt64_13.dll) 缺失导致的弹窗与退出
+            let mut current_ancestor = Some(engine_dir);
+            let mut found_cuda_dir = None;
+            for _ in 0..4 {
+                if let Some(dir) = current_ancestor {
+                    let cand = dir.join("runtime").join("cuda");
+                    if cand.is_dir() {
+                        found_cuda_dir = Some(cand);
+                        break;
+                    }
+                    current_ancestor = dir.parent();
+                } else {
+                    break;
+                }
+            }
+            if let Some(cuda_dir) = found_cuda_dir {
+                let current_path = std::env::var_os("PATH").unwrap_or_default();
+                let mut new_path = cuda_dir.into_os_string();
+                #[cfg(windows)]
+                new_path.push(";");
+                #[cfg(not(windows))]
+                new_path.push(":");
+                new_path.push(&current_path);
+                cmd.env("PATH", new_path);
+            }
+        }
+        cmd
+    };
+
+    if engine_type == "polystrata" || engine_type == "polystrata_kvmem" {
+        // PolyStrata / KVMem PolyStrata 参数已在上方构造完毕
+    } else if engine_type == "ninfer" || engine_type == "ninfer_kvmem" {
         // 0. 注入官方关键环境变量：跳过 Qwen 非必需的 Prefill 网格强制重排
         command.env("NINFER_PREFILL_ALIGN", "0");
 

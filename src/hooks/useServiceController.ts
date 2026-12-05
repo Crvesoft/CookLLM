@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
-import { checkOrphanServer, findSplitGroup, getPerformanceStats, getServerStatus, isTauri, killOrphanServer, readNinferRequestLog, splitInfoFromGroup, startServer, stopServer, type OrphanProcessItem, type ServerLifecyclePayload } from "../tauri";
+import { checkOrphanServer, findSplitGroup, getPerformanceStats, getServerStatus, isTauri, killOrphanServer, readNinferRequestLog, splitInfoFromGroup, startServer, stopServer, validateModelReady, type OrphanProcessItem, type ServerLifecyclePayload } from "../tauri";
 import type { AppConfig, GpuStats, InferenceMetrics, ModelAsset, Page, PerformanceStats, RealtimeTpsSample, ServerStatus, TokSample } from "../types";
 import { EMPTY_STATUS, InferenceTracker, RealtimeThroughputSampler, extractLlamaSlotSample, modelTitle, shallowEqualFields } from "../utils";
 import type { AppendLog, Translate } from "./types";
@@ -457,6 +457,31 @@ export function useServiceController({ config, configReady, pageRef, status, set
       appendLog(warnMsg, "stderr");
       if (pageRef.current !== "logs") setLogDockOpen(true);
       return;
+    }
+
+    if (isTauri()) {
+      const targetEngine = profile.engineId
+        ? config.engines?.find((e) => e.id === profile.engineId)
+        : config.engines?.find((e) => e.id === config.activeEngineId);
+      const isPolystrataEngine = targetEngine?.engineType === "polystrata" || targetEngine?.engineType === "polystrata_kvmem";
+      const isNinferEngine = targetEngine?.engineType === "ninfer"
+        || targetEngine?.engineType === "ninfer_kvmem"
+        || effectiveModel.path.toLowerCase().endsWith(".ninfer");
+      const resolvedSpec = profile.specType ?? (profile.mtp ? "mtp" : profile.mtpDraftPath?.trim() ? "draft" : "none");
+      const draftPath = isPolystrataEngine
+        ? (resolvedSpec === "draft" ? profile.mtpDraftPath?.trim() || undefined : undefined)
+        : !isNinferEngine && (resolvedSpec === "dflash" || resolvedSpec === "draft")
+          ? profile.mtpDraftPath?.trim() || undefined
+          : undefined;
+      try {
+        await validateModelReady(effectiveModel.path, profile.mmprojPath, draftPath);
+      } catch (error) {
+        const warnMsg = error instanceof Error ? error.message : String(error);
+        setToast(warnMsg);
+        appendLog(warnMsg, "stderr");
+        if (pageRef.current !== "logs") setLogDockOpen(true);
+        return;
+      }
     }
 
     const switching = Boolean(status.running || serviceStarting || startingModelId);

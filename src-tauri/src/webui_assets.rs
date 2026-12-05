@@ -240,11 +240,16 @@ pub(crate) fn prefetch_webui(app: AppHandle, build_hint: Option<String>, server_
 }
 
 fn engine_is_ninfer(path: &str, engine_type: Option<&str>) -> bool {
-    engine_type.map_or(false, |kind| kind.to_ascii_lowercase().contains("ninfer"))
-        || Path::new(path.trim())
-            .file_name()
-            .map(|name| name.to_string_lossy().to_ascii_lowercase().contains("ninfer"))
-            .unwrap_or(false)
+    engine_type.map_or(false, |kind| {
+        let low = kind.to_ascii_lowercase();
+        low.contains("ninfer") || low.contains("polystrata")
+    }) || Path::new(path.trim())
+        .file_name()
+        .map(|name| {
+            let low = name.to_string_lossy().to_ascii_lowercase();
+            low.contains("ninfer") || low.contains("strata-poly") || low.contains("polystrata")
+        })
+        .unwrap_or(false)
 }
 
 fn normalize_build(raw: &str) -> Option<String> {

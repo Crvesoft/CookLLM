@@ -4,6 +4,7 @@
  */
 import type { GgufCapacity } from "../src/profileEstimator";
 import { buildAutoProfiles, pickNinferEngine } from "../src/autoProfiles";
+import { assessExploreFileVram } from "../src/components/explore/vramFit";
 import { applyNinferEstimate, estimateNinferTiers } from "../src/ninferEstimator";
 import type { Profile } from "../src/types";
 import type { Translate } from "../src/hooks/types";
@@ -153,6 +154,35 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   checkTrue("GGUF 入库智能推荐可用", Boolean(buildAutoProfiles(swift, hw, fakeT, { isNinfer: false })));
   check("无引擎 ninfer 入库退回空（由调用方兜底）", buildAutoProfiles(swift, hw, fakeT, { isNinfer: true, engines: [] }), null);
   check("无显存入库退回空", buildAutoProfiles(swift, { ...hw, vramMb: 0 }, fakeT, { isNinfer: false }), null);
+}
+
+// 社区探索文件列表实时可跑性标注
+{
+  const hw8g = { vramTotalMb: 8192, systemRamMb: 32768, gpuName: "RTX 4060" };
+  const hw16g = { vramTotalMb: 16303, systemRamMb: 49152, gpuName: "RTX 5070 Ti" };
+  const gib = 1024 * 1024 * 1024;
+  check("社区文件忽略 README 等非模型文件", assessExploreFileVram({ name: "README.md", sizeBytes: 4096 }, null, hw8g, null, fakeT), null);
+  check("社区文件忽略 mmproj 视觉投影", assessExploreFileVram({ name: "mmproj-BF16.gguf", sizeBytes: 1.2 * gib }, null, hw8g, null, fakeT), null);
+  check("8G 显卡跑 4.5GB 模型判定 fit", assessExploreFileVram({ name: "qwen3-8b-Q4_K_M.gguf", sizeBytes: 4.5 * gib }, null, hw8g, null, fakeT)?.level, "fit");
+  check("8G 显卡跑 5.8GB 模型判定 tight", assessExploreFileVram({ name: "qwen3-9b-Q4_K_M.gguf", sizeBytes: 5.8 * gib }, null, hw8g, null, fakeT)?.level, "tight");
+  check("8G 显卡跑 7.2GB GGUF 判定 partial", assessExploreFileVram({ name: "qwen3-14b-IQ3_M.gguf", sizeBytes: 7.2 * gib }, null, hw8g, null, fakeT)?.level, "partial");
+  check("16G 显卡跑 14.5GB GGUF 判定 partial", assessExploreFileVram({ name: "qwen3.8-27b-Q4_XS.gguf", sizeBytes: 14.5 * gib }, null, hw16g, null, fakeT)?.level, "partial");
+  check("16G 显卡跑 18.3GB GGUF 判定 exceed", assessExploreFileVram({ name: "qwen3.8-27b-Q5_K_M.gguf", sizeBytes: 18.3 * gib }, null, hw16g, null, fakeT)?.level, "exceed");
+  check("16G 显卡跑 27.1GB GGUF 判定 exceed", assessExploreFileVram({ name: "qwen3.8-27b-Q8_0.gguf", sizeBytes: 27.1 * gib }, null, hw16g, null, fakeT)?.level, "exceed");
+  check("16G 显卡跑 17GB NInfer 判定 exceed", assessExploreFileVram({ name: "qwen3-27b.ninfer", sizeBytes: 17 * gib }, null, hw16g, null, fakeT)?.level, "exceed");
+
+  const shards = [
+    { name: "sub/Qwen3-32B-Q4_K_M-00001-of-00004.gguf", sizeBytes: 3.9 * gib },
+    { name: "sub/Qwen3-32B-Q4_K_M-00002-of-00004.gguf", sizeBytes: 3.9 * gib },
+    { name: "sub/Qwen3-32B-Q4_K_M-00003-of-00004.gguf", sizeBytes: 3.9 * gib },
+    { name: "sub/Qwen3-32B-Q4_K_M-00004-of-00004.gguf", sizeBytes: 3.8 * gib },
+  ];
+  const splitEval = assessExploreFileVram(shards[0], shards, hw16g, null, fakeT);
+  check("分卷 GGUF 自动累加整组体积（15.5GB 在 16G 显存判定 partial）", splitEval?.level, "partial");
+  const bigShards = shards.map((s) => ({ ...s, sizeBytes: 4.8 * gib }));
+  check("分卷 GGUF 超限（19.2GB 在 16G 显存判定 exceed）", assessExploreFileVram(bigShards[0], bigShards, hw16g, null, fakeT)?.level, "exceed");
+  check("分卷数量识别为 4", splitEval?.splitTotal, 4);
+  checkTrue("无硬件显存时退回兼容估算", assessExploreFileVram({ name: "small-Q4.gguf", sizeBytes: 3 * gib }, null, null, null, fakeT) !== null);
 }
 
 if (fail > 0) {

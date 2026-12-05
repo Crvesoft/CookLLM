@@ -1,0 +1,187 @@
+import type { MessageKey } from "../../i18n";
+import type { GpuVramStatus, HardwareInfo } from "../../tauri";
+import type { HfFile } from "../../types";
+
+export type ExploreVramLevel = "fit" | "tight" | "partial" | "exceed";
+
+export interface ExploreVramAssessment {
+  level: ExploreVramLevel;
+  label: string;
+  title: string;
+  totalBytes: number;
+  splitTotal: number | null;
+}
+
+type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+const SPLIT_SHARD_RE = /^(.*)[-_](\d+)[-_]of[-_](\d+)\.gguf$/i;
+
+/** 解析 GGUF 分卷文件名（如 `model-Q4_K_M-00001-of-00005.gguf`），非分卷返回 null。 */
+export function parseSplitShardName(name: string): { prefix: string; part: number; total: number } | null {
+  const match = name.trim().match(SPLIT_SHARD_RE);
+  if (!match) return null;
+  const part = Number(match[2]);
+  const total = Number(match[3]);
+  if (!Number.isInteger(part) || !Number.isInteger(total) || total < 2 || part < 1 || part > total) {
+    return null;
+  }
+  return { prefix: match[1], part, total };
+}
+
+/** 计算模型文件实际完整权重体积（分卷 GGUF 自动聚合整组大小）。 */
+export function resolveExploreModelSize(
+  file: HfFile,
+  allFiles?: HfFile[] | null,
+): { totalBytes: number; splitTotal: number | null } {
+  const shard = parseSplitShardName(file.name);
+  if (!shard) {
+    return { totalBytes: file.sizeBytes, splitTotal: null };
+  }
+  const key = shard.prefix.toLowerCase();
+  const matched = (allFiles ?? []).filter((item) => {
+    const parsed = parseSplitShardName(item.name);
+    return parsed !== null && parsed.total === shard.total && parsed.prefix.toLowerCase() === key;
+  });
+  if (matched.length === shard.total && matched.every((item) => item.sizeBytes > 0)) {
+    const totalBytes = matched.reduce((sum, item) => sum + item.sizeBytes, 0);
+    return { totalBytes, splitTotal: shard.total };
+  }
+  if (matched.length > 0) {
+    const knownSum = matched.reduce((sum, item) => sum + Math.max(0, item.sizeBytes), 0);
+    if (knownSum > 0) {
+      return { totalBytes: Math.round((knownSum / matched.length) * shard.total), splitTotal: shard.total };
+    }
+  }
+  return { totalBytes: file.sizeBytes * shard.total, splitTotal: shard.total };
+}
+
+function isRunnableModelFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (!lower.endsWith(".gguf") && !lower.endsWith(".ninfer")) return false;
+  // 排除多模态视觉投影文件（mmproj 仅作附属权重挂载，不单独作为对话模型运行）
+  if (/(^|[-_./])mmproj/i.test(lower)) return false;
+  return true;
+}
+
+const fmtGb = (mb: number): string => (mb / 1024).toFixed(1);
+
+/**
+ * 结合本机实时显卡显存 / 系统内存评估社区模型文件的可运行性，返回分级徽标与详细提示。
+ * 非模型文件（如 README / config / mmproj）或无大小信息时返回 null。
+ */
+export function assessExploreFileVram(
+  file: HfFile,
+  allFiles: HfFile[] | null | undefined,
+  hardware: Pick<HardwareInfo, "vramTotalMb" | "systemRamMb" | "gpuName"> | null | undefined,
+  vramStatus: Pick<GpuVramStatus, "totalMb" | "freeMb"> | null | undefined,
+  t: TranslateFn,
+): ExploreVramAssessment | null {
+  if (!isRunnableModelFile(file.name) || !file.sizeBytes || file.sizeBytes <= 0) {
+    return null;
+  }
+
+  const { totalBytes, splitTotal } = resolveExploreModelSize(file, allFiles);
+  const sizeGb = (totalBytes / GIB).toFixed(1);
+  const vramMb = vramStatus?.totalMb ?? hardware?.vramTotalMb ?? 0;
+  const freeMb = vramStatus?.freeMb ?? null;
+  const ramMb = hardware?.systemRamMb ?? 0;
+
+  if (vramMb <= 0) {
+    const gb = totalBytes / GIB;
+    const label = gb >= 24
+      ? t("explore.vramShare")
+      : gb >= 8
+        ? t("explore.vramFit", { vram: "16G" })
+        : t("explore.vramLight");
+    const level: ExploreVramLevel = gb >= 24 ? "partial" : "fit";
+    const title = splitTotal
+      ? t("explore.vramTooltipSplitFallback", { size: sizeGb, count: splitTotal })
+      : t("explore.vramTooltipFallback", { size: sizeGb });
+    return { level, label, title, totalBytes, splitTotal };
+  }
+
+  const isNinfer = file.name.toLowerCase().endsWith(".ninfer");
+  const weightsMb = totalBytes / MIB;
+  const overheadMb = isNinfer ? 1536 + weightsMb * 0.02 : 384 + weightsMb * 0.045;
+  const safeBudgetMb = Math.max(0, Math.min(vramMb * 0.93, vramMb - 1024));
+  const tightBudgetMb = Math.max(0, vramMb - 512);
+  const minKvMb = Math.min(1536, Math.max(256, weightsMb * 0.08));
+  const comfortKvMb = Math.min(3072, Math.max(512, weightsMb * 0.22));
+  const minRequiredMb = weightsMb + overheadMb + minKvMb;
+  const comfortRequiredMb = weightsMb + overheadMb + comfortKvMb;
+
+  const vramGb = fmtGb(vramMb);
+  const freeNote = freeMb != null
+    ? (freeMb < minRequiredMb
+        ? t("explore.vramFreeTightNote", { free: fmtGb(freeMb) })
+        : t("explore.vramFreeOkNote", { free: fmtGb(freeMb) }))
+    : "";
+  const sizePart = splitTotal
+    ? t("explore.vramSizeSplitPart", { size: sizeGb, count: splitTotal })
+    : t("explore.vramSizePart", { size: sizeGb });
+
+  if (comfortRequiredMb <= safeBudgetMb) {
+    return {
+      level: "fit",
+      label: t("explore.vramFitGpu"),
+      title: `${sizePart} · ${t("explore.vramTipFit", { need: fmtGb(comfortRequiredMb), vram: vramGb })}${freeNote}`,
+      totalBytes,
+      splitTotal,
+    };
+  }
+
+  if (minRequiredMb <= safeBudgetMb || weightsMb + overheadMb + 256 <= tightBudgetMb) {
+    return {
+      level: "tight",
+      label: t("explore.vramTightGpu"),
+      title: `${sizePart} · ${t("explore.vramTipTight", { need: fmtGb(minRequiredMb), vram: vramGb })}${freeNote}`,
+      totalBytes,
+      splitTotal,
+    };
+  }
+
+  if (isNinfer) {
+    return {
+      level: "exceed",
+      label: t("explore.vramExceed"),
+      title: `${sizePart} · ${t("explore.vramTipNinferExceed", { need: fmtGb(minRequiredMb), vram: vramGb })}${freeNote}`,
+      totalBytes,
+      splitTotal,
+    };
+  }
+
+  // 密集模型权重卸载比例低于 ~72% 时，大量层需落回系统内存读写，交互生成速度极慢，直接提示显存不足
+  const availableForWeightsMb = Math.max(0, safeBudgetMb - overheadMb - minKvMb);
+  const offloadRatio = weightsMb > 0 ? availableForWeightsMb / weightsMb : 0;
+
+  if (ramMb > 0 && minRequiredMb > vramMb + ramMb * 0.85) {
+    return {
+      level: "exceed",
+      label: t("explore.vramExceed"),
+      title: `${sizePart} · ${t("explore.vramTipMemExceed", { vram: vramGb, ram: fmtGb(ramMb) })}${freeNote}`,
+      totalBytes,
+      splitTotal,
+    };
+  }
+
+  if (offloadRatio < 0.72) {
+    const pct = Math.max(1, Math.min(99, Math.round(offloadRatio * 100)));
+    return {
+      level: "exceed",
+      label: t("explore.vramExceed"),
+      title: `${sizePart} · ${t("explore.vramTipHeavyCpu", { vram: vramGb, pct })}${freeNote}`,
+      totalBytes,
+      splitTotal,
+    };
+  }
+
+  return {
+    level: "partial",
+    label: t("explore.vramPartialCpu"),
+    title: `${sizePart} · ${t("explore.vramTipPartial", { vram: vramGb })}${freeNote}`,
+    totalBytes,
+    splitTotal,
+  };
+}

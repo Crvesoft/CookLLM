@@ -3,11 +3,11 @@ export type Page = "models" | "explore" | "playground" | "profiles" | "lab" | "s
 /** 界面主题 */
 export type Theme = "dark" | "light";
 
-/** 引擎架构类型：llamacpp | ninfer | ninfer_kvmem */
-export type EngineType = "llamacpp" | "ninfer" | "ninfer_kvmem";
+/** 引擎架构类型：llamacpp | ninfer | ninfer_kvmem | polystrata | polystrata_kvmem */
+export type EngineType = "llamacpp" | "ninfer" | "ninfer_kvmem" | "polystrata" | "polystrata_kvmem";
 
-/** llama.cpp 计算后端 */
-export type LlamaBackend = "cuda" | "vulkan" | "cpu";
+/** 引擎计算后端 */
+export type LlamaBackend = "cuda" | "hip" | "vulkan" | "cpu";
 
 /** 网络代理模式 */
 export type ProxyMode = "system" | "manual" | "direct";
@@ -168,6 +168,18 @@ export interface Profile {
   deviceSnapshotSlots?: number;
   /** ninfer 专属：保留历史思考（--preserve-thinking），在后续多轮对话中保留助手的思考过程 */
   preserveThinking?: boolean;
+  /** PolyStrata 专属：显存安全预留 MiB（--vram-reserve-mib；原版默认 768，KVMem 版默认 256） */
+  vramReserveMib?: number;
+  /** PolyStrata 专属：内存专家池上限 MiB（--ram-experts-mib；-1 关闭以保速度，-2 自动，>0 指定 MiB） */
+  ramExpertsMib?: number;
+  /** 原版 PolyStrata 专属：专家热度剖析文件路径（--expert-profile FILE，可选） */
+  expertProfilePath?: string;
+  /** 原版 PolyStrata 专属：显存专家路由偏置（--cache-bias F，默认 0 关闭） */
+  polyCacheBias?: number;
+  /** 原版 PolyStrata 专属：CPU 尾部专家跳过阈值（--tail-skip N，默认 0 关闭） */
+  polyTailSkip?: number;
+  /** 原版 PolyStrata 专属：异步延迟计算秩（--defer-rank N，-1 关闭，>=0 开启） */
+  polyDeferRank?: number;
 }
 
 /** 托管的 llama.cpp / ninfer 引擎分支版本 */

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf } from "../autoProfiles";
+import { parseSplitShardName } from "../components/explore/vramFit";
 import { findSplitGroup, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, pickModelsDir, removeLocalFile, revealInFolder } from "../tauri";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, DownloadErrorCode, DownloadErrorPayload, ModelAsset, ModelDownloadProgress } from "../types";
 import { ACCENTS, fileName, parseQuantization } from "../utils";
@@ -103,12 +104,23 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
     return root + "/" + sanitized + "/" + task.file;
   };
 
-  /** 清理某任务在本地的缓存文件：目标文件 + .part 断点文件（已入库的完成任务由调用方跳过） */
+  /** 清理某任务在本地的缓存文件：.part 断点文件与未入库的残留文件（已登记到模型库的文件不误删） */
   const removeTaskFiles = (task: ActiveDownload) => {
     const file = getTaskFilePath(task);
     if (file) {
-      void removeLocalFile(file).catch(() => undefined);
+      const lower = file.toLowerCase();
+      const isRegistered = configRef.current.models.some((model) =>
+        model.path.toLowerCase() === lower ||
+        (model.splitInfo?.parts || []).some((part) => part.toLowerCase() === lower),
+      );
+      if (!isRegistered) {
+        void removeLocalFile(file).catch(() => undefined);
+      }
       void removeLocalFile(file + ".part").catch(() => undefined);
+      const legacyPart = file.replace(/\.[^.\\/]+$/, ".part");
+      if (legacyPart !== file) {
+        void removeLocalFile(legacyPart).catch(() => undefined);
+      }
     }
   };
 
@@ -123,14 +135,31 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
         return;
       }
 
+      // 分卷并行下载时，若同组还有其他分卷正在下载中，先标记当前分卷完成，等全部下载完再统一探测/入库，
+      // 避免提前入库或仅凭后半卷兜底生成不完整预设
+      const downloadedShard = parseSplitShardName(fileBaseName);
+      const hasActiveSiblingSplit = Boolean(
+        downloadedShard &&
+        downloadsRef.current.some((item) => {
+          if (item.taskId === download.taskId || item.status !== "active") return false;
+          if (item.repo !== download.repo) return false;
+          const sibling = parseSplitShardName(fileName(item.file));
+          return Boolean(
+            sibling &&
+            sibling.total === downloadedShard.total &&
+            sibling.prefix.toLowerCase() === downloadedShard.prefix.toLowerCase(),
+          );
+        }),
+      );
+      if (hasActiveSiblingSplit) {
+        patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
+        setToast(t("toast.downloadSplitPartWaiting", { name: fileBaseName }));
+        return;
+      }
+
       // 下载耗时数分钟，期间用户可能改过设置：读最新 config 而非发起下载时的闭包快照，
       // 否则 persist 会把用户中途修改的主题 / 语言 / 代理等一并回滚
       const currentConfig = configRef.current;
-      const existing = new Set(currentConfig.models.map((model) => model.path.toLowerCase()));
-      if (existing.has(path.toLowerCase())) {
-        patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
-        return;
-      }
       const isNinfer = path.toLowerCase().endsWith(".ninfer");
       const isGguf = path.toLowerCase().endsWith(".gguf");
       const splitGroup = isGguf ? await findSplitGroup(path).catch(() => null) : null;
@@ -151,24 +180,59 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
               missingParts: splitGroup.missingParts && splitGroup.missingParts.length > 0 ? splitGroup.missingParts : undefined,
             },
           };
-          // 先前若先下载到非首卷（读不到 GGUF 头），补齐后按首卷重新识别元数据
+          // 先前若先下载到非首卷（读不到 GGUF 头），补齐后按首卷重新识别元数据并补全智能推荐预设
           if (!merged.splitInfo?.missingParts && existingSplitModel.metadataSource === "filename") {
             const meta = await inspectGguf(splitGroup.primaryPath).catch(() => null);
             if (meta && (meta.architecture || meta.quantization || meta.parameters)) {
+              const hardware = await getHardwareInfo().catch(() => null);
+              const auto = buildAutoProfiles(
+                meta.blockCount > 0 && meta.weightsBytes > 0
+                  ? {
+                      blockCount: meta.blockCount,
+                      attentionLayerCount: meta.attentionLayerCount,
+                      headCountKv: meta.headCountKv,
+                      headDim: meta.headDim,
+                      contextLength: meta.contextLength,
+                      weightsBytes: meta.weightsBytes,
+                    }
+                  : null,
+                {
+                  vramMb: hardware?.vramTotalMb ?? 0,
+                  cpuThreads: hardware?.cpuThreads ?? 0,
+                  systemRamMb: hardware?.systemRamMb ?? 0,
+                  nvfp4Supported: nvfp4SupportedOf(hardware ?? {}),
+                },
+                t,
+                { isNinfer, engines: currentConfig.engines },
+              );
               merged = {
                 ...merged,
                 architecture: meta.architecture || merged.architecture,
                 quantization: parseQuantization(splitGroup.primaryPath, "") || meta.quantization || merged.quantization,
                 parameters: meta.parameters || merged.parameters,
                 metadataSource: "gguf",
+                ...(auto && existingSplitModel.profiles.length <= 1
+                  ? { profiles: auto.profiles, defaultProfileId: auto.defaultProfileId }
+                  : {}),
               };
             }
           }
           const updatedModels = currentConfig.models.map((m) => (m.id === existingSplitModel.id ? merged : m));
           patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
-          await persist({ ...currentConfig, models: updatedModels });
+          await persist(
+            { ...currentConfig, models: updatedModels },
+            merged.splitInfo?.missingParts?.length
+              ? t("toast.downloadIncompleteSplit", { name: merged.displayName || merged.name, found: merged.splitInfo.found, total: merged.splitInfo.total })
+              : t("toast.splitMerged", { name: merged.displayName || merged.name }),
+          );
           return;
         }
+      }
+
+      const existing = new Set(currentConfig.models.map((model) => model.path.toLowerCase()));
+      if (existing.has(path.toLowerCase())) {
+        patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
+        return;
       }
 
       let targetPath = path;
@@ -235,7 +299,10 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
       setJustImportedIds((previous) => new Set(previous).add(model.id));
       window.setTimeout(() => { setJustImportedIds((previous) => { const next = new Set(previous); next.delete(model.id); return next; }); }, 6000);
       patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
-      await persist({ ...currentConfig, models: [...currentConfig.models, model] }, t("toast.downloadImported", { name: targetName }));
+      const importMsg = splitGroup?.missingParts?.length
+        ? t("toast.downloadIncompleteSplit", { name: targetName, found: splitGroup.found, total: splitGroup.total })
+        : t("toast.downloadImported", { name: targetName });
+      await persist({ ...currentConfig, models: [...currentConfig.models, model] }, importMsg);
     } catch (error) {
       appendLog(t("log.saveConfigFailed", { error: String(error) }), "stderr");
     }

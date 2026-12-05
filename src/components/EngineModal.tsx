@@ -21,9 +21,15 @@ function inferBranchName(filePath: string, fileName?: string): string {
   const parts = normalized.split("/").filter(Boolean);
   const rawExe = (fileName || parts[parts.length - 1] || "").replace(/\.exe$/i, "");
 
-  // 若为专用定制或分支编译产物（如 ninfer / ninfer-kvmem / llama-kvmem-server）
+  // 若为专用定制或分支编译产物（如 polystrata / ninfer / ninfer-kvmem / llama-kvmem-server）
   const lower = rawExe.toLowerCase();
   const pathLower = filePath.toLowerCase();
+  if (lower === "strata-poly" || lower.includes("strata-poly") || lower.includes("polystrata")) {
+    if (pathLower.includes("kvmem") || pathLower.includes("workers\\polystrata") || pathLower.includes("workers/polystrata")) {
+      return "KVMem PolyStrata";
+    }
+    return "PolyStrata";
+  }
   if (lower.includes("ninfer") && (lower.includes("kvmem") || pathLower.includes("kvmem"))) {
     return "NInfer KVMem";
   }
@@ -386,6 +392,7 @@ export default function EngineModal({ engine, isDefault = false, onSave, onClose
                   onChange={(e) => setBackend(e.target.value)}
                 >
                   <option value="cuda">CUDA (NVIDIA)</option>
+                  <option value="hip">HIP / ROCm (AMD)</option>
                   <option value="vulkan">Vulkan (AMD / Intel / Multi-GPU)</option>
                   <option value="cpu">CPU (Generic)</option>
                 </select>

@@ -12,6 +12,7 @@
   /* 高于页面卡片/吸顶栏，保证胶囊下拉不被内容遮挡 */
   z-index: 150;
   flex: none;
+  min-width: 0;
   height: 62px;
   display: flex;
   align-items: center;
@@ -27,16 +28,22 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   color: #626d80;
   font-size: 15px;
 }
 
 .breadcrumbs strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: #cbd5e1;
   font-weight: 600;
 }
 
 .topbar-beta-pill {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -60,6 +67,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin-left: auto;
   padding-right: 14px;
 }
@@ -522,6 +530,7 @@ select option:checked {
 /* flex:1 替代固定视口高度；Dock 展开时主区自动让出空间（悬浮抽屉已移除，无需底部留白） */
 .main-content {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   padding: 22px 28px;
   overflow: auto;

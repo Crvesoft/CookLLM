@@ -64,6 +64,24 @@
   white-space: nowrap
 }
 
+.hf-vram-tag.tight {
+  color: #7dd3fc;
+  background: #102430;
+  border-color: #25536d
+}
+
+.hf-vram-tag.partial {
+  color: #f4b454;
+  background: #2b2010;
+  border-color: #5b401a
+}
+
+.hf-vram-tag.exceed {
+  color: #fda4af;
+  background: #2c141d;
+  border-color: #6a3041
+}
+
 .hf-download-btn.queued {
   color: #62dca7;
   border-color: #2b5948;

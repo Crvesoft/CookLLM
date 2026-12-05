@@ -38,6 +38,17 @@ export function detectEngineType(path?: string): EngineType {
   if (!path) return "llamacpp";
   const lower = path.toLowerCase();
   const file = lower.split(/[\/\\]/).pop() || lower;
+  if (
+    file === "strata-poly.exe"
+    || file === "strata-poly"
+    || file.includes("strata-poly")
+    || file.includes("polystrata")
+  ) {
+    if (lower.includes("kvmem") || lower.includes("workers\\polystrata") || lower.includes("workers/polystrata")) {
+      return "polystrata_kvmem";
+    }
+    return "polystrata";
+  }
   if (file.includes("ninfer") && (file.includes("kvmem") || lower.includes("kvmem"))) {
     return "ninfer_kvmem";
   }
@@ -47,19 +58,33 @@ export function detectEngineType(path?: string): EngineType {
   return "llamacpp";
 }
 
-/** 获取引擎架构类型元数据（key 与规范显示名称：llama.cpp | ninfer | kvmem-ninfer） */
+/** 获取引擎架构类型元数据（key 与规范显示名称：llama.cpp | ninfer | kvmem-ninfer | polystrata | kvmem-polystrata） */
 export function getEngineTypeDisplay(
   engineType?: string | null,
   path?: string | null,
-): { key: EngineType; label: "llama.cpp" | "ninfer" | "kvmem-ninfer" } {
+): { key: EngineType; label: "llama.cpp" | "ninfer" | "kvmem-ninfer" | "polystrata" | "kvmem-polystrata" } {
   let key: EngineType = "llamacpp";
-  if (engineType === "ninfer_kvmem" || engineType === "ninfer" || engineType === "llamacpp") {
+  if (
+    engineType === "polystrata_kvmem"
+    || engineType === "polystrata"
+    || engineType === "ninfer_kvmem"
+    || engineType === "ninfer"
+    || engineType === "llamacpp"
+  ) {
     key = engineType;
   } else if (path) {
     key = detectEngineType(path);
   }
   const label =
-    key === "ninfer_kvmem" ? "kvmem-ninfer" : key === "ninfer" ? "ninfer" : "llama.cpp";
+    key === "polystrata_kvmem"
+      ? "kvmem-polystrata"
+      : key === "polystrata"
+        ? "polystrata"
+        : key === "ninfer_kvmem"
+          ? "kvmem-ninfer"
+          : key === "ninfer"
+            ? "ninfer"
+            : "llama.cpp";
   return { key, label };
 }
 
@@ -1619,6 +1644,8 @@ export function formatEngineBackend(
       const match = b.match(/(?:cuda[-_]?|cu)(\d+(?:\.\d+)?)/i);
       base = match && match[1] ? `CUDA ${match[1]}` : "CUDA";
     }
+  } else if (b === "hip" || b === "rocm") {
+    base = "HIP";
   } else if (b === "vulkan") {
     base = "Vulkan";
   } else if (b === "cpu") {
@@ -1627,6 +1654,12 @@ export function formatEngineBackend(
     base = backend?.toUpperCase() || "CUDA";
   }
 
+  if (engineType === "polystrata_kvmem") {
+    return base.toLowerCase().includes("kvmem") ? base : `${base} · PolyStrata KVMem`;
+  }
+  if (engineType === "polystrata") {
+    return base.toLowerCase().includes("polystrata") ? base : `${base} · PolyStrata`;
+  }
   if (engineType === "ninfer_kvmem") {
     return base.toLowerCase().includes("kvmem") ? base : `${base} · KVMem`;
   }

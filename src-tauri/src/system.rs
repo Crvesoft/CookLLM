@@ -76,6 +76,32 @@ fn find_nvidia_smi() -> Option<PathBuf> {
     found
 }
 
+/// 查询指定序号 NVIDIA GPU 的完整 UUID（格式如 GPU-xxxxxxxx-...），供 PolyStrata CUDA 引擎 --gpu 参数使用。
+pub(crate) fn query_nvidia_gpu_uuid(device_index: usize) -> Option<String> {
+    let path = find_nvidia_smi()?;
+    let mut command = std::process::Command::new(&path);
+    command
+        .args(["--query-gpu=uuid", "--format=csv,noheader"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let uuids: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("GPU-"))
+        .collect();
+    uuids.get(device_index).map(|u| (*u).to_string())
+}
+
 /// 查询一次 GPU 指标（单位 MiB / % / W）；多卡取第一行即 GPU0。无 NVIDIA 驱动时返回 None。
 fn query_gpu_stats() -> Option<GpuStats> {
     let path = find_nvidia_smi()?;
@@ -136,6 +162,85 @@ pub(crate) struct GpuInfo {
     supported: bool,
     /// GPU 总显存（MiB；无独显 / 非 NVIDIA 驱动时为空）
     vram_total_mb: Option<f64>,
+}
+
+/// GPU 实时显存占用与剩余快照（MiB），供社区探索页实时可跑性标注使用。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GpuVramStatus {
+    vendor: String,
+    supported: bool,
+    total_mb: Option<f64>,
+    used_mb: Option<f64>,
+    free_mb: Option<f64>,
+}
+
+fn parse_nvidia_smi_vram_csv(line: &str) -> Option<(f64, f64, f64)> {
+    let fields: Vec<&str> = line.split(',').map(|field| field.trim()).collect();
+    let total_mb = fields.first()?.parse::<f64>().ok()?;
+    let used_mb = fields.get(1)?.parse::<f64>().ok()?;
+    let free_mb = fields
+        .get(2)
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or_else(|| (total_mb - used_mb).max(0.0));
+    Some((total_mb, used_mb, free_mb))
+}
+
+fn query_gpu_vram_status() -> GpuVramStatus {
+    let Some(path) = find_nvidia_smi() else {
+        return GpuVramStatus {
+            vendor: "unknown".into(),
+            supported: false,
+            total_mb: None,
+            used_mb: None,
+            free_mb: None,
+        };
+    };
+    let mut command = std::process::Command::new(&path);
+    command
+        .args([
+            "--query-gpu=memory.total,memory.used,memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let parsed = command.output().ok().and_then(|output| {
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let line = text.lines().find(|line| !line.trim().is_empty())?;
+        parse_nvidia_smi_vram_csv(line)
+    });
+    match parsed {
+        Some((total_mb, used_mb, free_mb)) => GpuVramStatus {
+            vendor: "nvidia".into(),
+            supported: true,
+            total_mb: Some(total_mb),
+            used_mb: Some(used_mb),
+            free_mb: Some(free_mb),
+        },
+        None => GpuVramStatus {
+            vendor: "nvidia".into(),
+            supported: false,
+            total_mb: None,
+            used_mb: None,
+            free_mb: None,
+        },
+    }
+}
+
+/// 实时读取显卡总显存、已用显存与真实空闲显存（MiB；异步放到阻塞线程池避免卡住 UI）。
+#[tauri::command]
+pub(crate) async fn get_gpu_vram_status() -> Result<GpuVramStatus, String> {
+    tauri::async_runtime::spawn_blocking(query_gpu_vram_status)
+        .await
+        .map_err(|_| "显存查询任务已中断".into())
 }
 
 /// 探测显卡厂商 / 显存：NVIDIA 通过 nvidia-smi.exe（System32）并顺带读取总显存，
@@ -836,4 +941,22 @@ pub(crate) fn get_local_ip() -> LocalIpInfo {
     });
 
     LocalIpInfo { primary_ip }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_nvidia_smi_vram_csv;
+
+    #[test]
+    fn parse_nvidia_smi_vram_csv_reads_total_used_free() {
+        assert_eq!(
+            parse_nvidia_smi_vram_csv("16303, 2239, 13757"),
+            Some((16303.0, 2239.0, 13757.0))
+        );
+        assert_eq!(
+            parse_nvidia_smi_vram_csv("8192, 1500, N/A"),
+            Some((8192.0, 1500.0, 6692.0))
+        );
+        assert_eq!(parse_nvidia_smi_vram_csv("N/A, N/A, N/A"), None);
+    }
 }

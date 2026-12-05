@@ -234,6 +234,24 @@ pub(crate) struct Profile {
     /// ninfer 专属：保留历史思考（--preserve-thinking）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preserve_thinking: Option<bool>,
+    /// PolyStrata 专属：显存安全预留 MiB（--vram-reserve-mib；原版默认 768，KVMem 版默认 256）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vram_reserve_mib: Option<u32>,
+    /// PolyStrata 专属：内存专家池上限 MiB（--ram-experts-mib；-1 关闭以保 Decode 速度，-2 自动，>0 指定 MiB）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ram_experts_mib: Option<i32>,
+    /// 原版 PolyStrata 专属：专家热度剖析文件路径（--expert-profile FILE，可选）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expert_profile_path: Option<String>,
+    /// 原版 PolyStrata 专属：显存专家路由偏置（--cache-bias F，默认 0 关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poly_cache_bias: Option<f32>,
+    /// 原版 PolyStrata 专属：CPU 尾部专家跳过阈值（--tail-skip N，默认 0 关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poly_tail_skip: Option<u32>,
+    /// 原版 PolyStrata 专属：异步延迟计算秩（--defer-rank N，-1 关闭，>=0 开启）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poly_defer_rank: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,6 +568,12 @@ impl Default for AppConfig {
                 use_alt_prefix_caching: None,
                 device_snapshot_slots: None,
                 preserve_thinking: None,
+                vram_reserve_mib: None,
+                ram_experts_mib: None,
+                expert_profile_path: None,
+                poly_cache_bias: None,
+                poly_tail_skip: None,
+                poly_defer_rank: None,
             }],
             theme: None,
             custom_tags: Vec::new(),

@@ -1,6 +1,7 @@
 import { ExternalLink, FolderOpen, Loader2, X } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { useI18n } from "../../i18n";
+import type { GpuVramStatus, HardwareInfo } from "../../tauri";
 import type { DiskUsage, HfFile, HfModel, ModelDownloadProgress } from "../../types";
 import { formatBytes } from "../../utils";
 import FileRow from "./FileRow";
@@ -13,6 +14,8 @@ interface FileModalProps {
   filesError: string | null;
   preferredBits: number[] | null;
   diskUsage: DiskUsage | null;
+  hardwareInfo?: HardwareInfo | null;
+  vramStatus?: GpuVramStatus | null;
   progressMap: Record<string, ModelDownloadProgress>;
   queuedKeys: Set<string>;
   onDownloadFile: (file: HfFile) => void;
@@ -22,7 +25,7 @@ interface FileModalProps {
 }
 
 /** 通用文件下载弹窗：热门卡 / 模型列表共用，页面不滚动、卡片不内嵌展开 */
-export default function FileModal({ model, files, filesLoading, filesError, preferredBits, diskUsage, progressMap, queuedKeys, onDownloadFile, onCancelDownloadFile, onPickModelsDir, onClose }: FileModalProps) {
+export default function FileModal({ model, files, filesLoading, filesError, preferredBits, diskUsage, hardwareInfo, vramStatus, progressMap, queuedKeys, onDownloadFile, onCancelDownloadFile, onPickModelsDir, onClose }: FileModalProps) {
   const { t } = useI18n();
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
@@ -41,6 +44,12 @@ export default function FileModal({ model, files, filesLoading, filesError, pref
     });
     return copy;
   }, [files, preferredBits]);
+  const vramTotalMb = vramStatus?.totalMb ?? hardwareInfo?.vramTotalMb ?? 0;
+  const gpuSummary = vramTotalMb > 0
+    ? (vramStatus?.freeMb != null
+        ? t("explore.modalGpuFreeInfo", { vram: (vramTotalMb / 1024).toFixed(1), free: (vramStatus.freeMb / 1024).toFixed(1) })
+        : t("explore.modalGpuInfo", { vram: (vramTotalMb / 1024).toFixed(1) }))
+    : null;
   return (
     <div className="file-modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <section className="file-modal">
@@ -61,7 +70,7 @@ export default function FileModal({ model, files, filesLoading, filesError, pref
                 <ExternalLink size={14} />
               </button>
             </div>
-            <span>⭐ {model.likes.toLocaleString()} · ⬇ {model.downloads.toLocaleString()} · {t("explore.fileCount", { count: files !== null ? files.length : (model.ggufCount >= 0 ? model.ggufCount : "—") })}</span>
+            <span>⭐ {model.likes.toLocaleString()} · ⬇ {model.downloads.toLocaleString()} · {t("explore.fileCount", { count: files !== null ? files.length : (model.ggufCount >= 0 ? model.ggufCount : "—") })}{gpuSummary ? ` · ${gpuSummary}` : ""}</span>
           </div>
           <button className="ghost-icon" title={t("ariaClose")} onClick={onClose}><X size={18} /></button>
         </header>
@@ -78,7 +87,7 @@ export default function FileModal({ model, files, filesLoading, filesError, pref
               : (
                 <div className="hf-files-list">
                   {ordered.map((file) => (
-                    <FileRow key={file.name} file={file} disabled={false} preferred={isPreferredFile(file.name)} queued={queuedKeys.has(model.id + "::" + file.name)} progress={progressMap[model.id + "::" + file.name]} onDownload={onDownloadFile} onCancel={onCancelDownloadFile} />
+                    <FileRow key={file.name} file={file} allFiles={files} hardware={hardwareInfo} vramStatus={vramStatus} disabled={false} preferred={isPreferredFile(file.name)} queued={queuedKeys.has(model.id + "::" + file.name)} progress={progressMap[model.id + "::" + file.name]} onDownload={onDownloadFile} onCancel={onCancelDownloadFile} />
                   ))}
                 </div>
               )

@@ -24,6 +24,20 @@ export async function startServer(modelId: string, profileId: string): Promise<S
   return invoke<ServerStatus>("start_server", { modelId, profileId });
 }
 
+/** 启动前校验模型文件、分卷、`.part` 缓存及 GGUF 二进制完整性；不完整时抛出可读错误。 */
+export async function validateModelReady(
+  modelPath: string,
+  mmprojPath?: string,
+  draftPath?: string,
+): Promise<string> {
+  if (!isTauri()) return modelPath;
+  return invoke<string>("validate_model_ready", {
+    modelPath,
+    mmprojPath: mmprojPath?.trim() || null,
+    draftPath: draftPath?.trim() || null,
+  });
+}
+
 export async function stopServer(): Promise<ServerStatus> {
   return invoke<ServerStatus>("stop_server");
 }
@@ -182,6 +196,19 @@ export interface GpuInfo {
 export async function getGpuInfo(): Promise<GpuInfo | null> {
   if (!isTauri()) return null;
   return invoke<GpuInfo>("get_gpu_info");
+}
+
+export interface GpuVramStatus {
+  vendor: string;
+  supported: boolean;
+  totalMb?: number | null;
+  usedMb?: number | null;
+  freeMb?: number | null;
+}
+
+export async function getGpuVramStatus(): Promise<GpuVramStatus | null> {
+  if (!isTauri()) return null;
+  return invoke<GpuVramStatus>("get_gpu_vram_status");
 }
 
 export interface GgufMeta {

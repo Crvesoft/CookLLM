@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import { hfListFiles, hfSearch, hfTrending, msListFiles, msSearch, msTrending, type FormatFilter } from "../tauri";
+import { getGpuVramStatus, getHardwareInfo, hfListFiles, hfSearch, hfTrending, msListFiles, msSearch, msTrending, type FormatFilter, type GpuVramStatus, type HardwareInfo } from "../tauri";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, HfFile, HfModel, ModelDownloadProgress } from "../types";
 import { cn, formatBytes, humanSpeed } from "../utils";
 import ConfirmModal from "./ConfirmModal";
@@ -133,6 +133,9 @@ export default function ExplorePage(props: Props) {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => props.config.exploreSidebarCollapsed ?? false);
   const [isNarrow, setIsNarrow] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width:1180px)").matches);
+  const [hardwareInfo, setHardwareInfo] = useState<HardwareInfo | null>(null);
+  const [vramStatus, setVramStatus] = useState<GpuVramStatus | null>(null);
+  const hardwareFetchedRef = useRef(false);
   const searchSeq = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
@@ -204,10 +207,15 @@ export default function ExplorePage(props: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [props.visible]);
 
-  // 初始化及切换社区源：加载趋势榜单
+  // 初始化及切换社区源：加载趋势榜单，并懒加载本机硬件与实时显存信息供文件可跑性标注使用
   useEffect(() => {
     if (props.visible) {
       void refreshTrending();
+      if (!hardwareFetchedRef.current) {
+        hardwareFetchedRef.current = true;
+        void getHardwareInfo().then((info) => { if (info) setHardwareInfo(info); }).catch(() => {});
+      }
+      void getGpuVramStatus().then((st) => { if (st) setVramStatus(st); }).catch(() => {});
     }
   }, [props.visible, communitySource]);
 
@@ -360,6 +368,11 @@ export default function ExplorePage(props: Props) {
   const openFilesRef = useRef((_model: HfModel) => {});
   openFilesRef.current = (model: HfModel) => {
     setModalModel(model);
+    void getGpuVramStatus().then((st) => { if (st) setVramStatus(st); }).catch(() => {});
+    if (!hardwareFetchedRef.current) {
+      hardwareFetchedRef.current = true;
+      void getHardwareInfo().then((info) => { if (info) setHardwareInfo(info); }).catch(() => {});
+    }
     const isMs = model.source === "ms";
     const cacheKey = `${model.id}::${formatFilter}`;
     if (filesMap[cacheKey] === undefined && !filesLoading[cacheKey]) {
@@ -1135,6 +1148,8 @@ export default function ExplorePage(props: Props) {
       filesError={filesError[`${modalModel.id}::${formatFilter}`] ?? null}
       preferredBits={quantPreferredBits}
       diskUsage={props.diskUsage}
+      hardwareInfo={hardwareInfo}
+      vramStatus={vramStatus}
       progressMap={props.progressMap}
       queuedKeys={queuedKeys}
       onDownloadFile={(file) => downloadFile(modalModel, file)}

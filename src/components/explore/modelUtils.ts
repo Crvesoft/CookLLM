@@ -1,6 +1,5 @@
-import type { MessageKey } from "../../i18n";
 import { openExternal } from "../../tauri";
-import type { HfFile, HfModel } from "../../types";
+import type { HfModel } from "../../types";
 
 /* ---------------- 刻面筛选定义 ---------------- */
 
@@ -156,15 +155,6 @@ export function quantBadge(name: string): string {
   if (upper.includes("BF16")) return "BF16";
   const match = name.match(/[IQ]?\d(?:_[A-Z0-9]+)+/i);
   return match ? match[0].toUpperCase() : "";
-}
-
-/** 根据文件大小给出行内显存/运行建议标签 */
-export function vramTag(file: HfFile, t: (key: MessageKey, vars?: Record<string, string | number>) => string): string | null {
-  const gb = file.sizeBytes / 1024 / 1024 / 1024;
-  if (!file.sizeBytes) return null;
-  if (gb >= 24) return t("explore.vramShare");
-  if (gb >= 8) return t("explore.vramFit", { vram: "16G" });
-  return t("explore.vramLight");
 }
 
 export function openHf(id: string) {

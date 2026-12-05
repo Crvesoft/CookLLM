@@ -415,6 +415,26 @@ pub(crate) fn kill_orphan_server(app: AppHandle, state: State<ProcessState>, pid
 static PROCESS_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
 #[tauri::command]
+pub(crate) async fn validate_model_ready(
+    app: AppHandle,
+    model_path: String,
+    mmproj_path: Option<String>,
+    draft_path: Option<String>,
+) -> Result<String, String> {
+    let registry = app.try_state::<crate::downloads::DownloadRegistry>().map(|s| s.inner().clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::server_args::validate_launch_model_files(
+            registry.as_ref(),
+            &model_path,
+            mmproj_path.as_deref(),
+            draft_path.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("校验模型文件失败：{error}"))?
+}
+
+#[tauri::command]
 pub(crate) fn start_server(app: AppHandle, state: State<ProcessState>, model_id: String, profile_id: String) -> Result<ServerStatus, String> {
     start_server_internal(&app, &state, &model_id, &profile_id)
 }
@@ -482,22 +502,25 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
     if let Some(stderr) = child.stderr.take() {
         stream_reader(app.clone(), "stderr", stderr);
     }
-    // NInfer 自身不内嵌 WebUI：回环代理托管运行时获取的官方 llama.cpp WebUI；
+    // NInfer 与 PolyStrata 自身不内嵌 llama.cpp WebUI：回环代理托管运行时获取的官方 llama.cpp WebUI；
     // 启用 API Key 时同一代理顺带补鉴权头。下载/解压在后台线程完成，代理先展示等待页。
-    let is_ninfer = plan.engine_type == "ninfer" || plan.engine_type == "ninfer_kvmem";
-    let webui_ui = if is_ninfer {
+    let needs_hosted_webui = plan.engine_type == "ninfer"
+        || plan.engine_type == "ninfer_kvmem"
+        || plan.engine_type == "polystrata"
+        || plan.engine_type == "polystrata_kvmem";
+    let webui_ui = if needs_hosted_webui {
         let state = std::sync::Arc::new(crate::webui_proxy::UiState::new());
         crate::webui_assets::prepare_webui(app.clone(), state.clone());
         Some(state)
     } else {
         None
     };
-    let webui_proxy = if is_ninfer || plan.api_key.is_some() {
+    let webui_proxy = if needs_hosted_webui || plan.api_key.is_some() {
         WebuiProxy::start(&plan.host, plan.port, plan.api_key.clone(), webui_ui.clone())
     } else {
         None
     };
-    if (is_ninfer || plan.api_key.is_some()) && webui_proxy.is_none() {
+    if (needs_hosted_webui || plan.api_key.is_some()) && webui_proxy.is_none() {
         emit_log(app, "stderr", "本机 WebUI 代理启动失败；会话页不可用或需要手动输入密钥");
     }
     let webui_port = webui_proxy.as_ref().map(|proxy| proxy.port);

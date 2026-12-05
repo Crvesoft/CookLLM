@@ -20,14 +20,61 @@ use crate::system::{
 use crate::now_ms;
 use crate::process::ProcessState;
 
-/// 智能识别引擎架构类型：llamacpp | ninfer | ninfer_kvmem
+/// 查找 KVMem PolyStrata 独立运行包根目录（向上最多 4 层匹配 tools/polystrata/server.py）
+pub(crate) fn find_polystrata_kvmem_root(worker_path: &Path) -> Option<PathBuf> {
+    let mut current = worker_path.parent();
+    for _ in 0..4 {
+        let dir = current?;
+        if dir.join("tools").join("polystrata").join("server.py").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// 查找原版 PolyStrata terminal 目录（向上最多 4 层匹配 serve/server.py）
+pub(crate) fn find_polystrata_terminal_dir(worker_path: &Path) -> Option<PathBuf> {
+    let mut current = worker_path.parent();
+    for _ in 0..4 {
+        let dir = current?;
+        if dir.join("serve").join("server.py").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        let nested = dir.join("terminal");
+        if nested.join("serve").join("server.py").is_file() {
+            return Some(nested);
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// 智能识别引擎架构类型：llamacpp | ninfer | ninfer_kvmem | polystrata | polystrata_kvmem
 pub(crate) fn detect_engine_type(path: &str) -> &'static str {
     let lower = path.to_lowercase();
-    let name = Path::new(path)
+    let p = Path::new(path);
+    let name = p
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_else(|| lower.clone());
-    if name.contains("ninfer") && (name.contains("kvmem") || lower.contains("kvmem")) {
+    if name == "strata-poly.exe"
+        || name == "strata-poly"
+        || name.contains("strata-poly")
+        || name.contains("polystrata")
+    {
+        if find_polystrata_kvmem_root(p).is_some() {
+            return "polystrata_kvmem";
+        }
+        if find_polystrata_terminal_dir(p).is_some() {
+            return "polystrata";
+        }
+        if lower.contains("kvmem") || lower.contains("workers\\polystrata") || lower.contains("workers/polystrata") {
+            "polystrata_kvmem"
+        } else {
+            "polystrata"
+        }
+    } else if name.contains("ninfer") && (name.contains("kvmem") || lower.contains("kvmem")) {
         "ninfer_kvmem"
     } else if name.starts_with("ninfer") || name.contains("ninfer") {
         "ninfer"
@@ -113,7 +160,11 @@ fn find_server_fuzzy(dir: &Path, depth: usize) -> Option<PathBuf> {
                 if name.contains("rpc") || name.contains("test") || name.contains("bench") || name.contains("quantize") || name.contains("cli") {
                     continue;
                 }
-                if (name.starts_with("llama") && name.contains("server")) || name.starts_with("ninfer") {
+                if (name.starts_with("llama") && name.contains("server"))
+                    || name.starts_with("ninfer")
+                    || name == "strata-poly.exe"
+                    || name == "strata-poly"
+                {
                     candidate_llama_server = Some(path);
                     break;
                 } else if (name.contains("server") || name.contains("serve")) && candidate_any_server.is_none() {
@@ -188,7 +239,9 @@ pub(crate) fn collect_server_candidates(root: &Path, dir: &Path, depth: usize, o
                     || (name_lower.ends_with("-server.exe") || name_lower.ends_with("_server.exe"))
                     || name_lower == "ninfer-serve.exe"
                     || name_lower == "ninfer-serve"
-                    || (name_lower.starts_with("ninfer") && (name_lower.contains("serve") || name_lower.contains("server")));
+                    || (name_lower.starts_with("ninfer") && (name_lower.contains("serve") || name_lower.contains("server")))
+                    || name_lower == "strata-poly.exe"
+                    || name_lower == "strata-poly";
                 if is_server {
                     let rel_path = path.strip_prefix(root)
                         .map(|p| p.to_string_lossy().to_string())
@@ -450,6 +503,75 @@ pub(crate) fn get_llamacpp_status(app: AppHandle, custom_path: Option<String>) -
         let exe_str = exe.to_string_lossy().to_string();
         let engine_type = detect_engine_type(&exe_str);
         let bin_dir = exe.parent().unwrap_or(&install_dir).to_path_buf();
+
+        if engine_type == "polystrata" || engine_type == "polystrata_kvmem" {
+            let is_hip = bin_dir.join("rocm").join("bin").join("amdhip64_7.dll").is_file()
+                || bin_dir.join("amdhip64_7.dll").is_file();
+            local_backend = if is_hip { "hip" } else { "cuda" }.into();
+            let mut local_cuda_version = None;
+
+            if engine_type == "polystrata" {
+                // 原版 PolyStrata：优先读取同级 BUILD.json（含 version 与 cuda 版本）
+                let build_json = bin_dir.join("BUILD.json");
+                if build_json.is_file() {
+                    if let Ok(content) = fs::read_to_string(&build_json) {
+                        if let Ok(info) = serde_json::from_str::<serde_json::Value>(&content) {
+                            if let Some(ver) = info.get("version").and_then(|v| v.as_str()) {
+                                if !ver.trim().is_empty() {
+                                    local_version = Some(format!("v{}", ver.trim().trim_start_matches('v')));
+                                }
+                            }
+                            if !is_hip {
+                                if let Some(cuda) = info.get("cuda").and_then(|v| v.as_str()) {
+                                    if !cuda.trim().is_empty() {
+                                        local_cuda_version = Some(cuda.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_hip && local_cuda_version.is_none() {
+                    local_cuda_version = get_installed_cuda_version(&bin_dir);
+                }
+                if local_version.is_none() {
+                    local_version = Some("PolyStrata".into());
+                }
+            } else {
+                // KVMem PolyStrata：读取根目录 VERSION
+                if !is_hip {
+                    local_cuda_version = get_installed_cuda_version(&bin_dir);
+                }
+                let version_candidates = [
+                    bin_dir.join("VERSION"),
+                    bin_dir.parent().map(|p| p.join("VERSION")).unwrap_or_default(),
+                    bin_dir.parent().and_then(|p| p.parent()).map(|p| p.join("VERSION")).unwrap_or_default(),
+                ];
+                for cand in &version_candidates {
+                    if cand.is_file() {
+                        if let Ok(text) = fs::read_to_string(cand) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                local_version = Some(trimmed.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                if local_version.is_none() {
+                    local_version = Some("KVMem-PolyStrata".into());
+                }
+            }
+            return Ok(LlamaCppLocalStatus {
+                install_dir: install_dir.to_string_lossy().to_string(),
+                local_version,
+                local_backend,
+                cuda_version: local_cuda_version,
+                server_available: true,
+                server_path: Some(exe_str),
+                engine_type: Some(engine_type.to_string()),
+            });
+        }
 
         if engine_type == "ninfer" || engine_type == "ninfer_kvmem" {
             local_backend = "cuda".into();

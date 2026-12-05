@@ -640,38 +640,47 @@
   border-color: #bae6fd;
 }
 
-/* 分卷模型 Badge */
+/* 分卷模型 Badge：与模型卡片内的参数/量化标签保持同一视觉语言 */
 .model-tags .split-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-weight: 600;
-  border-radius: 4px;
-  padding: 1px 6px;
-  font-size: 11px;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  line-height: 1.25;
 }
 
 .model-tags .split-badge.complete {
-  background: rgba(139, 92, 246, 0.14);
-  color: #a78bfa;
-  border: 1px solid rgba(139, 92, 246, 0.35);
+  background: rgba(148, 163, 184, 0.08);
+  color: #9aa5b8;
+  border: 1px solid #353b45;
+}
+
+.model-tags .split-badge.complete svg {
+  color: #7f8a9d;
 }
 
 .model-tags .split-badge.incomplete {
-  background: rgba(245, 158, 11, 0.14);
-  color: #fbbf24;
-  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.12);
+  color: #f4b454;
+  border: 1px solid rgba(245, 158, 11, 0.36);
 }
 
 [data-theme="light"] .model-tags .split-badge.complete {
-  background: #f5f3ff;
-  color: #7c3aed;
-  border-color: #ddd6fe;
+  background: #f4f6fa;
+  color: #576275;
+  border-color: #dbe2ee;
+}
+
+[data-theme="light"] .model-tags .split-badge.complete svg {
+  color: #64748b;
 }
 
 [data-theme="light"] .model-tags .split-badge.incomplete {
   background: #fffbeb;
-  color: #d97706;
+  color: #b45309;
   border-color: #fde68a;
 }
 
