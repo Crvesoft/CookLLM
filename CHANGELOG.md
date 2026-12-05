@@ -2,11 +2,22 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.5.3
+
+#### ⚡ PolyStrata 预设完善
+
+- **默认思考与采样生效**：原版 PolyStrata 启动配置新增写入 `reasoning_effort`、`reasoning_budget_tokens`、`preserve_thinking` 与 `sampling` 默认参数（客户端未指定时生效，客户端传参优先级更高）。
+
+#### 🛠️ 稳定性与界面修复
+
+- **残留进程检测增强**：补全 PolyStrata 前端残留 `python.exe` 孤儿进程扫描与一键进程树清理，避免重启时报端口占用。
+- **更新日志链接修复**：修复更新弹窗中加粗文本内嵌超链接无法点击的问题。
+
 ## v0.5.2
 
 #### 🚀 新增 PolyStrata 引擎支持（适配 Qwen4 35B-A3B）
 
-- **原生接入 [PolyStrata](https://github.com/simplexai-labs/PolyStrata)**：导入目录自动识别版本与 CUDA / AMD HIP 后端并托管本机 WebUI，开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型。
+- **原生接入** [PolyStrata](https://github.com/simplexai-labs/PolyStrata)：导入目录自动识别版本与 CUDA / AMD HIP 后端并托管本机 WebUI，开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型。
 - **自动环境与热度托管**：自动挂载 `.venv` / CUDA 动态库、缺失时从 GGUF 导出 Tokenizer，并自动复用或按模型持久化 `--expert-profile`。
 
 #### ⚡ PolyStrata 专属预设

@@ -7,11 +7,22 @@
 
 ## ✅ 更新日志
 
+### v0.5.3
+
+#### ⚡ PolyStrata 预设完善
+
+- **默认思考与采样生效**：原版 PolyStrata 启动配置新增写入 `reasoning_effort`、`reasoning_budget_tokens`、`preserve_thinking` 与 `sampling` 默认参数（客户端未指定时生效，客户端传参优先级更高）。
+
+#### 🛠️ 稳定性与界面修复
+
+- **残留进程检测增强**：补全 PolyStrata 前端残留 `python.exe` 孤儿进程扫描与一键进程树清理，避免重启时报端口占用。
+- **更新日志链接修复**：修复更新弹窗中加粗文本内嵌超链接无法点击的问题。
+
 ### v0.5.2
 
 #### 🚀 新增 PolyStrata 引擎支持（适配 Qwen4 35B-A3B）
 
-- **原生接入 [PolyStrata](https://github.com/simplexai-labs/PolyStrata)**：导入目录自动识别版本与 CUDA / AMD HIP 后端并托管本机 WebUI，开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型。
+- **原生接入** [PolyStrata](https://github.com/simplexai-labs/PolyStrata)：导入目录自动识别版本与 CUDA / AMD HIP 后端并托管本机 WebUI，开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型。
 - **自动环境与热度托管**：自动挂载 `.venv` / CUDA 动态库、缺失时从 GGUF 导出 Tokenizer，并自动复用或按模型持久化 `--expert-profile`。
 
 #### ⚡ PolyStrata 专属预设
@@ -53,18 +64,6 @@
 - **功能栏与按钮**：中栏、功能栏配色对齐 llama.cpp 1.0 WebUI。
 - **启动闪烁**：深色首帧应用缓存主题，消除浅色闪烁。
 - **会话页白屏**：内嵌 WebUI 跟随应用主题，并绕开其 Service Worker 旧缓存。
-
-### v0.4.8
-
-#### 🚀 功能新增
-
-- **API Key 鉴权**：自定义输入或一键随机生成高强度秘钥（sk-cookllm），支持一键复制与显隐切换。
-- **分卷智能成组**：识别GGUF模型 `-00001-of-00005` 分卷并聚合大小；缺卷拦截启动，下载后续分卷自动合并。
-
-#### ⚡ 引擎与 WebUI 适配
-
-- **llama.cpp 1.0 WebUI**：NInfer/KVMem 会话页托管官方界面，适配新版侧栏与桌面布局。
-- **更新联动预热**：升级 llama.cpp 后，如存在 NInfer/KVMem 引擎，后台预热同 build 的 WebUI。
 
 
 ## 📸 界面预览
