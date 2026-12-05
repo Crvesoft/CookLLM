@@ -1,6 +1,6 @@
 # 🦙 CookLLM
 
-> **llama.cpp / Ninfer / KVMem 轻量管理器** —— 面向 GGUF / Ninfer 模型打造的 Windows 桌面管理程序。
+> **llama.cpp / Ninfer / KVMem / PolyStrata 轻量管理器** —— 面向 GGUF / Ninfer 模型打造的 Windows 桌面管理程序。
 > 内置模型库、硬件感知智能推荐（自动测算显存与生成多档预设）、运行参数模板、一键启停、性能监测、实时运行日志以及内置对话网页，本地模型管理一套搞定。
 
 ---
@@ -126,12 +126,12 @@
 ### 🎛 运行预设配置
 
 - **完整可调参数**：监听地址、服务端口、GPU 分层加载显存、上下文窗口大小、批处理参数、Flash Attention、KV 缓存方案、Jinja 提示词模板、推理思考强度、内存映射加载、视觉模型 `mmproj` 挂载以及采样相关配置全部支持自定义
-- **引擎专属参数**：Ninfer / KVMem 预设提供 KV 缓存量化、预填充分块、MTP 投机采样、KVMem 分层配额等专属选项
+- **引擎专属参数**：Ninfer / KVMem 预设提供 KV 缓存量化、预填充分块、MTP 投机采样、KVMem 分层配额等专属选项；PolyStrata 预设提供显存安全预留、内存专家池、专家偏置 / 跳过 / 延迟秩、自动专家热度托管及推测窗口等专属配置
 - **自由扩展**：新建、复制、删除配置模板，额外补充自定义命令行启动参数
 
 ### 🚀 一键启停与进程管理
 
-- 使用 Rust 托管 `llama-server` / Ninfer 子进程，自动检测进程 PID 和端口状态，顶部按钮一键开启关闭
+- 使用 Rust 托管 `llama-server` / Ninfer / PolyStrata 子进程，自动检测进程 PID 和端口状态，顶部按钮一键开启关闭
 - 停止服务时完整杀掉整个进程树，彻底解决显存占用无法释放的问题
 - **残留清理**：启动时检测上次未正常退出遗留的服务进程，可一键结束，避免端口与显存被占用
 
@@ -184,14 +184,15 @@
 - **开关可控**：可在设置中关闭自动检测
 
 ---
-### 🧭 引擎管理（llama.cpp / Ninfer / KVMem）
+### 🧭 引擎管理（llama.cpp / Ninfer / KVMem / PolyStrata）
 
-统一管理 llama.cpp、Ninfer 与 Ninfer-KVMem 三类引擎分支，引擎与运行预设可自由组合，启动时自动匹配对应引擎。
+统一管理 llama.cpp、Ninfer、Ninfer-KVMem 与 [PolyStrata](https://github.com/simplexai-labs/PolyStrata) 四类引擎分支，引擎与运行预设可自由组合，启动时自动匹配对应引擎。
 
-- **引擎分支**：登记 `llama-server.exe`、`ninfer-serve.exe`、`ninfer-kvmem-server.exe` 等可执行程序，选择目录时自动扫描多个 Server 程序并辅助挑选，按可执行文件与运行时探测识别架构类型
+- **引擎分支**：登记 `llama-server.exe`、`ninfer-serve.exe`、`ninfer-kvmem-server.exe`、`strata-poly.exe` 等可执行程序，选择目录时自动扫描多个 Server 程序并辅助挑选，按目录结构与运行时探测精准识别架构类型
+- **PolyStrata 托管**：导入本地 [PolyStrata](https://github.com/simplexai-labs/PolyStrata) 目录即可自动挂载 `.venv` / CUDA 动态库、缺失时从 GGUF 自动导出 Tokenizer 并托管专家热度配置（`--expert-profile`），开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型
 - **预设绑定**：每个运行预设可跟随全局主引擎，也可固定指定分支，切换模型时自动使用对应引擎，支持独立路径配置
-- **自动识别**：启动检测 NVIDIA、Vulkan 环境，自动选用 CUDA/Vulkan/CPU 最优加速方案并显示显卡
-- **一键更新**：拉取 llama.cpp 官方 Windows 版本，自动匹配后端与 CUDA 版本；Ninfer / KVMem 分支按提示手动替换
+- **自动识别**：启动检测 NVIDIA、AMD HIP 与 Vulkan 环境，自动选用 CUDA / HIP / Vulkan / CPU 最优加速方案并显示显卡
+- **一键更新**：拉取 llama.cpp 官方 Windows 版本，自动匹配后端与 CUDA 版本；Ninfer / KVMem / PolyStrata 分支按提示手动替换
 - **强制修复**：同版本文件损坏时可重新下载安装
 
 ### 🌐 网络与代理
@@ -229,7 +230,7 @@
 | **桌面程序框架** | [Tauri 2](https://tauri.app/)（Rust） | 原生轻量内核 |
 | **前端页面** | React 19 · TypeScript · Vite 6 | 现代化响应式单页界面 |
 | **后端核心** | Rust Core | 负责进程管控、日志转发、文件扫描、流式元数据解析与安全保存配置 |
-| **推理底层** | llama.cpp / Ninfer / Ninfer-KVMem | 本地高速运行 GGUF / Ninfer 大模型 |
+| **推理底层** | llama.cpp / Ninfer / Ninfer-KVMem / PolyStrata | 本地高速运行 GGUF / Ninfer 大模型 |
 | **显存测算与推荐** | 软硬件约束规划求解器 + GGUF 元数据嗅探 | 结合硬件规格与模型注意力结构，自动求解最优层数、上下文与三档 KV 精度 |
 | **打包安装程序** | NSIS / WiX | 提供 Windows 安装包 |
 
