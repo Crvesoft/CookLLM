@@ -109,7 +109,7 @@ function parseMarkdown(md: string): BlockNode[] {
   return blocks;
 }
 
-function renderInline(text: string): React.ReactNode {
+function renderInline(text: string, depth: number = 0): React.ReactNode {
   // Regex to match **bold**, `code`, [link](url), *italic*
   const regex = /(\*\*|__)(.+?)\1|`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|(\*|_)([^*_]+)\7/g;
   const nodes: React.ReactNode[] = [];
@@ -122,8 +122,12 @@ function renderInline(text: string): React.ReactNode {
       nodes.push(text.slice(lastIndex, match.index));
     }
     if (match[2] !== undefined) {
-      // Bold
-      nodes.push(<strong key={keyIndex++}>{match[2]}</strong>);
+      // Bold（递归解析内部嵌套的超链接或行内代码）
+      nodes.push(
+        <strong key={keyIndex++}>
+          {depth < 3 ? renderInline(match[2], depth + 1) : match[2]}
+        </strong>
+      );
     } else if (match[3] !== undefined) {
       // Code
       nodes.push(<code key={keyIndex++} className="changelog-inline-code">{match[3]}</code>);
@@ -148,7 +152,11 @@ function renderInline(text: string): React.ReactNode {
       );
     } else if (match[8] !== undefined) {
       // Italic
-      nodes.push(<em key={keyIndex++}>{match[8]}</em>);
+      nodes.push(
+        <em key={keyIndex++}>
+          {depth < 3 ? renderInline(match[8], depth + 1) : match[8]}
+        </em>
+      );
     }
     lastIndex = regex.lastIndex;
   }

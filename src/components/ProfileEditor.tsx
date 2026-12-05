@@ -758,7 +758,7 @@ export default function ProfileEditor({
             )}
           </div>
           <div className="form-section">
-            <div className="form-section-title"><span>04</span><div><h3>{t("ed.s4Title")}</h3><p>{t("ed.s4Desc")}</p></div></div>
+            <div className="form-section-title"><span>04</span><div><h3>{t("ed.s4Title")}</h3><p>{isPolystrata ? t("ed.s4DescPolystrata") : t("ed.s4Desc")}</p></div></div>
             {isNinfer ? (
               <div className="form-grid three">
                 <Field label={t("f.reasoningEffort")} hint="--default-reasoning-effort">

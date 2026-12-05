@@ -1060,6 +1060,52 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             cfg_json["arch"] = serde_json::json!("qwen4exp");
         }
 
+        // 4. 服务端默认推理配置（客户端未显式传参时生效；客户端请求优先级更高）
+        let reasoning_mode = profile.reasoning.trim().to_ascii_lowercase();
+        let is_thinking_off = reasoning_mode == "off" || reasoning_mode == "force-off" || reasoning_mode == "none";
+        if is_thinking_off {
+            cfg_json["reasoning_effort"] = serde_json::json!("none");
+        } else {
+            let eff = profile.reasoning_effort.trim().to_ascii_lowercase();
+            match eff.as_str() {
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                    cfg_json["reasoning_effort"] = serde_json::json!(eff);
+                }
+                _ => {}
+            }
+            if let Some(budget) = profile.reasoning_budget {
+                if budget > 0 {
+                    cfg_json["reasoning_budget_tokens"] = serde_json::json!(budget);
+                }
+            }
+            if let Some(preserve) = profile.preserve_thinking {
+                cfg_json["preserve_thinking"] = serde_json::json!(preserve);
+            }
+        }
+
+        // 5. 服务端默认采样配置（config.sampling 区块；客户端未显式传参时生效，客户端请求优先级更高）
+        let mut sampling_obj = serde_json::Map::new();
+        if profile.temperature.is_finite() && profile.temperature >= 0.0 {
+            sampling_obj.insert("temperature".into(), serde_json::json!(profile.temperature));
+        }
+        if profile.top_p.is_finite() && profile.top_p > 0.0 && profile.top_p <= 1.0 {
+            sampling_obj.insert("top_p".into(), serde_json::json!(profile.top_p));
+        }
+        if profile.min_p.is_finite() && profile.min_p >= 0.0 && profile.min_p <= 1.0 {
+            sampling_obj.insert("min_p".into(), serde_json::json!(profile.min_p));
+        }
+        if let Some(topk) = profile.top_k {
+            sampling_obj.insert("top_k".into(), serde_json::json!(topk));
+        }
+        if let Some(seed) = profile.seed {
+            if seed >= 0 {
+                sampling_obj.insert("seed".into(), serde_json::json!(seed));
+            }
+        }
+        if !sampling_obj.is_empty() {
+            cfg_json["sampling"] = serde_json::Value::Object(sampling_obj);
+        }
+
         if let Some(mmproj) = mmproj_path {
             let vision_cpu = profile.no_mmproj_offload
                 || profile.vision_cpu.unwrap_or(false)

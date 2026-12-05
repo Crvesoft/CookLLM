@@ -293,6 +293,44 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
                 }
             }
         }
+
+        // 若配置中包含 PolyStrata，额外检测残留的 PolyStrata 前端 python.exe 进程
+        // （Windows venv 启动器会派生基础 python.exe 监听端口，只查 strata-poly.exe 会漏掉占端口的前端进程）
+        let has_polystrata = custom_exe_names.iter().any(|c| {
+            let low = c.to_ascii_lowercase();
+            low.contains("strata-poly") || low.contains("polystrata")
+        });
+        if has_polystrata {
+            let ps_script = "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='python3.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine -match 'polystrata' -and $_.CommandLine -match 'server\\.py' } | ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)\" }";
+            if let Ok(output) = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+                .creation_flags(0x08000000)
+                .output()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.trim().split('|').collect();
+                    if parts.len() >= 3 {
+                        if let (Ok(pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                            // 排除当前托管进程本身及其派生的子 python.exe（venv stub -> real python.exe）
+                            if managed_pid == Some(pid) || managed_pid == Some(ppid) {
+                                continue;
+                            }
+                            if !seen_pids.contains(&pid) {
+                                seen_pids.push(pid);
+                                let path = get_process_path(pid);
+                                items.push(OrphanProcessItem {
+                                    pid,
+                                    name: format!("{} (PolyStrata)", parts[2]),
+                                    path,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         items
     }
     #[cfg(not(windows))]
