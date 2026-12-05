@@ -2,6 +2,17 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.5.2
+
+#### 🚀 新增 PolyStrata 引擎支持（适配 Qwen4 35B-A3B）
+
+- **原生接入 [PolyStrata](https://github.com/simplexai-labs/PolyStrata)**：导入目录自动识别版本与 CUDA / AMD HIP 后端并托管本机 WebUI，开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型。
+- **自动环境与热度托管**：自动挂载 `.venv` / CUDA 动态库、缺失时从 GGUF 导出 Tokenizer，并自动复用或按模型持久化 `--expert-profile`。
+
+#### ⚡ PolyStrata 专属预设
+
+- **专家调度与推测解码**：内置 `--kv`、`--vram-reserve-mib`、`--ram-experts-mib`、`--cache-bias`、`--tail-skip`、`--defer-rank`；支持「关闭 / 内置 MTP / 外置草稿」与 `--window` / `--lookup` 调节，复用 `--mmproj` 视觉配置。
+
 ## v0.5.1
 
 #### ✨ 实验室 UI 优化

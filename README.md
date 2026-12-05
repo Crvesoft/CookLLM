@@ -7,6 +7,17 @@
 
 ## ✅ 更新日志
 
+### v0.5.2
+
+#### 🚀 新增 PolyStrata 引擎支持（适配 Qwen4 35B-A3B）
+
+- **原生接入 [PolyStrata](https://github.com/simplexai-labs/PolyStrata)**：导入目录自动识别版本与 CUDA / AMD HIP 后端并托管本机 WebUI，开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型。
+- **自动环境与热度托管**：自动挂载 `.venv` / CUDA 动态库、缺失时从 GGUF 导出 Tokenizer，并自动复用或按模型持久化 `--expert-profile`。
+
+#### ⚡ PolyStrata 专属预设
+
+- **专家调度与推测解码**：内置 `--kv`、`--vram-reserve-mib`、`--ram-experts-mib`、`--cache-bias`、`--tail-skip`、`--defer-rank`；支持「关闭 / 内置 MTP / 外置草稿」与 `--window` / `--lookup` 调节，复用 `--mmproj` 视觉配置。
+
 ### v0.5.1
 
 #### ✨ 实验室 UI 优化
@@ -54,13 +65,6 @@
 
 - **llama.cpp 1.0 WebUI**：NInfer/KVMem 会话页托管官方界面，适配新版侧栏与桌面布局。
 - **更新联动预热**：升级 llama.cpp 后，如存在 NInfer/KVMem 引擎，后台预热同 build 的 WebUI。
-
-### v0.4.7
-
-#### ✨ 界面细节优化
-
-- **性能卡片字重**：指标标签字重由 `600` 降为 `500`，改用稍弱于数值的专属配色，数值更突出、标签退为辅助。
-- **侧栏展开动画**：收起展开时内容保持展开宽度并随侧栏裁切逐步露出，消除文字错乱、重叠与空白。
 
 
 ## 📸 界面预览
