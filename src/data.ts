@@ -547,6 +547,50 @@ export const DEFAULT_NINFER_PROFILES: Profile[] = [
   },
 ];
 
+/** Basalt 模型导入时的默认预设：对齐 RTX 50 系单卡无损实测最优（256K 原生弹性 KV / int8 / 单并发 / WDDM 900MiB 预留 / 动态视觉） */
+export const DEFAULT_BASALT_PROFILES: Profile[] = [
+  {
+    id: "basalt-256k",
+    name: "Basalt · 弹性 256K",
+    description: "RTX 50 系实测推荐：256K 原生弹性 KV（按需借还专家槽位）· int8 KV · WDDM 900MiB 预留 · DFlash 2/MTP 自动投机 · 动态视觉",
+    host: "127.0.0.1",
+    port: 8080,
+    gpuLayers: 99,
+    contextSize: 262144,
+    threads: 8,
+    parallel: 1,
+    batchSize: 512,
+    ubatchSize: 256,
+    flashAttention: true,
+    ncmoeLayers: 0,
+    mtp: true,
+    specDraftNMax: 8,
+    specType: "none",
+    cacheTypeK: "int8",
+    cacheTypeV: "int8",
+    jinja: true,
+    reasoning: "on",
+    reasoningEffort: "auto",
+    reasoningBudget: -1,
+    noMmprojOffload: false,
+    loadMode: "mmap",
+    temperature: 1.0,
+    topP: 0.95,
+    minP: 0.0,
+    topK: 20,
+    seed: -1,
+    extraArgs: "",
+    kvDtype: "int8",
+    deviceIndex: 0,
+    vramReserveMib: 900,
+    basaltDrafter: "auto",
+    basaltVision: "dynamic",
+    basaltPleRowCache: 4194304,
+    basaltFitMaxTokens: true,
+    basaltResidentExperts: true,
+  },
+];
+
 /** 挑取若干默认预设作为某模型的专属副本（浅拷贝即可，Profile 全部为原始字段） */
 export function defaultsFor(ids: string[]): Profile[] {
   const owned = ids.map((id) => DEFAULT_PROFILES.find((p) => p.id === id)).filter((p): p is Profile => Boolean(p));

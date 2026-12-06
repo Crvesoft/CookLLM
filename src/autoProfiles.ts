@@ -1,15 +1,66 @@
-import { DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "./data";
+import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "./data";
 import type { Translate } from "./hooks/types";
+import { applyBasaltEstimate, estimateBasaltTiers } from "./basaltEstimator";
 import { applyNinferEstimate, estimateNinferTiers, type NinferEngineKind } from "./ninferEstimator";
+import { type PolystrataEngineKind } from "./polystrataEstimator";
 import { applyEstimate, canEstimate, estimateTiers, type EstimateTier, type GgufCapacity } from "./profileEstimator";
 import type { LlamaEngine, Profile } from "./types";
 import type { MessageKey } from "./i18n";
 
 const tierKey = (tier: EstimateTier, field: "name" | "desc"): MessageKey => `autoProfile.tier.${tier}.${field}` as MessageKey;
 
-/** 旧配置里引擎可能没有 engineType，按名称 / 路径兜底识别 */
+export type AutoProfileEngineTag = "llamacpp" | "basalt" | NinferEngineKind | PolystrataEngineKind;
+
+/** 智能推荐生成的预设命名：按引擎简称 + 档位名（如 Basalt 均衡 / Poly 质量 / Kvmem 质量 / Ninfer 质量 / llama 质量） */
+export function autoProfileName(kind: AutoProfileEngineTag, tierName: string): string {
+  const prefix =
+    kind === "basalt"
+      ? "Basalt"
+      : kind === "polystrata"
+        ? "Poly"
+        : kind === "polystrata_kvmem"
+          ? "Poly Kvmem"
+          : kind === "ninfer_kvmem"
+            ? "Kvmem"
+            : kind === "ninfer"
+              ? "Ninfer"
+              : "llama";
+  return `${prefix} ${tierName}`;
+}
+
+/** 判断引擎是否为 Basalt */
+export function isBasaltEngine(engine?: LlamaEngine): boolean {
+  if (!engine) return false;
+  if (engine.engineType === "basalt") return true;
+  const file = (engine.path ?? "").toLowerCase().split(/[\\/]/).pop() || "";
+  return file === "basalt.exe" || file === "basalt";
+}
+
+/** 挑选已安装的 Basalt 引擎 */
+export function pickBasaltEngine(engines: LlamaEngine[]): LlamaEngine | null {
+  return engines.find((engine) => isBasaltEngine(engine)) ?? null;
+}
+
+/** 识别 PolyStrata 引擎架构类型（原版 polystrata | polystrata_kvmem） */
+export function polystrataKindOf(engine?: LlamaEngine): PolystrataEngineKind | null {
+  if (!engine) return null;
+  if (engine.engineType === "polystrata" || engine.engineType === "polystrata_kvmem") {
+    return engine.engineType;
+  }
+  const probe = `${engine.name ?? ""} ${engine.path ?? ""}`.toLowerCase();
+  if (probe.includes("strata-poly") || probe.includes("polystrata")) {
+    return probe.includes("kvmem") || probe.includes("workers\\polystrata") || probe.includes("workers/polystrata")
+      ? "polystrata_kvmem"
+      : "polystrata";
+  }
+  return null;
+}
+
+/** 旧配置里引擎可能没有 engineType，按名称 / 路径兜底识别（显式排除 PolyStrata，防止 polystrata_kvmem 被误判为 ninfer_kvmem） */
 export function engineKindOf(engine?: LlamaEngine): NinferEngineKind | null {
   if (!engine) return null;
+  if (isBasaltEngine(engine)) return null;
+  if (polystrataKindOf(engine)) return null;
   if (engine.engineType === "ninfer" || engine.engineType === "ninfer_kvmem") return engine.engineType;
   const probe = `${engine.name ?? ""} ${engine.path ?? ""}`.toLowerCase();
   if (probe.includes("kvmem")) return "ninfer_kvmem";
@@ -38,14 +89,29 @@ export interface AutoProfileOutcome {
   defaultProfileId: string;
 }
 
-/** 模型入库时的智能预设生成：GGUF 与 NINFER 共用，估算不出来时由调用方退回默认预设 */
+/** 模型入库时的智能预设生成：GGUF / NINFER / BASALT 共用，估算不出来时由调用方退回默认预设 */
 export function buildAutoProfiles(
   capacity: GgufCapacity | null,
   hardware: { vramMb: number; cpuThreads: number; systemRamMb?: number; nvfp4Supported?: boolean },
   t: Translate,
-  options: { isNinfer: boolean; engines?: LlamaEngine[] },
+  options: { isNinfer?: boolean; isBasalt?: boolean; engines?: LlamaEngine[] },
 ): AutoProfileOutcome | null {
   if (!capacity || hardware.vramMb <= 0) return null;
+  if (options.isBasalt) {
+    const picked = pickBasaltEngine(options.engines ?? []);
+    const tiers = estimateBasaltTiers(capacity, { ...hardware });
+    if (!tiers.length) return null;
+    const profiles = tiers.map((estimate) => applyBasaltEstimate(
+      DEFAULT_BASALT_PROFILES[0],
+      estimate,
+      uid("profile"),
+      autoProfileName("basalt", t(tierKey(estimate.tier, "name"))),
+      t(`autoProfile.basaltTier.${estimate.tier}.desc` as Parameters<Translate>[0]),
+      picked?.id,
+    ));
+    const preferred = profiles[tiers.findIndex((estimate) => estimate.tier === "balanced")] ?? profiles[0];
+    return { profiles, defaultProfileId: preferred.id };
+  }
   if (options.isNinfer) {
     const picked = pickNinferEngine(options.engines ?? []);
     if (!picked) return null;
@@ -55,7 +121,7 @@ export function buildAutoProfiles(
       DEFAULT_NINFER_PROFILES[0],
       estimate,
       uid("profile"),
-      `${t("autoProfile.namePrefix")}${t(tierKey(estimate.tier, "name"))}`,
+      autoProfileName(picked.kind, t(tierKey(estimate.tier, "name"))),
       t(tierKey(estimate.tier, "desc")),
       picked.engine.id,
     ));
@@ -69,7 +135,7 @@ export function buildAutoProfiles(
     DEFAULT_PROFILES[0],
     estimate,
     uid("profile"),
-    `${t("autoProfile.namePrefix")}${t(tierKey(estimate.tier, "name"))}`,
+    autoProfileName("llamacpp", t(tierKey(estimate.tier, "name"))),
     t(tierKey(estimate.tier, "desc")),
   ));
   const preferred = profiles[tiers.findIndex((estimate) => estimate.tier === "balanced")] ?? profiles[0];

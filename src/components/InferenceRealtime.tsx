@@ -82,7 +82,7 @@ const TURN_STYLE: Record<
     minMax: 10,
     maxCap: 100,
     pick: (item) =>
-      item.mtpAcceptRatio != null && Number.isFinite(item.mtpAcceptRatio) && item.mtpDraftTokens
+      item.mtpAcceptRatio != null && Number.isFinite(item.mtpAcceptRatio) && (item.mtpDraftTokens == null || item.mtpDraftTokens > 0)
         ? Math.max(0, Math.min(100, item.mtpAcceptRatio))
         : null,
     format: formatPercent,

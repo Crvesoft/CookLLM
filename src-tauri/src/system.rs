@@ -245,8 +245,7 @@ pub(crate) async fn get_gpu_vram_status() -> Result<GpuVramStatus, String> {
 
 /// 探测显卡厂商 / 显存：NVIDIA 通过 nvidia-smi.exe（System32）并顺带读取总显存，
 /// AMD 通过 atiadlxx.dll（System32）存在性判断，其余视为未知。
-#[tauri::command]
-pub(crate) fn get_gpu_info() -> GpuInfo {
+pub(crate) fn get_gpu_info_sync() -> GpuInfo {
     let (vendor, supported, vram_total_mb) = if find_nvidia_smi().is_some() {
         (
             "nvidia".to_string(),
@@ -386,15 +385,40 @@ pub(crate) async fn get_performance_stats(
     .map_err(|_| "性能查询任务已中断".into())
 }
 
-/// 汇总本机硬件能力：显卡 / 显存 + 总物理内存（供「适配本机」一键边界计算）。
+/// 汇总本机硬件能力：显卡 / 显存 + 总物理内存（供「适配本机」一键边界计算；异步执行避免阻塞 UI）。
 #[tauri::command]
-pub(crate) fn hardware_info() -> HardwareInfo {
+pub(crate) async fn get_gpu_info() -> GpuInfo {
+    tauri::async_runtime::spawn_blocking(get_gpu_info_sync)
+        .await
+        .unwrap_or(GpuInfo {
+            vendor: "unknown".into(),
+            supported: false,
+            vram_total_mb: None,
+        })
+}
+
+#[tauri::command]
+pub(crate) async fn hardware_info() -> HardwareInfo {
+    tauri::async_runtime::spawn_blocking(hardware_info_sync)
+        .await
+        .unwrap_or(HardwareInfo {
+            vendor: "unknown".into(),
+            supported: false,
+            gpu_name: None,
+            vram_total_mb: None,
+            system_ram_mb: None,
+            cpu_threads: None,
+            compute_cap_major: None,
+        })
+}
+
+fn hardware_info_sync() -> HardwareInfo {
     #[cfg(windows)]
     let system_ram_mb = total_system_memory_mb();
     #[cfg(not(windows))]
     let system_ram_mb = None;
 
-    let info = get_gpu_info();
+    let info = get_gpu_info_sync();
     #[cfg(windows)]
     let vram_total_mb = info.supported.then_some(info.vram_total_mb).flatten();
     #[cfg(not(windows))]
@@ -745,8 +769,7 @@ fn query_gpu_name() -> Option<String> {
 }
 
 /// 探测运行环境并推荐最合适的 llama.cpp 构建后端：cuda > vulkan > cpu。
-#[tauri::command]
-pub(crate) fn detect_hardware() -> HardwareSuggestion {
+pub(crate) fn detect_hardware_sync() -> HardwareSuggestion {
     let nvidia_present = find_nvidia_smi().is_some() || system32_dll_present("nvcuda.dll");
     let vulkan_present = load_library_exists("vulkan-1.dll") || system32_dll_present("vulkan-1.dll");
     let gpu_name = if nvidia_present { query_gpu_name() } else { None };
@@ -757,6 +780,18 @@ pub(crate) fn detect_hardware() -> HardwareSuggestion {
         cuda_supported: nvidia_present,
         vulkan_supported: vulkan_present,
     }
+}
+
+#[tauri::command]
+pub(crate) async fn detect_hardware() -> HardwareSuggestion {
+    tauri::async_runtime::spawn_blocking(detect_hardware_sync)
+        .await
+        .unwrap_or(HardwareSuggestion {
+            recommended_backend: "cpu".into(),
+            gpu_name: None,
+            cuda_supported: false,
+            vulkan_supported: false,
+        })
 }
 
 /* ==================== 阶段二：代理与网络请求配置 ==================== */

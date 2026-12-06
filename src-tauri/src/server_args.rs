@@ -4,7 +4,10 @@ use std::process::Command;
 use tauri::{AppHandle, Manager};
 
 use crate::config::read_config;
-use crate::engines::{detect_engine_type, find_polystrata_kvmem_root, find_polystrata_terminal_dir};
+use crate::engines::{
+    detect_engine_type, find_basalt_python, find_basalt_root, find_polystrata_kvmem_root,
+    find_polystrata_terminal_dir, resolve_venv_base_python, VENV_SITECUSTOMIZE_SRC,
+};
 
 /// NInfer 结构化请求日志的增量读取游标：offset 指向下一次读取起点
 pub(crate) struct RequestLogTail {
@@ -471,10 +474,31 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         .unwrap_or(model.name.as_str())
         .to_string();
 
+    let is_basalt_model = model.path.to_ascii_lowercase().ends_with(".basalt");
     let (chosen_path, engine_display_name, engine_display_backend) = if let Some(ref eid) = profile.engine_id.filter(|s| !s.trim().is_empty()) {
         let engine = config.engines.iter().find(|e| &e.id == eid)
             .ok_or_else(|| format!("未找到预设关联的引擎分支（ID: {}），请在预设中重新选择引擎或在设置中恢复该分支", eid))?;
-        (engine.path.clone(), engine.name.clone(), engine.backend.clone())
+        if is_basalt_model && detect_engine_type(&engine.path) != "basalt" {
+            if let Some(basalt_eng) = config.engines.iter().find(|e| detect_engine_type(&e.path) == "basalt") {
+                (basalt_eng.path.clone(), basalt_eng.name.clone(), basalt_eng.backend.clone())
+            } else {
+                return Err("当前模型为 .basalt 格式，必须使用 Basalt 引擎运行。请先前往「设置 → 引擎管理」添加 basalt.exe，再启动该模型。".into());
+            }
+        } else {
+            (engine.path.clone(), engine.name.clone(), engine.backend.clone())
+        }
+    } else if is_basalt_model {
+        if let Some(basalt_eng) = config.engines.iter().find(|e| detect_engine_type(&e.path) == "basalt") {
+            (basalt_eng.path.clone(), basalt_eng.name.clone(), basalt_eng.backend.clone())
+        } else if detect_engine_type(&config.server_path) == "basalt" {
+            let active_eng = config.active_engine_id.as_ref()
+                .and_then(|aid| config.engines.iter().find(|e| &e.id == aid));
+            let name = active_eng.map(|e| e.name.clone()).unwrap_or_else(|| "Basalt".to_string());
+            let backend = active_eng.and_then(|e| e.backend.clone());
+            (config.server_path.clone(), name, backend)
+        } else {
+            return Err("当前模型为 .basalt 格式，但尚未安装或登记 Basalt 引擎。请先前往「设置 → 引擎管理」添加 basalt.exe，再启动该模型。".into());
+        }
     } else {
         let active_eng = config.active_engine_id.as_ref()
             .and_then(|aid| config.engines.iter().find(|e| &e.id == aid));
@@ -513,7 +537,9 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         } else {
             None
         }
-    } else if engine_type != "ninfer" && engine_type != "ninfer_kvmem"
+    } else if engine_type != "ninfer"
+        && engine_type != "ninfer_kvmem"
+        && engine_type != "basalt"
         && (resolved_spec_mode == "dflash" || resolved_spec_mode == "draft")
     {
         let draft = mtp_draft_path.ok_or_else(|| {
@@ -545,8 +571,285 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
 
     // NInfer 结构化请求日志 tail 游标（第 14 节填充；llama.cpp / polystrata 引擎保持 None）
     let mut ninfer_request_log_tail: Option<RequestLogTail> = None;
+    let mut effective_host = profile.host.clone();
 
-    let mut command = if engine_type == "polystrata_kvmem" {
+    let mut command = if engine_type == "basalt" {
+        if !model_path.to_ascii_lowercase().ends_with(".basalt") {
+            return Err(format!(
+                "Basalt 引擎仅支持 .basalt 单文件格式模型，请导入或从社区下载 .basalt 模型包（当前文件：{model_path}）"
+            ));
+        }
+        let exe_path = std::path::Path::new(&chosen_path);
+        let exe_dir = exe_path
+            .parent()
+            .ok_or_else(|| format!("无法解析 Basalt 可执行文件所在目录：{chosen_path}"))?;
+        let basalt_root = find_basalt_root(exe_path).ok_or_else(|| {
+            format!(
+                "未在 Basalt 目录树中找到 serve/server.py（当前选择：{chosen_path}），请确认导入的是完整的 Basalt 目录"
+            )
+        })?;
+        let python_exe = find_basalt_python(&basalt_root).ok_or_else(|| {
+            format!(
+                "未找到 Basalt 虚拟环境 Python 3.12+（期望位于 {}\\.venv），请先在 Basalt 目录创建 Python 3.12 虚拟环境并安装 requirements.txt",
+                basalt_root.display()
+            )
+        })?;
+        let resolved_py = resolve_venv_base_python(&python_exe);
+        let launch_python = resolved_py.executable;
+        let venv_dir = resolved_py.venv_dir;
+        let venv_site_packages = resolved_py.site_packages;
+
+        // 快速校验虚拟环境 Python 版本满足 Basalt serve >= 3.12 硬性要求
+        {
+            let mut ver_cmd = Command::new(&launch_python);
+            ver_cmd
+                .env_remove("__PYVENV_LAUNCHER__")
+                .env_remove("PYTHONHOME")
+                .env_remove("PYTHONPATH")
+                .arg("--version");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                ver_cmd.creation_flags(0x08000000);
+            }
+            if let Ok(out) = ver_cmd.output() {
+                let text = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if let Some(ver_token) = text.split_whitespace().find(|t| t.contains('.')) {
+                    let nums: Vec<u32> = ver_token
+                        .split('.')
+                        .filter_map(|p| p.parse::<u32>().ok())
+                        .collect();
+                    if nums.len() >= 2 && (nums[0] < 3 || (nums[0] == 3 && nums[1] < 12)) {
+                        return Err(format!(
+                            "Basalt 服务需要 Python 3.12 或更高版本，当前虚拟环境为 Python {}.{}（{}），请升级 .venv 至 Python 3.12+",
+                            nums[0],
+                            nums[1],
+                            python_exe.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let app_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法获取应用数据目录：{e}"))?;
+        let model_hash = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            model_path.to_lowercase().hash(&mut h);
+            format!("{:016x}", h.finish())
+        };
+        let configs_dir = app_dir.join("basalt_configs");
+        let _ = std::fs::create_dir_all(&configs_dir);
+        let config_path = configs_dir.join(format!("launch_{model_hash}.json"));
+
+        let ep_save_path = profile
+            .expert_profile_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                let ep_dir = app_dir.join("basalt_expert_profiles");
+                let _ = std::fs::create_dir_all(&ep_dir);
+                ep_dir.join(format!("{model_hash}.prof")).to_string_lossy().to_string()
+            });
+
+        let kv_val = profile
+            .kv_dtype
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("int8");
+        let vision_val = profile
+            .basalt_vision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "dynamic" | "off" | "cpu"))
+            .unwrap_or("dynamic");
+        let gpu_index = profile.device_index.unwrap_or(0);
+        let max_running = profile.parallel.clamp(1, 64);
+        let max_context = profile.context_size.max(1024);
+        let vram_reserve = profile.vram_reserve_mib.unwrap_or(900).clamp(256, 8192);
+        let ple_row_cache = profile.basalt_ple_row_cache.unwrap_or(4_194_304);
+        let fit_max_tokens = profile.basalt_fit_max_tokens.unwrap_or(true);
+        let resident_experts = profile.basalt_resident_experts.unwrap_or(true);
+
+        let mut model_entry = serde_json::json!({
+            "alias": model_display_name,
+            "model": model_path,
+            "gpu": gpu_index.to_string(),
+            "kv": kv_val,
+            "max-context": max_context,
+            "max-running": max_running,
+            "fit-max-tokens": fit_max_tokens,
+            "vision": vision_val,
+            "temperature": profile.temperature,
+            "top-p": profile.top_p,
+        });
+        if profile.min_p > 0.0 {
+            model_entry["min-p"] = serde_json::json!(profile.min_p);
+        }
+        if let Some(tk) = profile.top_k {
+            if tk > 0 {
+                model_entry["top-k"] = serde_json::json!(tk);
+            }
+        }
+        if let Some(seed) = profile.seed {
+            if seed >= 0 {
+                model_entry["seed"] = serde_json::json!(seed);
+            }
+        }
+        let effort = profile.reasoning_effort.trim().to_lowercase();
+        if matches!(effort.as_str(), "none" | "low" | "medium" | "high" | "xhigh" | "max") {
+            model_entry["reasoning-effort"] = serde_json::json!(effort);
+        }
+        if let Some(budget) = profile.reasoning_budget {
+            if budget > 0 {
+                model_entry["reasoning-budget-tokens"] = serde_json::json!(budget);
+            }
+        }
+
+        // 将可能随架构变化的引擎开关放在顶层 engine 中，Basalt 会自动忽略不适用于当前架构的字段而不报错
+        let mut engine_obj = serde_json::json!({
+            "resident-experts": resident_experts,
+            "vram-reserve-mib": vram_reserve,
+            "ple-row-cache": ple_row_cache,
+            "expert-profile-save": ep_save_path,
+        });
+        if let Some(kv_res) = profile.basalt_kv_resident {
+            if kv_res >= 20_480 && kv_res < max_context {
+                engine_obj["kv-resident"] = serde_json::json!(kv_res);
+            }
+        }
+        let drafter_mode = profile.basalt_drafter.as_deref().unwrap_or("auto");
+        match drafter_mode {
+            "off" => {
+                engine_obj["spec"] = serde_json::json!(0);
+            }
+            "dflash2" | "mtp" => {
+                engine_obj["drafter"] = serde_json::json!(drafter_mode);
+                if let Some(sp) = profile.basalt_spec {
+                    engine_obj["spec"] = serde_json::json!(sp);
+                }
+            }
+            _ => {
+                if let Some(sp) = profile.basalt_spec {
+                    engine_obj["spec"] = serde_json::json!(sp);
+                }
+            }
+        }
+
+        let cfg_json = serde_json::json!({
+            "version": 2,
+            "models": [model_entry],
+            "engine": engine_obj,
+            "server": {
+                "host": profile.host,
+                "port": profile.port,
+            }
+        });
+        let serialized = serde_json::to_string_pretty(&cfg_json)
+            .map_err(|e| format!("序列化 Basalt 启动配置失败：{e}"))?;
+        std::fs::write(&config_path, serialized)
+            .map_err(|e| format!("写入 Basalt 启动配置失败：{e}"))?;
+
+        // 直接以解析后的底层 Python 启动 `serve.server --engine-bin <basalt.exe>`，
+        // 彻底绕开 Windows `uv venv` trampoline 跳板及 MSI 安装后继承 RedirectionGuard 时
+        // `pyvenv.cfg` 目录联接（Junction）触发 `<frozen getpath> OSError(22)` 的问题，
+        // 同时让 CookLLM 直接托管 serve.server 进程树，停止服务时无孤儿残留。
+        let mut cmd = Command::new(&launch_python);
+        cmd.current_dir(&basalt_root);
+        cmd.env_remove("__PYVENV_LAUNCHER__");
+        cmd.env_remove("PYTHONHOME");
+        cmd.env("PYTHONUNBUFFERED", "1");
+        cmd.env("PYTHONUTF8", "1");
+        if let Some(ref vd) = venv_dir {
+            cmd.env("VIRTUAL_ENV", vd);
+        }
+        if let Some(ref sp) = venv_site_packages {
+            // 通过轻量 sitecustomize.py 调用 site.addsitedir 将 .venv\Lib\site-packages 及 .pth
+            // 插入 sys.path 前部：既完整激活虚拟环境，又完全避免触发 CPython 读取含 Junction 的 pyvenv.cfg。
+            let boot_dir = app_dir.join("basalt_py_bootstrap");
+            let _ = std::fs::create_dir_all(&boot_dir);
+            let sc_path = boot_dir.join("sitecustomize.py");
+            let need_write = std::fs::read_to_string(&sc_path)
+                .map(|existing| existing != VENV_SITECUSTOMIZE_SRC)
+                .unwrap_or(true);
+            if need_write {
+                let _ = std::fs::write(&sc_path, VENV_SITECUSTOMIZE_SRC);
+            }
+            cmd.env("COOKLLM_VENV_SITE_PACKAGES", sp);
+            let mut new_pp = boot_dir.into_os_string();
+            if let Some(existing_pp) = std::env::var_os("PYTHONPATH") {
+                if !existing_pp.is_empty() {
+                    #[cfg(windows)]
+                    new_pp.push(";");
+                    #[cfg(not(windows))]
+                    new_pp.push(":");
+                    new_pp.push(existing_pp);
+                }
+            }
+            cmd.env("PYTHONPATH", new_pp);
+        } else if venv_dir.is_some() {
+            cmd.env("__PYVENV_LAUNCHER__", &python_exe);
+        }
+
+        // 自动补充 CUDA 13 运行时 DLL 目录到 PATH（若 exe 同级缺少 cublas64_13.dll，复用本机 CUDA 或其他引擎自带目录）
+        #[cfg(windows)]
+        if !exe_dir.join("cublas64_13.dll").is_file() {
+            let mut extra_cuda_dirs: Vec<std::path::PathBuf> = Vec::new();
+            for eng in &config.engines {
+                if let Some(parent) = std::path::Path::new(&eng.path).parent() {
+                    if parent.join("cublas64_13.dll").is_file() {
+                        extra_cuda_dirs.push(parent.to_path_buf());
+                    }
+                    let rt_cuda = parent.join("runtime").join("cuda");
+                    if rt_cuda.join("cublas64_13.dll").is_file() {
+                        extra_cuda_dirs.push(rt_cuda);
+                    }
+                }
+            }
+            if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+                for sub in ["bin\\x64", "bin"] {
+                    let cand = std::path::PathBuf::from(&cuda_path).join(sub);
+                    if cand.join("cublas64_13.dll").is_file() {
+                        extra_cuda_dirs.push(cand);
+                    }
+                }
+            }
+            if !extra_cuda_dirs.is_empty() {
+                let mut new_path = std::ffi::OsString::new();
+                for d in &extra_cuda_dirs {
+                    new_path.push(d.as_os_str());
+                    new_path.push(";");
+                }
+                new_path.push(std::env::var_os("PATH").unwrap_or_default());
+                cmd.env("PATH", new_path);
+            }
+        }
+
+        cmd.arg("-m").arg("serve.server")
+            .arg("--engine-bin").arg(&chosen_path)
+            .arg("--config").arg(&config_path);
+        // Basalt v2 规定 api-key 只能通过命令行传入，不得写入配置文件
+        if let Some(ref key) = effective_api_key {
+            if !has_extra_arg("--api-key") {
+                cmd.arg("--api-key").arg(key);
+            }
+        }
+        if !extra_tokens.is_empty() {
+            cmd.args(&extra_tokens);
+        }
+        cmd
+    } else if engine_type == "polystrata_kvmem" {
         let worker_path = std::path::Path::new(&chosen_path);
         let worker_dir = worker_path
             .parent()
@@ -588,15 +891,31 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         }
 
         let rocm_dir = worker_dir.join("rocm");
-        let is_hip = rocm_dir.join("bin").join("amdhip64_7.dll").is_file()
-            || worker_dir.join("amdhip64_7.dll").is_file();
+        let is_hip = crate::engines::is_polystrata_hip_dir(worker_dir);
         let poly_backend = if is_hip { "hip" } else { "cuda" };
         let device_index = profile.device_index.unwrap_or(0) as usize;
+        let is_qwen4 = model.architecture.eq_ignore_ascii_case("qwen4exp")
+            || model.architecture.to_ascii_lowercase().contains("qwen4");
+
+        // 拆分 extra_args：首个 `--` 之前为 server.py wrapper 参数，之后为透传给 strata-poly 的原生 worker 参数
+        let (wrapper_extra, worker_extra): (&[String], &[String]) =
+            if let Some(sep) = extra_tokens.iter().position(|t| t == "--") {
+                (&extra_tokens[..sep], &extra_tokens[sep + 1..])
+            } else {
+                (&extra_tokens[..], &[])
+            };
+        let has_wrapper_arg = |flag: &str| -> bool {
+            wrapper_extra.iter().any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
+        };
+        let has_worker_arg = |flag: &str| -> bool {
+            worker_extra.iter().any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
+        };
 
         let mut cmd = Command::new(&bundled_python);
         cmd.current_dir(&poly_root);
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env("PYTHONUTF8", "1");
+        cmd.env("STRATA_REQUEST_LINES", "1");
 
         if is_hip {
             let rocm_bin = rocm_dir.join("bin");
@@ -628,7 +947,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             .arg("--backend").arg(poly_backend);
 
         // 2. GPU 选择：NVIDIA CUDA 需要完整 GPU UUID，AMD HIP 使用非负设备序号
-        if !has_extra_arg("--gpu") {
+        if !has_wrapper_arg("--gpu") {
             let gpu_arg = if is_hip {
                 device_index.to_string()
             } else {
@@ -641,63 +960,146 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             cmd.arg("--gpu").arg(gpu_arg);
         }
 
-        // 3. 网络监听与对外模型别名
-        cmd.arg("--host").arg(&profile.host)
-            .arg("--port").arg(profile.port.to_string());
-        if !has_extra_arg("--model-alias") {
+        // 3. 网络监听与对外模型别名（tools/polystrata/server.py 硬约束：非回环地址必须提供 STRATA_API_KEY）
+        let is_loopback_host = |h: &str| -> bool {
+            let trimmed = h.trim();
+            trimmed.is_empty()
+                || trimmed == "127.0.0.1"
+                || trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed == "::1"
+        };
+        let mut sanitized_wrapper_extra: Vec<String> = Vec::with_capacity(wrapper_extra.len());
+        let mut extra_host_forced_loopback = false;
+        let mut extra_has_host = false;
+        {
+            let mut i = 0;
+            while i < wrapper_extra.len() {
+                let tok = &wrapper_extra[i];
+                if tok == "--host" {
+                    extra_has_host = true;
+                    let next_val = wrapper_extra.get(i + 1).map(String::as_str).unwrap_or("");
+                    if effective_api_key.is_none() && !is_loopback_host(next_val) {
+                        sanitized_wrapper_extra.push("--host".into());
+                        sanitized_wrapper_extra.push("127.0.0.1".into());
+                        effective_host = "127.0.0.1".into();
+                        extra_host_forced_loopback = true;
+                    } else {
+                        sanitized_wrapper_extra.push(tok.clone());
+                        if let Some(val) = wrapper_extra.get(i + 1) {
+                            sanitized_wrapper_extra.push(val.clone());
+                            effective_host = val.clone();
+                        }
+                    }
+                    i += 2;
+                    continue;
+                } else if let Some(val) = tok.strip_prefix("--host=") {
+                    extra_has_host = true;
+                    if effective_api_key.is_none() && !is_loopback_host(val) {
+                        sanitized_wrapper_extra.push("--host=127.0.0.1".into());
+                        effective_host = "127.0.0.1".into();
+                        extra_host_forced_loopback = true;
+                    } else {
+                        sanitized_wrapper_extra.push(tok.clone());
+                        effective_host = val.to_string();
+                    }
+                    i += 1;
+                    continue;
+                }
+                sanitized_wrapper_extra.push(tok.clone());
+                i += 1;
+            }
+        }
+        if extra_host_forced_loopback {
+            crate::process::emit_log(
+                app,
+                "system",
+                "KVMem PolyStrata 未设置 API Key 时仅允许本机监听，已自动将附加参数中的 --host 切换为 127.0.0.1（如需局域网访问请填写 API Key）",
+            );
+        }
+        if !extra_has_host {
+            let host_trimmed = profile.host.trim();
+            let bound_host = if !is_loopback_host(host_trimmed) && effective_api_key.is_none() {
+                crate::process::emit_log(
+                    app,
+                    "system",
+                    format!(
+                        "KVMem PolyStrata 未设置 API Key 时仅允许本机监听，已自动将 {host_trimmed} 切换为 127.0.0.1（如需局域网访问请在预设中填写 API Key）"
+                    ),
+                );
+                "127.0.0.1"
+            } else if host_trimmed.is_empty() {
+                "127.0.0.1"
+            } else {
+                host_trimmed
+            };
+            effective_host = bound_host.to_string();
+            cmd.arg("--host").arg(bound_host);
+        }
+        if !has_wrapper_arg("--port") {
+            cmd.arg("--port").arg(profile.port.to_string());
+        }
+        if !has_wrapper_arg("--model-alias") {
             cmd.arg("--model-alias").arg(&model_display_name);
         }
 
-        // 4. 上下文、并发与 KVMem 分层显存预算（block=32 对齐）
-        if !has_extra_arg("--kvmem-block-tokens") {
+        // 4. 上下文、并发与 KVMem 分层显存预算（block=32 对齐，满足 Context >= Budget + Reserve）
+        if !has_wrapper_arg("--kvmem-block-tokens") {
             cmd.arg("--kvmem-block-tokens").arg("32");
         }
-        if !has_extra_arg("--context") {
-            cmd.arg("--context").arg(profile.context_size.to_string());
+        let raw_budget = profile.kvmem_budget.unwrap_or(16384);
+        let aligned_budget = ((raw_budget / 32) * 32).max(64);
+        let raw_reserve = profile.kvmem_gen_reserve.unwrap_or(2048);
+        let aligned_reserve = ((raw_reserve / 32) * 32).max(32);
+        let effective_context = profile.context_size.max(aligned_budget.saturating_add(aligned_reserve));
+        if !has_wrapper_arg("--context") {
+            cmd.arg("--context").arg(effective_context.to_string());
         }
         let concurrency = profile.parallel.clamp(1, 8);
-        if !has_extra_arg("--concurrency") {
+        if !has_wrapper_arg("--concurrency") {
             cmd.arg("--concurrency").arg(concurrency.to_string());
         }
-        if !has_extra_arg("--budget") {
-            let raw_budget = profile.kvmem_budget.unwrap_or(16384);
-            let aligned_budget = ((raw_budget / 32) * 32).max(64);
+        if !has_wrapper_arg("--budget") {
             cmd.arg("--budget").arg(aligned_budget.to_string());
         }
-        if !has_extra_arg("--reserve") {
-            let raw_reserve = profile.kvmem_gen_reserve.unwrap_or(2048);
-            let aligned_reserve = ((raw_reserve / 32) * 32).max(32);
+        if !has_wrapper_arg("--reserve") {
             cmd.arg("--reserve").arg(aligned_reserve.to_string());
         }
-        if !has_extra_arg("--host-mib") {
-            let host_mib = profile.kvmem_host_mib.unwrap_or(16384);
+        if !has_wrapper_arg("--sink") {
+            if let Some(sink) = profile.kvmem_sink_tokens.filter(|&n| n > 0) {
+                let max_sink = aligned_budget.saturating_sub(32);
+                if max_sink >= 32 {
+                    let aligned_sink = ((sink / 32) * 32).clamp(32, max_sink);
+                    cmd.arg("--sink").arg(aligned_sink.to_string());
+                }
+            }
+        }
+        if !has_wrapper_arg("--host-mib") {
+            let host_mib = profile.kvmem_host_mib.unwrap_or(12288);
             cmd.arg("--host-mib").arg(host_mib.to_string());
         }
-        if !has_extra_arg("--prefill") {
+        if !has_wrapper_arg("--prefill") {
             let prefill = profile.prefill_chunk.unwrap_or_else(|| {
                 if profile.batch_size > 0 { profile.batch_size } else { 512 }
             });
             cmd.arg("--prefill").arg(prefill.max(1).to_string());
         }
-        if !has_extra_arg("--max-tokens") {
-            let max_tokens = match profile.default_max_tokens {
-                Some(n) if n > 0 => n,
-                _ => 4096,
-            };
+        if !has_wrapper_arg("--max-tokens") {
+            // 0 = 不单设输出上限（对齐 v0.20.poly1 官方预设，防止截断 Qwen4 等长思考输出）
+            let max_tokens = profile.default_max_tokens.unwrap_or(0).min(effective_context);
             cmd.arg("--max-tokens").arg(max_tokens.to_string());
         }
-        if !has_extra_arg("--retained-sessions") {
-            let default_sessions = (concurrency + 1).max(4);
+        if !has_wrapper_arg("--retained-sessions") {
+            let default_sessions = (concurrency + 1).max(2);
             let sessions = profile.kvmem_sessions.unwrap_or(default_sessions).clamp(1, 16);
             cmd.arg("--retained-sessions").arg(sessions.to_string());
         }
-        if !has_extra_arg("--vram-reserve-mib") {
-            let vram_reserve = profile.vram_reserve_mib.unwrap_or(256);
+        if !has_wrapper_arg("--vram-reserve-mib") {
+            let vram_reserve = profile.vram_reserve_mib.unwrap_or(256).clamp(256, 65536);
             cmd.arg("--vram-reserve-mib").arg(vram_reserve.to_string());
         }
 
-        // 5. KV 缓存格式（支持 f16 / q8_0 / fp8 / int8 / int8k，缺省 f16 兼容全部架构）
-        if !has_extra_arg("--kv-type") {
+        // 5. KV 缓存格式（支持 f16 / q8_0 / fp8 / int8 / int8k；缺省 q8_0 对齐 v0.20.poly1 极速/质量预设）
+        if !has_wrapper_arg("--kv-type") {
             let raw_kv = profile
                 .kv_dtype
                 .as_deref()
@@ -711,12 +1113,23 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 "fp8" => "fp8",
                 "int8" => "int8",
                 "int8k" => "int8k",
-                _ => "f16",
+                _ => "q8_0",
             };
+            if is_qwen4 && kv_type != "f16" && kv_type != "q8_0" {
+                return Err(format!(
+                    "Qwen4 在 KVMem PolyStrata 下仅支持 q8_0 或 f16 KV 缓存格式（当前配置为 {kv_type}），请在预设中修改 KV 缓存格式"
+                ));
+            }
             cmd.arg("--kv-type").arg(kv_type);
         }
 
         // 6. 投机采样（none 关闭 / mtp 内置 MTP / draft 外置草稿 dSpark，草稿上限 1..3）
+        if is_qwen4 && resolved_spec_mode == "draft" {
+            return Err(
+                "Qwen4 在 KVMem PolyStrata 下使用内置 MTP 投机解码，不支持外置草稿模型（--draft-model）；请改选「内置 MTP」或「关闭」"
+                    .into(),
+            );
+        }
         let spec_enabled = resolved_spec_mode == "mtp" || resolved_spec_mode == "draft";
         let mtp_drafts = if spec_enabled {
             profile
@@ -726,12 +1139,12 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         } else {
             0
         };
-        if !has_extra_arg("--mtp-drafts") {
+        if !has_wrapper_arg("--mtp-drafts") {
             cmd.arg("--mtp-drafts").arg(mtp_drafts.to_string());
         }
         if resolved_spec_mode == "draft" {
             if let Some(draft) = mtp_draft_path {
-                if !has_extra_arg("--draft-model") {
+                if !has_wrapper_arg("--draft-model") {
                     cmd.arg("--draft-model").arg(draft);
                 }
             }
@@ -741,7 +1154,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         let reasoning_mode = profile.reasoning.trim().to_ascii_lowercase();
         let is_thinking_off = reasoning_mode == "off" || reasoning_mode == "force-off" || reasoning_mode == "none";
         let is_thinking_on = reasoning_mode == "on" || reasoning_mode == "force-on";
-        if !has_extra_arg("--thinking-mode") {
+        if !has_wrapper_arg("--thinking-mode") {
             let mode_val = if is_thinking_off {
                 "off"
             } else if is_thinking_on {
@@ -752,7 +1165,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             cmd.arg("--thinking-mode").arg(mode_val);
         }
         if !is_thinking_off {
-            if !has_extra_arg("--reasoning-effort") {
+            if !has_wrapper_arg("--reasoning-effort") {
                 let eff = profile.reasoning_effort.trim().to_ascii_lowercase();
                 let valid = match eff.as_str() {
                     "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Some(eff.as_str()),
@@ -764,11 +1177,11 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 }
             }
             if let Some(budget) = profile.reasoning_budget {
-                if budget >= 0 && !has_extra_arg("--thinking-budget") {
+                if budget >= 0 && !has_wrapper_arg("--thinking-budget") {
                     cmd.arg("--thinking-budget").arg(budget.to_string());
                 }
             }
-            if !has_extra_arg("--preserve-thinking") && !has_extra_arg("--no-preserve-thinking") {
+            if !has_wrapper_arg("--preserve-thinking") && !has_wrapper_arg("--no-preserve-thinking") {
                 if profile.preserve_thinking.unwrap_or(true) {
                     cmd.arg("--preserve-thinking");
                 } else {
@@ -780,18 +1193,43 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         // 8. 自定义 Jinja 对话模板
         if let Some(ref tpl) = profile.chat_template_path {
             let p = tpl.trim();
-            if !p.is_empty() && !has_extra_arg("--chat-template-file") {
+            if !p.is_empty() && !has_wrapper_arg("--chat-template-file") {
                 cmd.arg("--chat-template-file").arg(p);
             }
         }
 
-        // 9. 多模态视觉（mmproj + strata-vision / strata-vision-hip）
+        // 9. 多模态视觉（mmproj + strata-vision / strata-vision-hip；v0.20.poly1 新增 NVIDIA 单卡 GPU Overlay）
         if let Some(mmproj) = mmproj_path {
-            if !has_extra_arg("--mmproj") {
-                let vision_cpu = profile.no_mmproj_offload
+            if !has_wrapper_arg("--mmproj") {
+                let raw_residency = profile.vision_residency.as_deref().map(str::trim).unwrap_or("");
+                let vision_residency = if profile.no_mmproj_offload
                     || profile.vision_cpu.unwrap_or(false)
-                    || profile.vision_residency.as_deref().map(|s| s.trim() == "cpu").unwrap_or(false);
-                let vision_device = if vision_cpu { "cpu" } else { "gpu" };
+                    || raw_residency.eq_ignore_ascii_case("cpu")
+                {
+                    "cpu"
+                } else if raw_residency.eq_ignore_ascii_case("overlay") {
+                    "overlay"
+                } else {
+                    "resident"
+                };
+                if vision_residency == "overlay" {
+                    if is_hip {
+                        return Err(
+                            "PolyStrata AMD HIP 版暂不支持 GPU Overlay 视觉（按需加载与自动卸载），请将视觉放置位置改选为 CPU 或 GPU 常驻"
+                                .into(),
+                        );
+                    }
+                    let supports_elastic = std::fs::read_to_string(&server_py)
+                        .map(|s| s.contains("--vision-elastic"))
+                        .unwrap_or(false);
+                    if !supports_elastic {
+                        return Err(
+                            "当前 KVMem PolyStrata 版本暂不支持 GPU Overlay 视觉（需升级至 v0.20.poly1 及以上），请升级引擎或改用 GPU 常驻 / CPU 模式"
+                                .into(),
+                        );
+                    }
+                }
+                let vision_device = if vision_residency == "cpu" { "cpu" } else { "gpu" };
                 let vision_worker = if is_hip && vision_device == "gpu" {
                     let hip_vis = worker_dir.join("strata-vision-hip.exe");
                     if hip_vis.is_file() { hip_vis } else { worker_dir.join("strata-vision.exe") }
@@ -807,17 +1245,114 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 cmd.arg("--vision-worker").arg(&vision_worker)
                     .arg("--mmproj").arg(mmproj)
                     .arg("--vision-device").arg(vision_device);
+                if vision_residency == "overlay" && !has_wrapper_arg("--vision-elastic") {
+                    cmd.arg("--vision-elastic");
+                }
                 if let Some(max_tokens) = profile.vision_max_merged {
-                    if max_tokens > 0 && !has_extra_arg("--vision-tokens") {
+                    if max_tokens > 0 && !has_wrapper_arg("--vision-tokens") {
                         cmd.arg("--vision-tokens").arg(max_tokens.clamp(1, 16384).to_string());
                     }
                 }
             }
         }
 
-        // 10. 用户附加参数（支持透传 wrapper 参数及 `-- <worker_args>`）
-        if !extra_tokens.is_empty() {
-            cmd.args(&extra_tokens);
+        // 10. 用户附加参数与原生 worker 性能调优（wrapper 参数在前，`--` 后接原生 strata-poly 参数）
+        if !sanitized_wrapper_extra.is_empty() {
+            cmd.args(&sanitized_wrapper_extra);
+        }
+        let mut final_worker_args: Vec<String> = worker_extra.to_vec();
+        let is_gemma4 = model.architecture.to_ascii_lowercase().contains("gemma");
+
+        // CPU 卸载专家计算线程数（未指定时交由 strata-poly 默认 70% 核心）
+        if !has_worker_arg("--threads") && profile.threads > 0 {
+            final_worker_args.push("--threads".into());
+            final_worker_args.push(profile.threads.to_string());
+        }
+        // 内存专家池上限（默认 -1 走 mmap 直读最快且零额外常驻内存，仅在用户显式配置时覆盖）
+        if !has_worker_arg("--ram-experts-mib") {
+            if let Some(ram_experts) = profile.ram_experts_mib {
+                if ram_experts != -1 {
+                    final_worker_args.push("--ram-experts-mib".into());
+                    final_worker_args.push(ram_experts.to_string());
+                }
+            }
+        }
+        // 自动托管按模型持久化的专家热度配置（--expert-profile），冷启动即预加载热点专家到显存
+        if !has_worker_arg("--expert-profile") {
+            let resolved_ep = if let Some(custom) = profile
+                .expert_profile_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ensure_ascii_path("专家热度文件路径", custom)?;
+                Some(custom.to_string())
+            } else {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                model_path.to_ascii_lowercase().hash(&mut hasher);
+                let model_hash = format!("{:016x}", hasher.finish());
+                let app_dir_opt = app.path().app_data_dir().ok();
+                let ep_base = match app_dir_opt {
+                    Some(ref d) if d.to_string_lossy().is_ascii() => d.join("polystrata_expert_profiles"),
+                    _ => poly_root.join(".cookllm_expert_profiles"),
+                };
+                let ep_dir = ep_base.join(&model_hash);
+                if std::fs::create_dir_all(&ep_dir).is_ok() {
+                    Some(ep_dir.join("expert-profile.txt").to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            };
+            if let Some(ep) = resolved_ep {
+                final_worker_args.push("--expert-profile".into());
+                final_worker_args.push(ep);
+            }
+        }
+        // 专家调度加速（显著提升 35B MoE 跨显存卸载时的 Decode TPS；Gemma 4 引擎不支持 --cache-bias，自动跳过）
+        if !is_gemma4 && !has_worker_arg("--cache-bias") {
+            if let Some(bias) = profile.poly_cache_bias {
+                if bias > 0.0 {
+                    final_worker_args.push("--cache-bias".into());
+                    final_worker_args.push(bias.to_string());
+                }
+            }
+        }
+        if !has_worker_arg("--tail-skip") {
+            if let Some(skip) = profile.poly_tail_skip {
+                if skip > 0 {
+                    final_worker_args.push("--tail-skip".into());
+                    final_worker_args.push(skip.to_string());
+                }
+            }
+        }
+        if !has_worker_arg("--defer-rank") {
+            if let Some(rank) = profile.poly_defer_rank {
+                if rank >= 0 {
+                    final_worker_args.push("--defer-rank".into());
+                    final_worker_args.push(rank.to_string());
+                }
+            }
+        }
+        // Windows CUDA 默认启用官方弹性专家显存借用（稳态 Decode 阶段将空闲 Prefill 工作区借给 GPU 专家缓存）
+        if !is_hip
+            && resolved_spec_mode != "draft"
+            && !has_worker_arg("--elastic-experts")
+            && !has_worker_arg("--elastic-experts-headroom")
+        {
+            final_worker_args.push("--elastic-experts-headroom".into());
+            if !has_worker_arg("--elastic-headroom-mib") {
+                final_worker_args.push("--elastic-headroom-mib".into());
+                final_worker_args.push("128".into());
+            }
+            if !has_worker_arg("--elastic-physical-reserve-mib") {
+                final_worker_args.push("--elastic-physical-reserve-mib".into());
+                final_worker_args.push("512".into());
+            }
+        }
+        if !final_worker_args.is_empty() {
+            cmd.arg("--").args(&final_worker_args);
         }
 
         cmd
@@ -912,13 +1447,17 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         };
 
         // 2. 组装 worker_args（传递给 strata-poly.exe）
+        let is_basinkv = profile.poly_kv_offload.as_deref().map(str::trim) == Some("basinkv")
+            || has_extra_arg("--basinkv")
+            || has_extra_arg("--kv-sparse");
         let mut worker_args: Vec<String> = vec![
             "--model".into(),
             model_path.clone(),
             "--max-context".into(),
             profile.context_size.to_string(),
         ];
-        if !has_extra_arg("--kv") {
+        // BasinKV 自带 FP16 显存热窗 + 量化主机层，与 --kv 互斥，开启时必须省略 --kv
+        if !is_basinkv && !has_extra_arg("--kv") {
             let raw_kv = profile
                 .kv_dtype
                 .as_deref()
@@ -929,6 +1468,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             let kv_val = match raw_kv.as_str() {
                 "f16" | "fp16" => "fp16",
                 "q8_0" => "q8_0",
+                "q4_0" => "q4_0",
                 "fp8" => "fp8",
                 "int8" => "int8",
                 "int8k" => "int8k",
@@ -1002,6 +1542,26 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 }
             }
         }
+        // 长历史 KV 卸载至系统内存（默认 off 全放显存；resident 流式卸载 --kv-resident；basinkv 稀疏卸载 --basinkv）
+        if !has_extra_arg("--kv-resident") && !has_extra_arg("--basinkv") && !has_extra_arg("--kv-sparse") {
+            match profile.poly_kv_offload.as_deref().map(str::trim).unwrap_or("off") {
+                "resident" => {
+                    let keep = profile.poly_kv_resident.unwrap_or(16384).max(256);
+                    worker_args.push("--kv-resident".into());
+                    worker_args.push(keep.to_string());
+                }
+                "basinkv" => {
+                    worker_args.push("--basinkv".into());
+                    if !has_extra_arg("--basinkv-resident") {
+                        let raw = profile.poly_kv_resident.unwrap_or(2048);
+                        let aligned = ((raw / 256) * 256).max(256);
+                        worker_args.push("--basinkv-resident".into());
+                        worker_args.push(aligned.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
         // 投机采样：none 关闭（--no-draft）；mtp 内置 MTP；draft 外置草稿/DFlash2（--draft-model）
         // 启用时支持 --window（推测窗口，默认 8）与 --lookup（N-gram 重复匹配，默认 3，0 关闭）
         if resolved_spec_mode == "mtp" || resolved_spec_mode == "draft" {
@@ -1041,6 +1601,9 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         let configs_dir = app_dir.join("polystrata_configs");
         let _ = std::fs::create_dir_all(&configs_dir);
         let config_path = configs_dir.join(format!("launch_{model_hash}.json"));
+        let logs_dir = app_dir.join("engine_logs");
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let poly_log_path = logs_dir.join(format!("polystrata_{model_hash}.log"));
 
         let mut cfg_json = serde_json::json!({
             "exe": chosen_path,
@@ -1049,6 +1612,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             "tokenizer": tok_dir.to_string_lossy().to_string(),
             "model_name": model_display_name,
             "display_name": model_display_name,
+            "log": poly_log_path.to_string_lossy().to_string(),
             "lib_dirs": lib_dirs,
             "port": profile.port,
             "gpu": gpu_index,
@@ -1139,6 +1703,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         cmd.current_dir(&terminal_dir);
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env("PYTHONUTF8", "1");
+        cmd.env("STRATA_REQUEST_LINES", "1");
         if let Some(ref key) = effective_api_key {
             cmd.env("STRATA_API_KEY", key);
         }
@@ -1196,8 +1761,8 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         cmd
     };
 
-    if engine_type == "polystrata" || engine_type == "polystrata_kvmem" {
-        // PolyStrata / KVMem PolyStrata 参数已在上方构造完毕
+    if engine_type == "polystrata" || engine_type == "polystrata_kvmem" || engine_type == "basalt" {
+        // PolyStrata / KVMem PolyStrata / Basalt 参数已在上方构造完毕
     } else if engine_type == "ninfer" || engine_type == "ninfer_kvmem" {
         // 0. 注入官方关键环境变量：跳过 Qwen 非必需的 Prefill 网格强制重排
         command.env("NINFER_PREFILL_ALIGN", "0");
@@ -1698,7 +2263,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         profile_id: profile.id,
         profile_name: profile.name,
         port: profile.port,
-        host: profile.host.clone(),
+        host: effective_host,
         api_key: effective_api_key,
         request_log: ninfer_request_log_tail,
     })

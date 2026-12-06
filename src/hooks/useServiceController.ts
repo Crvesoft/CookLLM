@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { checkOrphanServer, findSplitGroup, getPerformanceStats, getServerStatus, isTauri, killOrphanServer, readNinferRequestLog, splitInfoFromGroup, startServer, stopServer, validateModelReady, type OrphanProcessItem, type ServerLifecyclePayload } from "../tauri";
 import type { AppConfig, GpuStats, InferenceMetrics, ModelAsset, Page, PerformanceStats, RealtimeTpsSample, ServerStatus, TokSample } from "../types";
-import { EMPTY_STATUS, InferenceTracker, RealtimeThroughputSampler, extractLlamaSlotSample, modelTitle, shallowEqualFields } from "../utils";
+import { EMPTY_STATUS, InferenceTracker, RealtimeThroughputSampler, detectEngineType, extractLlamaSlotSample, modelTitle, shallowEqualFields } from "../utils";
 import type { AppendLog, Translate } from "./types";
 
 /** 性能快照逐字段比较：未变化时复用旧引用，避免 2s 轮询触发侧栏重渲染 */
@@ -188,8 +188,8 @@ export function useServiceController({ config, configReady, pageRef, status, set
                 }
               }
             }).catch(() => undefined);
-          } else {
-            // llama.cpp 专属直连 /slots 端点
+          } else if (st.engineType !== "basalt") {
+            // llama.cpp 专属直连 /slots 端点（Basalt 轮次由控制台 [server] sN done 权威归档，实时曲线另由 1s /slots 驱动）
             void fetch(`${apiBase}/slots`, { signal: AbortSignal.timeout(1000) })
               .then((r) => (r.ok ? r.json() : null))
               .catch(() => null)
@@ -281,6 +281,7 @@ export function useServiceController({ config, configReady, pageRef, status, set
       return;
     }
     const isNinfer = status.engineType === "ninfer" || status.engineType === "ninfer_kvmem";
+    const isPolystrata = status.engineType === "polystrata" || status.engineType === "polystrata_kvmem";
     const sampler = realtimeSamplerRef.current;
     sampler.reset();
     setRealtimeSamples([]);
@@ -295,6 +296,25 @@ export function useServiceController({ config, configReady, pageRef, status, set
     };
 
     const tick = () => {
+      if (isPolystrata) {
+        void fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(1000) })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+          .then((st) => {
+            if (!alive) return;
+            const busy = Boolean(st?.busy);
+            const generated = typeof st?.generated === "number" ? st.generated : null;
+            const promptTok = typeof st?.prompt_tokens === "number" ? st.prompt_tokens : null;
+            // PolyStrata /status 在 busy 时实时递增 generated；若在 prefill 阶段（generated===0 且 busy）保留活跃态
+            push(sampler.sample({
+              now: Date.now(),
+              active: busy,
+              decodeTokens: busy ? generated : null,
+              prefillTokens: busy && (!generated || generated === 0) ? promptTok : null,
+            }));
+          });
+        return;
+      }
       if (isNinfer) {
         void fetch(`http://127.0.0.1:${port}/stats`, { signal: AbortSignal.timeout(1000) })
           .then((r) => (r.ok ? r.json() : null))
@@ -463,12 +483,16 @@ export function useServiceController({ config, configReady, pageRef, status, set
       const targetEngine = profile.engineId
         ? config.engines?.find((e) => e.id === profile.engineId)
         : config.engines?.find((e) => e.id === config.activeEngineId);
+      const isBasaltEngine = targetEngine?.engineType === "basalt"
+        || effectiveModel.path.toLowerCase().endsWith(".basalt");
       const isPolystrataEngine = targetEngine?.engineType === "polystrata" || targetEngine?.engineType === "polystrata_kvmem";
       const isNinferEngine = targetEngine?.engineType === "ninfer"
         || targetEngine?.engineType === "ninfer_kvmem"
         || effectiveModel.path.toLowerCase().endsWith(".ninfer");
       const resolvedSpec = profile.specType ?? (profile.mtp ? "mtp" : profile.mtpDraftPath?.trim() ? "draft" : "none");
-      const draftPath = isPolystrataEngine
+      const draftPath = isBasaltEngine
+        ? undefined
+        : isPolystrataEngine
         ? (resolvedSpec === "draft" ? profile.mtpDraftPath?.trim() || undefined : undefined)
         : !isNinferEngine && (resolvedSpec === "dflash" || resolvedSpec === "draft")
           ? profile.mtpDraftPath?.trim() || undefined
@@ -485,9 +509,20 @@ export function useServiceController({ config, configReady, pageRef, status, set
     }
 
     const switching = Boolean(status.running || serviceStarting || startingModelId);
-    const engineName = profile.engineId
-      ? config.engines?.find((e) => e.id === profile.engineId)?.name || profile.engineId
-      : config.engines?.find((e) => e.id === config.activeEngineId)?.name || "默认引擎";
+    const isBasaltModel = effectiveModel.path.toLowerCase().endsWith(".basalt");
+    const resolveEffectiveEngine = () => {
+      const bound = profile.engineId
+        ? config.engines?.find((e) => e.id === profile.engineId)
+        : config.engines?.find((e) => e.id === config.activeEngineId);
+      if (isBasaltModel) {
+        if (bound && (bound.engineType === "basalt" || detectEngineType(bound.path) === "basalt")) return bound;
+        const autoBasalt = config.engines?.find((e) => e.engineType === "basalt" || detectEngineType(e.path) === "basalt");
+        if (autoBasalt) return autoBasalt;
+      }
+      return bound;
+    };
+    const effectiveEngine = resolveEffectiveEngine();
+    const engineName = effectiveEngine?.name || (profile.engineId ? profile.engineId : isBasaltModel ? "Basalt" : "默认引擎");
 
     // 点击即进入启动过渡：切换旧服务与孤儿进程检测都要 await 数百毫秒以上，
     // 先在同一次事件里切到旋转态，避免 IPC 往返期间按钮毫无反馈；序号用于让旧流程在 await 后失效
@@ -567,8 +602,8 @@ export function useServiceController({ config, configReady, pageRef, status, set
       if (seq !== startSeqRef.current) return;
       setServiceAbnormal(false); // 启动成功 → 清除异常标记
       appendLog(`[engine] ${engineName}`, "system");
-      const currentEng = profile.engineId ? config.engines?.find((e) => e.id === profile.engineId) : config.engines?.find((e) => e.id === config.activeEngineId);
-      const isLlama = !currentEng || currentEng.engineType === "llamacpp" || !currentEng.engineType;
+      const currentEng = effectiveEngine;
+      const isLlama = !isBasaltModel && (!currentEng || currentEng.engineType === "llamacpp" || !currentEng.engineType);
       if (isLlama) {
         if (profile.mmprojPath) appendLog(`--mmproj ${profile.mmprojPath}`, "stdout");
         if (profile.mtpDraftPath) appendLog(`-md ${profile.mtpDraftPath}`, "stdout");

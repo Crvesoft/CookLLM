@@ -494,6 +494,97 @@ check("B35 标题缺省回退", specAlgorithmLabel(undefined), null);
   check("J5 缺刷新时间时用 now 兜底", liveRoundDecodeTps({ ...base, updatedAt: undefined }, 5000), 100);
 }
 
+/* ============ K. PolyStrata 日志结构化解析 ============ */
+{
+  const tracker = new InferenceTracker();
+
+  // 1. 普通启动信息行忽略
+  const infoRes = tracker.processLine("[strata] thinking level: xhigh (reasoning_effort in the config)");
+  check("K1 [strata] 配置行不触发指标", infoRes.updated, false);
+
+  // 2. Prefill 进度行
+  const pfRes = tracker.processLine("[strata] reading the prompt: 12,000 of 51,200 tokens, 5 s so far");
+  check("K2 Prefill 进度触发更新", pfRes.updated, true);
+  check("K3 Prefill 进行中未归档", pfRes.isTurnFinished, false);
+  check("K4 Prefill 提取总 prompt", pfRes.latest?.promptTokens, 51200);
+  check("K5 Prefill 提取已处理 tokens", pfRes.latest?.prefillTokens, 12000);
+
+  // 3. 轮询 /status 的 HTTP 200 不截断当前轮
+  const probeRes = tracker.processLine('127.0.0.1 - - [05/Dec/2026 17:30:00] "GET /status HTTP/1.1" 200 -');
+  check("K6 GET /status 200 不截断活跃轮次", probeRes.isTurnFinished, false);
+  check("K7 历史仍为空", tracker.getHistory().length, 0);
+
+  // 4. Decode 实时思考心跳
+  const decRes = tracker.processLine("[strata] thinking: 4809 of max 130694 tokens, 129.0 tok/s, 41 s");
+  check("K8 thinking 进度提取 decodeTokens", decRes.latest?.decodeTokens, 4809);
+  check("K9 thinking 进度提取 decodeTps", decRes.latest?.decodeTps, 129.0);
+  check("K10 thinking 进度不提前归档", decRes.isTurnFinished, false);
+
+  // 5. 请求结束汇总行（含缓存命中 + MTP drafts）
+  const doneRes = tracker.processLine(
+    "[strata] request prompt 51200 cached 26624 output 6120 prompt_read 2450 ms total 50120 ms prefill 10031.0 tok/s decode 128.4 tok/s, drafts accepted 1950 of 2840",
+  );
+  check("K11 request 汇总行归档本轮", doneRes.isTurnFinished, true);
+  const hist = tracker.getHistory();
+  check("K12 归档历史条数为 1", hist.length, 1);
+  const item = hist[0];
+  check("K13 归档 promptTokens", item.promptTokens, 51200);
+  check("K14 归档 cachedTokens", item.cachedTokens, 26624);
+  check("K15 归档 prefillTokens", item.prefillTokens, 24576);
+  check("K16 归档 decodeTokens", item.decodeTokens, 6120);
+  check("K17 归档 prefillTps", item.prefillTps, 10031.0);
+  check("K18 归档 decodeTps", item.decodeTps, 128.4);
+  check("K19 归档 ttftMs", item.ttftMs, 2450);
+  check("K20 归档 totalTimeMs", item.totalTimeMs, 50120);
+  check("K21 归档 decodeTimeMs", item.decodeTimeMs, 47670);
+  check("K22 归档 MTP accepted", item.mtpAcceptedTokens, 1950);
+  check("K23 归档 MTP draft", item.mtpDraftTokens, 2840);
+  check("K24 归档 MTP 接受率", item.mtpAcceptRatio, 68.7);
+  check("K25 归档 specBackend", item.specBackend, "mtp");
+}
+
+/* ============ L. Basalt 控制台日志解析 ============ */
+{
+  const tracker = new InferenceTracker();
+
+  const liveRes = tracker.processLine(
+    "[server] live | s1 tg=21005/131072 208.6t/s | total 209t/s",
+  );
+  check("L1 Basalt live 行触发更新", liveRes.updated, true);
+  check("L2 Basalt live 提取 decodeTokens", liveRes.latest?.decodeTokens, 21005);
+  check("L3 Basalt live 提取 decodeTps", liveRes.latest?.decodeTps, 208.6);
+
+  const doneRes = tracker.processLine(
+    "[server] s1 done  pp=1096/96c 0.2s  tg=1720 209.6t/s acc=65% dl=2.9  ttft=0.2s  end=stop  hit=89.7%  pcie=39.3%",
+  );
+  check("L4 Basalt done 行触发归档", doneRes.isTurnFinished, true);
+  check("L5 Basalt done 提取 decodeTokens", doneRes.latest?.decodeTokens, 1720);
+  check("L6 Basalt done 提取 decodeTps", doneRes.latest?.decodeTps, 209.6);
+  check("L7 Basalt done 提取 prefillTokens (扣除缓存)", doneRes.latest?.prefillTokens, 1000);
+  check("L8 Basalt done 提取 prefillTps", doneRes.latest?.prefillTps, 5000);
+  check("L9 Basalt done 提取 KV 缓存命中 tokens", doneRes.latest?.cachedTokens, 96);
+  check("L10 Basalt done 提取 KV 缓存命中率", doneRes.latest?.cacheHitRatio, 8.8);
+  check("L11 Basalt done 提取 TTFT", doneRes.latest?.ttftMs, 200);
+  check("L12 Basalt done 提取投机接受率", doneRes.latest?.mtpAcceptRatio, 65);
+  check("L13 Basalt done 推算草稿数 > 0", (doneRes.latest?.mtpDraftTokens ?? 0) > 0, true);
+  check("L14 Basalt done 总耗时覆盖 prefill+decode", (doneRes.latest?.totalTimeMs ?? 0) > 8000, true);
+
+  const basaltSlotSample = extractLlamaSlotSample([
+    {
+      id: 0,
+      is_processing: true,
+      generated: 6700,
+      prefill_done: 14439,
+      reused: 0,
+      prompt_ms: 2530,
+      started: 1796495092.88,
+    },
+  ]);
+  check("L15 Basalt /slots 提取实时 decodeTokens", basaltSlotSample.decodeTokens, 6700);
+  check("L16 Basalt /slots 提取实时 prefillTokens", basaltSlotSample.prefillTokens, 14439);
+  check("L17 Basalt /slots 提取 taskKey", basaltSlotSample.taskKey, "1796495092.88");
+}
+
 /* ============ 汇总 ============ */
 console.log(`\n通过 ${pass} / ${pass + fail} 项断言`);
 if (fail > 0) {

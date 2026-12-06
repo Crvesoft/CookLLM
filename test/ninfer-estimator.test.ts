@@ -3,9 +3,12 @@
  * 运行：npm run test:ninfer
  */
 import type { GgufCapacity } from "../src/profileEstimator";
-import { buildAutoProfiles, pickNinferEngine } from "../src/autoProfiles";
-import { assessExploreFileVram } from "../src/components/explore/vramFit";
+import { autoProfileName, buildAutoProfiles, engineKindOf, isBasaltEngine, pickBasaltEngine, pickNinferEngine, polystrataKindOf } from "../src/autoProfiles";
+import { applyBasaltEstimate, estimateBasaltTiers } from "../src/basaltEstimator";
+import { assessExploreFileVram, isMoeExploreModel } from "../src/components/explore/vramFit";
+import { quantBadge } from "../src/components/explore/modelUtils";
 import { applyNinferEstimate, estimateNinferTiers } from "../src/ninferEstimator";
+import { applyPolystrataEstimate, estimatePolystrataTiers } from "../src/polystrataEstimator";
 import type { Profile } from "../src/types";
 import type { Translate } from "../src/hooks/types";
 
@@ -183,6 +186,234 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   check("分卷 GGUF 超限（19.2GB 在 16G 显存判定 exceed）", assessExploreFileVram(bigShards[0], bigShards, hw16g, null, fakeT)?.level, "exceed");
   check("分卷数量识别为 4", splitEval?.splitTotal, 4);
   checkTrue("无硬件显存时退回兼容估算", assessExploreFileVram({ name: "small-Q4.gguf", sizeBytes: 3 * gib }, null, null, null, fakeT) !== null);
+
+  // 35B-A3B MoE 社区探索显存评估、MTP 草稿过滤与 IQ 量化徽章回归测试
+  checkTrue("识别 Qwen4-35B-A3B 为 MoE", isMoeExploreModel("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"));
+  checkTrue("识别 26B-A4B 为 MoE", isMoeExploreModel("gemma-4-26B-A4B-it-Q4_K_M.gguf"));
+  check("27B 稠密模型不误判为 MoE", isMoeExploreModel("qwen3.8-27b-Q5_K_M.gguf"), false);
+  check("独立附属 MTP 草稿文件跳过显存评估", assessExploreFileVram({ name: "mtp-Qwen4-35B-A3B-Q8_0.gguf", sizeBytes: 1.87 * gib }, null, hw16g, null, fakeT, "unsloth/Qwen4-35B-A3B-GGUF"), null);
+  check("独立 dSpark 草稿文件跳过显存评估", assessExploreFileVram({ name: "dspark-Inkling-2-Mini-Q8_0.gguf", sizeBytes: 1.2 * gib }, null, hw16g, null, fakeT), null);
+
+  const q4MoeShards = [
+    { name: "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", sizeBytes: 11.2 * gib },
+    { name: "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", sizeBytes: 11.1 * gib },
+  ];
+  const moeQ4Eval = assessExploreFileVram(q4MoeShards[0], q4MoeShards, hw16g, null, fakeT, "unsloth/Qwen4-35B-A3B-GGUF");
+  check("16G 显存 + 48G 内存跑 22.3GB 35B-A3B Q4 判定 partial（MoE 混合可跑）", moeQ4Eval?.level, "partial");
+  check("35B-A3B Q4 使用 MoE 专属标签", moeQ4Eval?.label, "explore.vramMoePartial");
+
+  const q1MoeShards = [
+    { name: "Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", sizeBytes: 10.1 * gib },
+    { name: "Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf", sizeBytes: 10.7 * gib },
+  ];
+  check("16G 显存跑 20.8GB 35B-A3B IQ1_M 判定 partial", assessExploreFileVram(q1MoeShards[0], q1MoeShards, hw16g, null, fakeT, "unsloth/Qwen4-35B-A3B-GGUF")?.level, "partial");
+
+  const q8MoeShards = [
+    { name: "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", sizeBytes: 35.6 * gib },
+    { name: "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", sizeBytes: 20.3 * gib },
+  ];
+  check("16G 显存跑 55.9GB 35B-A3B Q8_0 仍判定 exceed", assessExploreFileVram(q8MoeShards[0], q8MoeShards, hw16g, null, fakeT, "unsloth/Qwen4-35B-A3B-GGUF")?.level, "exceed");
+
+  check("quantBadge 完整提取 IQ1_M", quantBadge("Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf"), "IQ1_M");
+  check("quantBadge 完整提取 IQ1_S", quantBadge("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf"), "IQ1_S");
+  check("quantBadge 完整提取 Q4_K_M", quantBadge("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"), "Q4_K_M");
+}
+
+// PolyStrata 识别保护与智能推荐测试
+{
+  const polyOrig = { id: "e-poly", name: "PolyStrata", path: "E:\\AI\\polystrata\\terminal\\engine-poly\\strata-poly.exe", engineType: "polystrata" as const };
+  const polyKv = { id: "e-poly-kv", name: "KVMem PolyStrata", path: "D:\\kvmem\\workers\\polystrata\\strata-poly.exe", engineType: "polystrata_kvmem" as const };
+  const polyKvLegacy = { id: "e-poly-kv-old", name: "KVMem PolyStrata", path: "D:\\kvmem\\workers\\polystrata\\strata-poly.exe" };
+  check("polystrata 不被 engineKindOf 误判为 ninfer", engineKindOf(polyOrig), null);
+  check("polystrata_kvmem 不被 engineKindOf 误判为 ninfer_kvmem", engineKindOf(polyKv), null);
+  check("无 engineType 的 KVMem PolyStrata 也不被误判为 ninfer_kvmem", engineKindOf(polyKvLegacy), null);
+  check("pickNinferEngine 跳过所有 PolyStrata 引擎", pickNinferEngine([polyOrig, polyKv, polyKvLegacy]), null);
+  check("polystrataKindOf 识别原版", polystrataKindOf(polyOrig), "polystrata");
+  check("polystrataKindOf 识别 KVMem 版", polystrataKindOf(polyKvLegacy), "polystrata_kvmem");
+
+  // Qwen4-35B-A3B UD-Q4_K_M（约 22.3GB）在 16GB 显存 + 16 线程上的推荐
+  const qwen4: GgufCapacity = {
+    blockCount: 40,
+    attentionLayerCount: 10,
+    headCountKv: 2,
+    headDim: 256,
+    contextLength: 262144,
+    weightsBytes: 22_300_000_000,
+  };
+  const polyTiers = estimatePolystrataTiers(qwen4, host, "polystrata");
+  check("PolyStrata 生成 3 档预设", polyTiers.length, 3);
+  const [pFast, pBal, pQual] = polyTiers;
+  check("PolyStrata 快速 64K", pFast.contextSize, 65536);
+  check("PolyStrata 均衡 128K", pBal.contextSize, 131072);
+  check("PolyStrata 质量 256K", pQual.contextSize, 262144);
+  check("PolyStrata 16G 显存预留 768 MiB", pBal.vramReserveMib, 768);
+  check("PolyStrata 16 线程推荐 12 线程", pBal.threads, 12);
+  check("PolyStrata 卸载场景均衡档启用 cache-bias 0.5", pBal.polyCacheBias, 0.5);
+  check("PolyStrata 卸载场景均衡档启用 tail-skip 4", pBal.polyTailSkip, 4);
+  check("PolyStrata 卸载场景均衡档启用 defer-rank 4", pBal.polyDeferRank, 4);
+  check("PolyStrata 卸载场景质量档默认也启用 cache-bias 0.5", pQual.polyCacheBias, 0.5);
+  check("PolyStrata 卸载场景质量档默认也启用 tail-skip 4", pQual.polyTailSkip, 4);
+  check("PolyStrata 卸载场景质量档默认也启用 defer-rank 4", pQual.polyDeferRank, 4);
+
+  // 关闭专家调度加速（严格无损模式）
+  const losslessTiers = estimatePolystrataTiers(qwen4, host, "polystrata", { enabled: false });
+  check("无损模式均衡档 cache-bias 为 0", losslessTiers[1]?.polyCacheBias, 0);
+  check("无损模式均衡档 tail-skip 为 0", losslessTiers[1]?.polyTailSkip, 0);
+  check("无损模式质量档 defer-rank 为 -1", losslessTiers[2]?.polyDeferRank, -1);
+
+  // 自定义专家加速参数透传
+  const customTiers = estimatePolystrataTiers(qwen4, host, "polystrata", {
+    enabled: true,
+    cacheBias: 0.8,
+    tailSkip: 6,
+    deferRank: 5,
+  });
+  check("自定义 cache-bias 透传", customTiers[2]?.polyCacheBias, 0.8);
+  check("自定义 tail-skip 透传", customTiers[2]?.polyTailSkip, 6);
+  check("自定义 defer-rank 透传", customTiers[2]?.polyDeferRank, 5);
+
+  check("autoProfileName: Poly 质量", autoProfileName("polystrata", "质量"), "Poly 质量");
+  check("autoProfileName: Poly Kvmem 质量", autoProfileName("polystrata_kvmem", "质量"), "Poly Kvmem 质量");
+  check("autoProfileName: Kvmem 质量", autoProfileName("ninfer_kvmem", "质量"), "Kvmem 质量");
+  check("autoProfileName: Ninfer 质量", autoProfileName("ninfer", "质量"), "Ninfer 质量");
+  check("autoProfileName: llama 质量", autoProfileName("llamacpp", "质量"), "llama 质量");
+
+  const applied = applyPolystrataEstimate(
+    { ...base, polyKvOffload: "basinkv", polyKvResident: 4096 },
+    pBal,
+    "p-poly-bal",
+    autoProfileName("polystrata", "均衡"),
+    "desc",
+    polyOrig.id,
+  );
+  check("applyPolystrataEstimate 绑定 PolyStrata engineId", applied.engineId, polyOrig.id);
+  check("applyPolystrataEstimate 启用内置 MTP", applied.specType, "mtp");
+  check("applyPolystrataEstimate expertProfilePath 留空自动托管", applied.expertProfilePath, undefined);
+  check("applyPolystrataEstimate 重置 polyKvOffload 为 off", applied.polyKvOffload, "off");
+  check("applyPolystrataEstimate 清空 polyKvResident", applied.polyKvResident, undefined);
+  check("applyPolystrataEstimate 清空 extraArgs", applied.extraArgs, "");
+
+  // 32GB 大显存全常驻场景：不需要有损专家跳过
+  const bigHost = { vramMb: 32768, cpuThreads: 16, systemRamMb: 65536 };
+  const fullTiers = estimatePolystrataTiers(qwen4, bigHost, "polystrata");
+  checkTrue("32G 显存均衡档全权重常驻", fullTiers[1]?.fullyResident === true);
+  check("全常驻时 cache-bias 为 0", fullTiers[1]?.polyCacheBias, 0);
+  check("全常驻时 tail-skip 为 0", fullTiers[1]?.polyTailSkip, 0);
+
+  // KVMem PolyStrata v0.20.poly1：6GB+ 极速档 (16K/2K) & 质量档 (32K/4K + 10K 前缀) 回归
+  const host6g = { vramMb: 6000, cpuThreads: 12, systemRamMb: 32768 };
+  const kv6gTiers = estimatePolystrataTiers(qwen4, host6g, "polystrata_kvmem");
+  check("KVMem Poly 6GB 生成 3 档预设", kv6gTiers.length, 3);
+  check("KVMem Poly 6GB 极速档 256K 上下文", kv6gTiers[0]?.contextSize, 262144);
+  check("KVMem Poly 6GB 极速档 Q8_0 KV", kv6gTiers[0]?.kvDtype, "q8_0");
+  check("KVMem Poly 6GB 极速档 16K/2K", `${kv6gTiers[0]?.kvmemBudget}/${kv6gTiers[0]?.kvmemGenReserve}`, "16384/2048");
+  check("KVMem Poly 6GB 极速档 Prefill=256", kv6gTiers[0]?.prefillChunk, 256);
+  check("KVMem Poly 6GB 极速档 Host=8 GiB", kv6gTiers[0]?.kvmemHostMib, 8192);
+  check("KVMem Poly 6GB 极速档自动前缀 (0)", kv6gTiers[0]?.kvmemSinkTokens, 0);
+  check("KVMem Poly 6GB 均衡(质量)档 32K/4K", `${kv6gTiers[1]?.kvmemBudget}/${kv6gTiers[1]?.kvmemGenReserve}`, "32768/4096");
+  check("KVMem Poly 6GB 均衡(质量)档 10K 保留前缀", kv6gTiers[1]?.kvmemSinkTokens, 10240);
+
+  const kv16gTiers = estimatePolystrataTiers(qwen4, host, "polystrata_kvmem");
+  check("KVMem Poly 16GB 极速档 Prefill=512", kv16gTiers[0]?.prefillChunk, 512);
+  check("KVMem Poly 16GB 极速档 Host=12 GiB", kv16gTiers[0]?.kvmemHostMib, 12288);
+  check("KVMem Poly 16GB 极速档 MTP=3", kv16gTiers[0]?.draftTokens, 3);
+  check("KVMem Poly 16GB 极速档开启专家调度加速", `${kv16gTiers[0]?.polyCacheBias}/${kv16gTiers[0]?.polyTailSkip}/${kv16gTiers[0]?.polyDeferRank}`, "0.5/4/4");
+  check("KVMem Poly 16GB 均衡档 MTP=2 + 专家加速", `${kv16gTiers[1]?.draftTokens}/${kv16gTiers[1]?.polyCacheBias}/${kv16gTiers[1]?.polyTailSkip}/${kv16gTiers[1]?.polyDeferRank}`, "2/0.5/4/4");
+  check("KVMem Poly 16GB 质量档 F16 KV + 10K 前缀", `${kv16gTiers[2]?.kvDtype}/${kv16gTiers[2]?.kvmemSinkTokens}`, "f16/10240");
+  check("KVMem Poly 16GB 质量档关闭专家跳过（严格无损）", `${kv16gTiers[2]?.polyCacheBias}/${kv16gTiers[2]?.polyTailSkip}/${kv16gTiers[2]?.polyDeferRank}`, "0/0/-1");
+
+  const kv16gLossless = estimatePolystrataTiers(qwen4, host, "polystrata_kvmem", { enabled: false });
+  check("KVMem Poly 关闭加速开关时快速档严格无损", `${kv16gLossless[0]?.polyCacheBias}/${kv16gLossless[0]?.polyTailSkip}/${kv16gLossless[0]?.polyDeferRank}`, "0/0/-1");
+  check("KVMem Poly 关闭加速开关时均衡档严格无损", `${kv16gLossless[1]?.polyCacheBias}/${kv16gLossless[1]?.polyTailSkip}/${kv16gLossless[1]?.polyDeferRank}`, "0/0/-1");
+
+  const kv32gFull = estimatePolystrataTiers(qwen4, bigHost, "polystrata_kvmem");
+  checkTrue("KVMem Poly 32G 显存全权重常驻", kv32gFull[0]?.fullyResident === true);
+  check("KVMem Poly 全常驻自动关闭专家跳过", `${kv32gFull[0]?.polyCacheBias}/${kv32gFull[0]?.polyTailSkip}/${kv32gFull[0]?.polyDeferRank}`, "0/0/-1");
+
+  const appliedKvSpeed = applyPolystrataEstimate(
+    { ...base, host: "0.0.0.0" },
+    kv16gTiers[0],
+    "p-poly-kv-speed",
+    autoProfileName("polystrata_kvmem", "快速"),
+    "desc",
+    polyKv.id,
+  );
+  check("KVMem Poly 无 API Key 自动回环 127.0.0.1", appliedKvSpeed.host, "127.0.0.1");
+  check("KVMem Poly 极速档默认输出上限 0 (不限)", appliedKvSpeed.defaultMaxTokens, 0);
+  check("KVMem Poly 极速档保留会话 2", appliedKvSpeed.kvmemSessions, 2);
+  check("KVMem Poly 极速档不固定 sink", appliedKvSpeed.kvmemSinkTokens, undefined);
+  check("KVMem Poly 极速档写入专家加速参数", `${appliedKvSpeed.polyCacheBias}/${appliedKvSpeed.polyTailSkip}/${appliedKvSpeed.polyDeferRank}`, "0.5/4/4");
+  check("KVMem Poly 极速档写入 MTP=3", appliedKvSpeed.draftTokens, 3);
+
+  const appliedKvQuality = applyPolystrataEstimate(
+    { ...base, host: "0.0.0.0", apiKey: "secret-key" },
+    kv16gTiers[1],
+    "p-poly-kv-qual",
+    autoProfileName("polystrata_kvmem", "均衡"),
+    "desc",
+    polyKv.id,
+  );
+  check("KVMem Poly 有 API Key 保留原 host", appliedKvQuality.host, "0.0.0.0");
+  check("KVMem Poly 质量档写入 10K sink", appliedKvQuality.kvmemSinkTokens, 10240);
+}
+
+/* ============ Basalt 引擎识别与 3 档估算回归 ============ */
+{
+  const basaltEng = { id: "e-basalt", name: "Basalt", path: "E:\\AI\\basalt\\bin\\basalt.exe", engineType: "basalt" as const };
+  const llamaEng = { id: "e-llama", name: "llama.cpp", path: "E:\\AI\\llama\\llama-server.exe", engineType: "llamacpp" as const };
+  check("isBasaltEngine 识别 basalt", isBasaltEngine(basaltEng), true);
+  check("engineKindOf 排除 basalt", engineKindOf(basaltEng), null);
+  check("pickBasaltEngine 选中 basalt", pickBasaltEngine([llamaEng, basaltEng])?.id, basaltEng.id);
+  check("autoProfileName: Basalt 均衡", autoProfileName("basalt", "均衡"), "Basalt 均衡");
+
+  const qwen4Basalt: GgufCapacity = {
+    blockCount: 40,
+    attentionLayerCount: 10,
+    headCountKv: 2,
+    headDim: 256,
+    contextLength: 262144,
+    weightsBytes: 22 * 1024 * 1024 * 1024,
+  };
+  const tiers16g = estimateBasaltTiers(qwen4Basalt, { vramMb: 16384, cpuThreads: 16, systemRamMb: 49152 });
+  check("Basalt 16G 生成 3 档", tiers16g.length, 3);
+  check("Basalt 16G 快速档满血 256K 弹性 KV", tiers16g[0]?.contextSize, 262144);
+  check("Basalt 16G 快速档关闭静态 kv-resident（弹性 KV）", tiers16g[0]?.basaltKvResident, undefined);
+  check("Basalt 16G 快速档显存预留 700 MiB", tiers16g[0]?.vramReserveMib, 700);
+  check("Basalt 16G 均衡档满血 256K 弹性 KV", tiers16g[1]?.contextSize, 262144);
+  check("Basalt 16G 均衡档关闭静态 kv-resident（弹性 KV）", tiers16g[1]?.basaltKvResident, undefined);
+  check("Basalt 16G 均衡档 KV 为 int8", tiers16g[1]?.kvDtype, "int8");
+  check("Basalt 16G 均衡档显存预留 900 MiB", tiers16g[1]?.vramReserveMib, 900);
+  check("Basalt 16G 质量档满血 256K 弹性 KV", tiers16g[2]?.contextSize, 262144);
+  check("Basalt 16G 质量档 KV 为 fp16 无量化", tiers16g[2]?.kvDtype, "fp16");
+  check("Basalt 16G 质量档关闭静态 kv-resident（弹性 KV）", tiers16g[2]?.basaltKvResident, undefined);
+  check("Basalt 16G 默认开启 fit-max-tokens", tiers16g[1]?.basaltFitMaxTokens, true);
+  check("Basalt 16G 默认开启 resident-experts", tiers16g[1]?.basaltResidentExperts, true);
+  check("Basalt 48G 内存 PLE 缓存 4M", tiers16g[1]?.basaltPleRowCache, 4194304);
+
+  const built = buildAutoProfiles(
+    qwen4Basalt,
+    { vramMb: 16384, cpuThreads: 16, systemRamMb: 49152 },
+    fakeT,
+    {
+      engines: [llamaEng, basaltEng],
+      isNinfer: false,
+      isBasalt: true,
+    },
+  );
+  check("buildAutoProfiles(isBasalt) 生成 3 组预设", built?.profiles.length, 3);
+  check("buildAutoProfiles(isBasalt) 绑定 basalt 引擎", built?.profiles[1]?.engineId, basaltEng.id);
+  check("buildAutoProfiles(isBasalt) 默认开启 auto drafter", built?.profiles[1]?.basaltDrafter, "auto");
+
+  const appliedBasalt = applyBasaltEstimate(
+    base,
+    tiers16g[1],
+    "p-basalt-bal",
+    autoProfileName("basalt", "均衡"),
+    "desc",
+    basaltEng.id,
+  );
+  check("applyBasaltEstimate 设置 basaltVision dynamic", appliedBasalt.basaltVision, "dynamic");
+  check("applyBasaltEstimate 设置 kvDtype int8", appliedBasalt.kvDtype, "int8");
 }
 
 if (fail > 0) {

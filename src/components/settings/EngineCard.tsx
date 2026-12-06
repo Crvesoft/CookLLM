@@ -1,9 +1,10 @@
-import { Check, ChevronDown, Cpu, Download, Info, Loader2, RefreshCw, RotateCw, Settings, Wrench, X } from "lucide-react";
+import { Check, ChevronDown, Cpu, Download, Info, Layers, Loader2, RefreshCw, RotateCw, Settings, Wrench, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { cancelLlamaCppUpdate, checkLlamaCppUpdate, detectHardware, downloadLlamaCpp, getLlamaCppStatus, onDownloadProgress, type DownloadProgress, type LlamaCppLocalStatus, type LlamaCppRelease } from "../../tauri";
 import type { AppConfig, LlamaBackend, LlamaEngine, LlamaLogPayload } from "../../types";
 import { cn, formatBytes, formatEngineBackend, formatMB, getEngineTypeDisplay } from "../../utils";
+import SupportedEnginesModal from "../SupportedEnginesModal";
 
 interface Props {
   config: AppConfig;
@@ -25,6 +26,7 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
   const [updating, setUpdating] = useState(false);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [supportedOpen, setSupportedOpen] = useState(false);
 
   const activeEngineType = getEngineTypeDisplay(activeEngine?.engineType, activeEngine?.path);
   const isLlamaCppEngine = activeEngineType.key === "llamacpp";
@@ -254,6 +256,15 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
           <div className="settings-card-icon"><Settings size={16} /></div>
           <h3>{t("llama.title")}</h3>
           <div className="settings-card-header-actions">
+            <button
+              type="button"
+              className="secondary-button compact engine-header-hub-btn"
+              onClick={() => setSupportedOpen(true)}
+              title={t("llama.supportedBtn")}
+            >
+              <Layers size={13} />
+              <span>{t("llama.supportedBtn")}</span>
+            </button>
             <button
               type="button"
               className="secondary-button compact engine-header-hub-btn"
@@ -541,6 +552,11 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
           </div>
         </div>
       )}
+      <SupportedEnginesModal
+        open={supportedOpen}
+        engines={config.engines ?? []}
+        onClose={() => setSupportedOpen(false)}
+      />
     </>
   );
 }

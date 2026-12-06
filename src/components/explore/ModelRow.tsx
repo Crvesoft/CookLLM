@@ -21,6 +21,11 @@ const ModelRow = memo(function ModelRow({ model, preferredQuant, rank, onViewFil
   const quantSpecs = quantSpecsOf(model);
   const updated = model.updatedAt ? model.updatedAt.slice(0, 10) : "";
   const fileCount = model.ggufCount >= 0 ? model.ggufCount : null;
+  const isBasalt = Boolean(
+    model.id.toLowerCase().includes("basalt") ||
+    model.name?.toLowerCase().includes("basalt") ||
+    model.tags?.some((tag) => tag.toLowerCase().includes("basalt"))
+  );
   const isNinfer = Boolean(
     model.id.toLowerCase().includes("ninfer") ||
     model.name?.toLowerCase().includes("ninfer") ||
@@ -40,7 +45,8 @@ const ModelRow = memo(function ModelRow({ model, preferredQuant, rank, onViewFil
   const formatLabels: string[] = [];
   if (isGguf) formatLabels.push("GGUF");
   if (isNinfer) formatLabels.push("NINFER");
-  if (isSafetensors && !isGguf && !isNinfer) formatLabels.push("Safetensors");
+  if (isBasalt) formatLabels.push("BASALT");
+  if (isSafetensors && !isGguf && !isNinfer && !isBasalt) formatLabels.push("Safetensors");
   const formatLabel = formatLabels.join(" · ");
 
   const metaBits = [
@@ -64,7 +70,8 @@ const ModelRow = memo(function ModelRow({ model, preferredQuant, rank, onViewFil
             <strong title={model.id}>{model.id}</strong>
             {isGguf && <span className="hf-format-pill gguf" title={t("models.formatGgufTitle")}>GGUF</span>}
             {isNinfer && <span className="hf-format-pill ninfer" title={t("models.formatNinferTitle")}>NINFER</span>}
-            {isSafetensors && !isGguf && !isNinfer && <span className="hf-format-pill safetensors" title="Safetensors 格式">SAFE</span>}
+            {isBasalt && <span className="hf-format-pill basalt" title={t("models.formatBasaltTitle")}>BASALT</span>}
+            {isSafetensors && !isGguf && !isNinfer && !isBasalt && <span className="hf-format-pill safetensors" title="Safetensors 格式">SAFE</span>}
             {preferredQuant && <span className="hf-quant-badge preferred" title={t("explore.quantPreferred", { quant: quant || "" })}><Star size={10} fill="currentColor" />{quant}</span>}
             {parameter && <span className="hf-param-badge" title={t("explore.facetParams")}>{parameter}</span>}
             {quant && !preferredQuant && <span className="hf-quant-badge" title={t("explore.facetQuant")}>{quant}</span>}

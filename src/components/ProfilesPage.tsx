@@ -2,7 +2,8 @@ import { AlertTriangle, Check, Copy, Cpu, Gauge, LayoutGrid, List, ListChecks, M
 import { useEffect, useState } from "react";
 import { useI18n } from "../i18n";
 import { usePointerReorder } from "../hooks/usePointerReorder";
-import { DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
+import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
+import { pickBasaltEngine } from "../autoProfiles";
 import type { LlamaEngine, ModelAsset, Profile } from "../types";
 import { ACCENTS, cn, fileName, modelTitle } from "../utils";
 import AutoProfileModal from "./AutoProfileModal";
@@ -13,8 +14,11 @@ const ALL_MODELS = "all";
 /** 预设卡片的全局唯一键：预设归属各自的模型，跨组操作都靠这个键定位 */
 const profileKey = (ownerId: string, profileId: string) => `${ownerId}:${profileId}`;
 
+const isModelBasalt = (m?: ModelAsset) =>
+  Boolean(m?.path?.toLowerCase().endsWith(".basalt") || m?.metadataSource === "basalt");
+
 const isModelNinfer = (m?: ModelAsset) =>
-  Boolean(m?.path?.toLowerCase().endsWith(".ninfer") || m?.metadataSource === "ninfer" || m?.architecture?.toUpperCase() === "NINFER");
+  !isModelBasalt(m) && Boolean(m?.path?.toLowerCase().endsWith(".ninfer") || m?.metadataSource === "ninfer" || m?.architecture?.toUpperCase() === "NINFER");
 
 export default function ProfilesPage({
   models,
@@ -40,14 +44,14 @@ export default function ProfilesPage({
   onCreateProfiles: (modelId: string, profiles: Profile[], options?: { defaultProfileId?: string }) => void;
 }) {
   const { t } = useI18n();
-  const [formatFilter, setFormatFilter] = useState<"all" | "gguf" | "ninfer">(() => {
+  const [formatFilter, setFormatFilter] = useState<"all" | "gguf" | "ninfer" | "basalt">(() => {
     try {
       const saved = localStorage.getItem("cookllm_profiles_format_filter");
-      if (saved === "gguf" || saved === "ninfer" || saved === "all") return saved;
+      if (saved === "gguf" || saved === "ninfer" || saved === "basalt" || saved === "all") return saved;
     } catch { }
     return "all";
   });
-  const handleFormatFilterChange = (next: "all" | "gguf" | "ninfer") => {
+  const handleFormatFilterChange = (next: "all" | "gguf" | "ninfer" | "basalt") => {
     setFormatFilter(next);
     try {
       localStorage.setItem("cookllm_profiles_format_filter", next);
@@ -95,8 +99,9 @@ export default function ProfilesPage({
   };
 
   const filteredModels = models.filter((item) => {
-    if (formatFilter === "gguf") return !isModelNinfer(item);
+    if (formatFilter === "gguf") return !isModelNinfer(item) && !isModelBasalt(item);
     if (formatFilter === "ninfer") return isModelNinfer(item);
+    if (formatFilter === "basalt") return isModelBasalt(item);
     return true;
   });
 
@@ -142,12 +147,24 @@ export default function ProfilesPage({
     setSelectMode(false);
   };
 
-  const freshProfile = (target?: ModelAsset): Profile => ({
-    ...(target && isModelNinfer(target) ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]),
-    id: uid("profile"),
-    name: t("profile.newName"),
-    description: t("profile.newDesc"),
-  });
+  const freshProfile = (target?: ModelAsset): Profile => {
+    if (target && isModelBasalt(target)) {
+      const basaltEng = pickBasaltEngine(engines);
+      return {
+        ...DEFAULT_BASALT_PROFILES[0],
+        id: uid("profile"),
+        name: t("profile.newName"),
+        description: t("profile.newDesc"),
+        ...(basaltEng ? { engineId: basaltEng.id } : {}),
+      };
+    }
+    return {
+      ...(target && isModelNinfer(target) ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]),
+      id: uid("profile"),
+      name: t("profile.newName"),
+      description: t("profile.newDesc"),
+    };
+  };
   const startCreate = () => {
     setMenuProfileId(null);
     setPickOpen(true);
@@ -164,7 +181,9 @@ export default function ProfilesPage({
     const isSelected = selectedKeys.has(key);
     const isDragging = reorder.dragId?.itemId === profile.id && reorder.dragId.groupId === owner.id;
     const isMenuOpen = menuProfileId === profile.id;
+    const isBasalt = isModelBasalt(owner);
     const isNinfer = isModelNinfer(owner);
+    const isNativeOffload = isNinfer || isBasalt;
     return (
       <article
         key={key}
@@ -213,16 +232,16 @@ export default function ProfilesPage({
         </div>
         <div className="profile-stat-grid">
           <div>
-            <span>{isNinfer ? "KV Dtype" : t("statGpuOffload")}</span>
-            <strong>{isNinfer ? (profile.kvDtype?.toUpperCase() || "K8V4") : `${profile.gpuLayers}${t("profiles.layersSuffix")}`}</strong>
+            <span>{isNativeOffload ? "KV Dtype" : t("statGpuOffload")}</span>
+            <strong>{isBasalt ? (profile.kvDtype?.toUpperCase() || "INT8") : isNinfer ? (profile.kvDtype?.toUpperCase() || "K8V4") : `${profile.gpuLayers}${t("profiles.layersSuffix")}`}</strong>
           </div>
           <div>
             <span>{t("statContext")}</span>
             <strong>{profile.contextSize.toLocaleString()}</strong>
           </div>
           <div>
-            <span>{isNinfer ? "Chunk / Slots" : t("statBatch")}</span>
-            <strong>{isNinfer ? `${profile.prefillChunk || 512} / ${profile.parallel}` : `${profile.batchSize} / ${profile.ubatchSize}`}</strong>
+            <span>{isBasalt ? "Slots / Reserve" : isNinfer ? "Chunk / Slots" : t("statBatch")}</span>
+            <strong>{isBasalt ? `${profile.parallel || 1} / ${profile.vramReserveMib ?? 900}M` : isNinfer ? `${profile.prefillChunk || 512} / ${profile.parallel}` : `${profile.batchSize} / ${profile.ubatchSize}`}</strong>
           </div>
           <div title={`${profile.host}:${profile.port}`}>
             <span>{t("statHost")}</span>
@@ -242,14 +261,14 @@ export default function ProfilesPage({
               </span>
             );
           })() : null}
-          {!isNinfer && profile.flashAttention && <span className="feature-pill" title="Flash Attention">FA</span>}
-          {!isNinfer && profile.jinja && <span className="feature-pill" title="Jinja template">Jinja</span>}
-          {!isNinfer && profile.cacheTypeK !== "f32" && <span className="feature-pill" title={`KV Cache: ${profile.cacheTypeK}`}>{profile.cacheTypeK}</span>}
+          {!isNativeOffload && profile.flashAttention && <span className="feature-pill" title="Flash Attention">FA</span>}
+          {!isNativeOffload && profile.jinja && <span className="feature-pill" title="Jinja template">Jinja</span>}
+          {!isNativeOffload && profile.cacheTypeK !== "f32" && <span className="feature-pill" title={`KV Cache: ${profile.cacheTypeK}`}>{profile.cacheTypeK}</span>}
           {profile.reasoning === "on" && profile.reasoningEffort !== "auto" && <span className="feature-pill" title={`Reasoning: ${profile.reasoningEffort}`}>{profile.reasoningEffort}</span>}
           {profile.reasoning !== "off" && profile.reasoning !== "none" && profile.reasoning !== "force-off" && typeof profile.reasoningBudget === "number" && profile.reasoningBudget >= 0 && (
             <span className="feature-pill" title={`${t("f.reasoningBudget")}: ${profile.reasoningBudget}${profile.reasoningBudget === 0 ? ` (${t("f.reasoningBudgetZeroBadge")})` : ""}`}>Budget: {profile.reasoningBudget}</span>
           )}
-          {!isNinfer && profile.mmprojPath?.trim() && (
+          {!isNativeOffload && profile.mmprojPath?.trim() && (
             <span
               className="feature-pill"
               title={`${fileName(profile.mmprojPath)}${profile.noMmprojOffload ? ` (${t("f.noMmprojOffload")})` : ""}`}
@@ -265,7 +284,32 @@ export default function ProfilesPage({
               {(profile.visionCpu || profile.visionResidency === "cpu") ? "Vision·CPU" : "Vision"}
             </span>
           )}
-          {profile.mtp && <span className="feature-pill" title="Speculative MTP">MTP</span>}
+          {isBasalt && (typeof profile.basaltKvResident === "number" && profile.basaltKvResident >= 20480 ? (
+            <span className="feature-pill" title={`--kv-resident ${profile.basaltKvResident}`}>
+              KV·{Math.round(profile.basaltKvResident / 1024)}K
+            </span>
+          ) : (
+            <span className="feature-pill" title="Elastic KV (auto)">
+              ElasticKV
+            </span>
+          ))}
+          {isBasalt && (profile.basaltVision ?? "dynamic") !== "off" && (
+            <span
+              className={cn("feature-pill", profile.basaltVision === "cpu" && "cpu-vision-pill")}
+              title={`vision: ${profile.basaltVision ?? "dynamic"}`}
+            >
+              {profile.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
+            </span>
+          )}
+          {isBasalt && (profile.basaltDrafter ?? "auto") !== "off" && (
+            <span className="feature-pill" title={`drafter: ${profile.basaltDrafter ?? "auto"}`}>
+              {(profile.basaltDrafter ?? "auto") === "auto" ? "Spec" : (profile.basaltDrafter ?? "auto").toUpperCase()}
+            </span>
+          )}
+          {isBasalt && (profile.basaltFitMaxTokens ?? true) && (
+            <span className="feature-pill" title="--fit-max-tokens">FitMax</span>
+          )}
+          {!isBasalt && profile.mtp && <span className="feature-pill" title="Speculative MTP">MTP</span>}
         </div>
         <div className="profile-card-actions" onClick={(event) => event.stopPropagation()}>
           <button className="secondary-button" onClick={() => { setMenuProfileId(null); onEdit(owner.id, profile); }}>
@@ -285,7 +329,9 @@ export default function ProfilesPage({
     const isSelected = selectedKeys.has(key);
     const isDragging = reorder.dragId?.itemId === profile.id && reorder.dragId.groupId === owner.id;
     const isMenuOpen = menuProfileId === profile.id;
+    const isBasalt = isModelBasalt(owner);
     const isNinfer = isModelNinfer(owner);
+    const isNativeOffload = isNinfer || isBasalt;
     return (
       <article
         key={key}
@@ -321,17 +367,17 @@ export default function ProfilesPage({
         </div>
         <div className="profile-row-specs">
           <div className="profile-row-stat-pills">
-            <span title={isNinfer ? "KV Dtype" : t("statGpuOffload")}>
+            <span title={isNativeOffload ? "KV Dtype" : t("statGpuOffload")}>
               <MemoryStick size={12} />
-              <strong>{isNinfer ? (profile.kvDtype?.toUpperCase() || "K8V4") : `${profile.gpuLayers}${t("profiles.layersSuffix")}`}</strong>
+              <strong>{isBasalt ? (profile.kvDtype?.toUpperCase() || "INT8") : isNinfer ? (profile.kvDtype?.toUpperCase() || "K8V4") : `${profile.gpuLayers}${t("profiles.layersSuffix")}`}</strong>
             </span>
             <span title={t("statContext")}>
               <Gauge size={12} />
               <strong>{(profile.contextSize / 1024).toFixed(0)}K</strong>
             </span>
-            <span title={isNinfer ? "Chunk / Slots" : t("statBatch")}>
+            <span title={isBasalt ? "Max Running" : isNinfer ? "Chunk / Slots" : t("statBatch")}>
               <Cpu size={12} />
-              <strong>{isNinfer ? `${profile.prefillChunk || 512}/${profile.parallel}` : `${profile.batchSize}/${profile.ubatchSize}`}</strong>
+              <strong>{isBasalt ? `${profile.parallel || 1} slots` : isNinfer ? `${profile.prefillChunk || 512}/${profile.parallel}` : `${profile.batchSize}/${profile.ubatchSize}`}</strong>
             </span>
             <span className="profile-host-pill" title={`${profile.host}:${profile.port}`}>
               <i className="host-dot" />
@@ -351,14 +397,14 @@ export default function ProfilesPage({
                 </span>
               );
             })() : null}
-            {!isNinfer && profile.flashAttention && <span className="feature-pill" title="Flash Attention">FA</span>}
-            {!isNinfer && profile.jinja && <span className="feature-pill" title="Jinja template">Jinja</span>}
-            {!isNinfer && profile.cacheTypeK !== "f32" && <span className="feature-pill" title={`KV Cache: ${profile.cacheTypeK}`}>{profile.cacheTypeK}</span>}
+            {!isNativeOffload && profile.flashAttention && <span className="feature-pill" title="Flash Attention">FA</span>}
+            {!isNativeOffload && profile.jinja && <span className="feature-pill" title="Jinja template">Jinja</span>}
+            {!isNativeOffload && profile.cacheTypeK !== "f32" && <span className="feature-pill" title={`KV Cache: ${profile.cacheTypeK}`}>{profile.cacheTypeK}</span>}
             {profile.reasoning === "on" && profile.reasoningEffort !== "auto" && <span className="feature-pill" title={`Reasoning: ${profile.reasoningEffort}`}>{profile.reasoningEffort}</span>}
             {profile.reasoning !== "off" && profile.reasoning !== "none" && profile.reasoning !== "force-off" && typeof profile.reasoningBudget === "number" && profile.reasoningBudget >= 0 && (
               <span className="feature-pill" title={`${t("f.reasoningBudget")}: ${profile.reasoningBudget}${profile.reasoningBudget === 0 ? ` (${t("f.reasoningBudgetZeroBadge")})` : ""}`}>Budget: {profile.reasoningBudget}</span>
             )}
-            {!isNinfer && profile.mmprojPath?.trim() && (
+            {!isNativeOffload && profile.mmprojPath?.trim() && (
               <span
                 className="feature-pill"
                 title={`${fileName(profile.mmprojPath)}${profile.noMmprojOffload ? ` (${t("f.noMmprojOffload")})` : ""}`}
@@ -374,7 +420,20 @@ export default function ProfilesPage({
                 {(profile.visionCpu || profile.visionResidency === "cpu") ? "Vision·CPU" : "Vision"}
               </span>
             )}
-            {profile.mtp && <span className="feature-pill" title="Speculative MTP">MTP</span>}
+            {isBasalt && (profile.basaltVision ?? "dynamic") !== "off" && (
+              <span
+                className={cn("feature-pill", profile.basaltVision === "cpu" && "cpu-vision-pill")}
+                title={`vision: ${profile.basaltVision ?? "dynamic"}`}
+              >
+                {profile.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
+              </span>
+            )}
+            {isBasalt && (profile.basaltDrafter ?? "auto") !== "off" && (
+              <span className="feature-pill" title={`drafter: ${profile.basaltDrafter ?? "auto"}`}>
+                {(profile.basaltDrafter ?? "auto") === "auto" ? "Spec" : (profile.basaltDrafter ?? "auto").toUpperCase()}
+              </span>
+            )}
+            {!isBasalt && profile.mtp && <span className="feature-pill" title="Speculative MTP">MTP</span>}
           </div>
         </div>
         <div className="profile-row-actions" onClick={(event) => event.stopPropagation()}>
@@ -430,13 +489,14 @@ export default function ProfilesPage({
               onChange={(event) => {
                 setMenuProfileId(null);
                 setSelectedKeys(new Set());
-                handleFormatFilterChange(event.target.value as "all" | "gguf" | "ninfer");
+                handleFormatFilterChange(event.target.value as "all" | "gguf" | "ninfer" | "basalt");
                 setSelectedModelId(ALL_MODELS);
               }}
             >
               <option value="all">{t("explore.formatAll") || "全部格式"}</option>
               <option value="gguf">GGUF</option>
               <option value="ninfer">NINFER</option>
+              <option value="basalt">BASALT</option>
             </select>
           </div>
           <div className="profile-bar-filter">
@@ -454,10 +514,11 @@ export default function ProfilesPage({
                 {t("allModels")} ({filteredModels.length})
               </option>
               {filteredModels.map((item) => {
+                const basalt = isModelBasalt(item);
                 const ninfer = isModelNinfer(item);
                 return (
                   <option key={item.id} value={item.id}>
-                    [{ninfer ? "NINFER" : "GGUF"}] {modelTitle(item)}
+                    [{basalt ? "BASALT" : ninfer ? "NINFER" : "GGUF"}] {modelTitle(item)}
                   </option>
                 );
               })}
@@ -508,14 +569,17 @@ export default function ProfilesPage({
         totalProfiles ? (
           <div className="profile-groups">
             {groups.map((owner) => {
-              const ownerIsNinfer = isModelNinfer(owner);
+              const ownerIsBasalt = isModelBasalt(owner);
+              const ownerIsNinfer = !ownerIsBasalt && isModelNinfer(owner);
+              const ownerFmt = ownerIsBasalt ? "basalt" : ownerIsNinfer ? "ninfer" : "gguf";
+              const ownerFmtLabel = ownerIsBasalt ? "BASALT" : ownerIsNinfer ? "NINFER" : "GGUF";
               return (
                 <section key={owner.id} className="profile-group">
-                  <div className={cn("profile-group-head", ownerIsNinfer ? "ninfer" : "gguf")}>
+                  <div className={cn("profile-group-head", ownerFmt)}>
                     <div className="profile-group-title-row">
                       <h3>{modelTitle(owner)}</h3>
-                      <span className={cn("hf-format-pill", ownerIsNinfer ? "ninfer" : "gguf")}>
-                        {ownerIsNinfer ? "NINFER" : "GGUF"}
+                      <span className={cn("hf-format-pill", ownerFmt)}>
+                        {ownerFmtLabel}
                       </span>
                     </div>
                     <span className="profile-group-count">{owner.profiles.length} {t("profiles.unit")}</span>
@@ -535,12 +599,18 @@ export default function ProfilesPage({
           </div>
         )
       ) : model ? (
+        (() => {
+          const singleIsBasalt = isModelBasalt(model);
+          const singleIsNinfer = !singleIsBasalt && isModelNinfer(model);
+          const singleFmt = singleIsBasalt ? "basalt" : singleIsNinfer ? "ninfer" : "gguf";
+          const singleFmtLabel = singleIsBasalt ? "BASALT" : singleIsNinfer ? "NINFER" : "GGUF";
+          return (
         <>
-          <div className={cn("profile-group-head", isModelNinfer(model) ? "ninfer" : "gguf")}>
+          <div className={cn("profile-group-head", singleFmt)}>
             <div className="profile-group-title-row">
               <h3>{modelTitle(model)}</h3>
-              <span className={cn("hf-format-pill", isModelNinfer(model) ? "ninfer" : "gguf")}>
-                {isModelNinfer(model) ? "NINFER" : "GGUF"}
+              <span className={cn("hf-format-pill", singleFmt)}>
+                {singleFmtLabel}
               </span>
             </div>
             <span className="profile-group-count">{model.profiles.length} {t("profiles.unit")}</span>
@@ -560,6 +630,8 @@ export default function ProfilesPage({
             </div>
           )}
         </>
+          );
+        })()
       ) : (
         <div className="empty-state">
           <div><Plus size={26} /></div>
@@ -607,11 +679,14 @@ export default function ProfilesPage({
             </div>
             <div className="pick-model-list">
               {(smartPick ? autoModels : filteredModels.length ? filteredModels : models).map((item) => {
+                const basalt = isModelBasalt(item);
                 const ninfer = isModelNinfer(item);
+                const fmt = basalt ? "basalt" : ninfer ? "ninfer" : "gguf";
+                const fmtLabel = basalt ? "BASALT" : ninfer ? "NINFER" : "GGUF";
                 return (
                   <button
                     key={item.id}
-                    className={cn("pick-model-item", ninfer ? "ninfer" : "gguf")}
+                    className={cn("pick-model-item", fmt)}
                     onClick={() => {
                       setPickOpen(false);
                       if (smartPick) setAutoTargetId(item.id);
@@ -619,17 +694,17 @@ export default function ProfilesPage({
                     }}
                   >
                     <div className="pick-model-item-left">
-                      <ModelFormatBadge isNinfer={ninfer} compact />
+                      <ModelFormatBadge format={fmt} compact />
                       <div className="pick-model-item-info">
                         <strong>{modelTitle(item)}</strong>
                         <small title={item.path}>{fileName(item.path)}</small>
                       </div>
                     </div>
                     <div className="pick-model-item-right">
-                      <span className={cn("hf-format-pill", ninfer ? "ninfer" : "gguf")}>
-                        {ninfer ? "NINFER" : "GGUF"}
+                      <span className={cn("hf-format-pill", fmt)}>
+                        {fmtLabel}
                       </span>
-                      <span>{item.quantization || item.architecture?.toUpperCase() || (ninfer ? "NINFER" : "GGUF")}</span>
+                      <span>{item.quantization || item.architecture?.toUpperCase() || fmtLabel}</span>
                     </div>
                   </button>
                 );
@@ -647,7 +722,7 @@ export default function ProfilesPage({
       {autoModel && (
         <AutoProfileModal
           model={autoModel}
-          baseProfile={autoModel.profiles[0] ?? (isModelNinfer(autoModel) ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0])}
+          baseProfile={autoModel.profiles[0] ?? (isModelBasalt(autoModel) ? DEFAULT_BASALT_PROFILES[0] : isModelNinfer(autoModel) ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0])}
           engines={engines}
           hasDefaultProfile={Boolean(autoModel.defaultProfileId)}
           onClose={() => setAutoTargetId(null)}

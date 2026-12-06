@@ -82,6 +82,10 @@
   border-left-color: #94a3b8;
 }
 
+.profile-group-head.basalt {
+  border-left-color: #a78bfa;
+}
+
 .profile-group-title-row {
   display: flex;
   align-items: center;
@@ -113,6 +117,10 @@
 
 [data-theme="light"] .profile-group-head.ninfer {
   border-left-color: #64748b;
+}
+
+[data-theme="light"] .profile-group-head.basalt {
+  border-left-color: #7c3aed;
 }
 
 [data-theme="light"] .profile-group-head span,

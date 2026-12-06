@@ -308,8 +308,11 @@ fn find_local_ui(config: &AppConfig) -> Option<PathBuf> {
         let Some(name) = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()) else {
             continue;
         };
-        // NInfer/KVMem 包内的 UI 可能使用其私有 /api/chat 协议，不能拿来托管给 llama.cpp 兼容接口
-        if name.contains("ninfer") {
+        // NInfer / KVMem / PolyStrata / Basalt 包内的 UI 可能使用其私有接口协议，不能拿来托管给 llama.cpp 兼容接口
+        if engine_is_ninfer(&engine.path, engine.engine_type.as_deref())
+            || name == "basalt.exe"
+            || name == "basalt"
+        {
             continue;
         }
         let Some(mut dir) = path.parent() else {
@@ -706,7 +709,36 @@ mod tests {
     fn detects_ninfer_engines() {
         assert!(engine_is_ninfer(r"E:\AI\ninfer-run\ninfer-server.exe", None));
         assert!(engine_is_ninfer(r"E:\AI\kvmem\server.exe", Some("ninfer_kvmem")));
+        assert!(engine_is_ninfer(r"E:\AI\kvmem-v0.20.poly1\workers\polystrata\strata-poly.exe", Some("polystrata_kvmem")));
         assert!(!engine_is_ninfer(r"E:\AI\llama\llama-server.exe", Some("llamacpp")));
+    }
+
+    #[test]
+    fn find_local_ui_ignores_kvmem_polystrata_ui() {
+        let dir = std::env::temp_dir().join(format!("cookllm-poly-ui-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let worker_dir = dir.join("workers").join("polystrata");
+        let ui_dist = dir.join("ui").join("dist");
+        fs::create_dir_all(&worker_dir).unwrap();
+        fs::create_dir_all(&ui_dist).unwrap();
+        let worker_exe = worker_dir.join("strata-poly.exe");
+        fs::write(&worker_exe, b"").unwrap();
+        fs::write(ui_dist.join("index.html"), b"<!doctype html><title>kvmem console</title>").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.engines.push(crate::config::LlamaEngine {
+            id: "poly".into(),
+            name: "KVMem PolyStrata".into(),
+            path: worker_exe.to_string_lossy().to_string(),
+            backend: Some("cuda".into()),
+            cuda_version: None,
+            version: Some("0.20.poly1".into()),
+            created_at: None,
+            engine_type: Some("polystrata_kvmem".into()),
+        });
+        assert!(find_local_ui(&cfg).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -185,9 +185,12 @@ pub(crate) struct Profile {
     /// ninfer-kvmem 专属：主机内存预算配额（--kvmem-host-mib MiB）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kvmem_host_mib: Option<u32>,
-    /// ninfer-kvmem 专属：历史会话保持数量（--kvmem-sessions 1..16）
+    /// ninfer-kvmem / polystrata-kvmem 专属：历史会话保持数量（--kvmem-sessions / --retained-sessions 1..16）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kvmem_sessions: Option<u32>,
+    /// KVMem 专属：固定保留开头前缀 Token 数（--sink；留空或 0 为自动对称保留，PolyStrata 质量档推荐 10240）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kvmem_sink_tokens: Option<u32>,
     /// ninfer 专属：默认输出 Token 上限（--default-max-tokens；0 = 不限制生成到上下文耗尽。
     /// 思考 token 计入输出上限，服务端默认 8192 会截断 xhigh 长思考；NInfer 官方模板即为 0）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,6 +255,33 @@ pub(crate) struct Profile {
     /// 原版 PolyStrata 专属：异步延迟计算秩（--defer-rank N，-1 关闭，>=0 开启）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) poly_defer_rank: Option<i32>,
+    /// 原版 PolyStrata 专属：长历史 KV 卸载模式（off 全放显存 | resident 流式 --kv-resident | basinkv 稀疏 --basinkv）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poly_kv_offload: Option<String>,
+    /// 原版 PolyStrata 专属：显存常驻 KV Token 数（resident 模式对应 --kv-resident；basinkv 模式对应 --basinkv-resident）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poly_kv_resident: Option<u32>,
+    /// Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | off 关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_drafter: Option<String>,
+    /// Basalt 专属：投机验证窗口大小（--spec N；None 表示跟随模型默认）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_spec: Option<u32>,
+    /// Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_vision: Option<String>,
+    /// Basalt 专属：PLE n-gram 内存行缓存条数（--ple-row-cache N；默认 4194304，0 关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_ple_row_cache: Option<u32>,
+    /// Basalt 专属：显存常驻 KV Token 数（--kv-resident N；0 = 弹性 KV 池，推荐 >= 20480 如 49152 静态锁死长上下文防 WDDM 断流）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_kv_resident: Option<u32>,
+    /// Basalt 专属：自动收缩超出剩余上下文的 max_tokens 防止报 400（--fit-max-tokens；默认 true）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_fit_max_tokens: Option<bool>,
+    /// Basalt 专属：内存锁页常驻专家池避免频繁磁盘缺页（--resident-experts；默认 true）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_resident_experts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +583,7 @@ impl Default for AppConfig {
                 kvmem_gen_reserve: None,
                 kvmem_host_mib: None,
                 kvmem_sessions: None,
+                kvmem_sink_tokens: None,
                 default_max_tokens: None,
                 top_k: None,
                 seed: None,
@@ -574,6 +605,15 @@ impl Default for AppConfig {
                 poly_cache_bias: None,
                 poly_tail_skip: None,
                 poly_defer_rank: None,
+                poly_kv_offload: None,
+                poly_kv_resident: None,
+                basalt_drafter: None,
+                basalt_spec: None,
+                basalt_vision: None,
+                basalt_ple_row_cache: None,
+                basalt_kv_resident: None,
+                basalt_fit_max_tokens: None,
+                basalt_resident_experts: None,
             }],
             theme: None,
             custom_tags: Vec::new(),
@@ -799,6 +839,7 @@ fn is_allowed_model_disk_file(path: &Path) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".gguf")
         || lower.ends_with(".ninfer")
+        || lower.ends_with(".basalt")
         || lower.contains(".ninfer.part-")
         || lower.ends_with(".ninfer.conversion.json")
 }

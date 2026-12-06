@@ -153,8 +153,9 @@ export function quantBadge(name: string): string {
   if (upper.includes("TERNARY")) return "Ternary";
   if (upper.includes("BONSAI")) return "Bonsai";
   if (upper.includes("BF16")) return "BF16";
-  const match = name.match(/[IQ]?\d(?:_[A-Z0-9]+)+/i);
-  return match ? match[0].toUpperCase() : "";
+  if (/(?:^|[-_./])F(?:P)?16(?:[-_./]|$)/i.test(name)) return "FP16";
+  const match = name.match(/(?:^|[-_./])(I?Q\d(?:_[A-Z0-9]+)+)/i);
+  return match ? match[1].toUpperCase() : "";
 }
 
 export function openHf(id: string) {

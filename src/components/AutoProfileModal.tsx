@@ -1,9 +1,16 @@
 import { AlertTriangle, Check, Sparkles, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
-import { engineKindOf, nvfp4SupportedOf } from "../autoProfiles";
+import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
+import { autoProfileName, engineKindOf, isBasaltEngine, nvfp4SupportedOf, pickBasaltEngine, polystrataKindOf } from "../autoProfiles";
+import { applyBasaltEstimate, estimateBasaltTiers } from "../basaltEstimator";
 import { useI18n, type MessageKey } from "../i18n";
 import { applyNinferEstimate, estimateNinferTiers, type NinferEngineKind } from "../ninferEstimator";
+import {
+  applyPolystrataEstimate,
+  DEFAULT_POLY_EXPERT_TUNING,
+  estimatePolystrataTiers,
+  type PolystrataEngineKind,
+} from "../polystrataEstimator";
 import { applyEstimate, canEstimate, estimateTiers, type EstimateTier, type GgufCapacity } from "../profileEstimator";
 import { getHardwareInfo, inspectGguf, type HardwareInfo } from "../tauri";
 import type { LlamaEngine, ModelAsset, Profile } from "../types";
@@ -16,6 +23,8 @@ const NINFER_ENGINES: { kind: NinferEngineKind; label: string }[] = [
   { kind: "ninfer_kvmem", label: "KVMem" },
 ];
 
+type GgufEngineKind = "llamacpp" | PolystrataEngineKind;
+
 const tierKey = (tier: EstimateTier, field: "name" | "desc"): MessageKey => `autoProfile.tier.${tier}.${field}` as MessageKey;
 
 /** 以 GB 展示显存（保留一位小数） */
@@ -23,6 +32,9 @@ const gb = (mib: number) => (mib / 1024).toFixed(1);
 
 const isNinferModel = (model: ModelAsset) =>
   Boolean(model.path?.toLowerCase().endsWith(".ninfer") || model.metadataSource === "ninfer");
+
+const isBasaltModel = (model: ModelAsset) =>
+  Boolean(model.path?.toLowerCase().endsWith(".basalt") || model.metadataSource === "basalt");
 
 export default function AutoProfileModal({
   model,
@@ -40,7 +52,8 @@ export default function AutoProfileModal({
   onGenerate: (profiles: Profile[], defaultProfileId?: string) => void;
 }) {
   const { t } = useI18n();
-  const isNinfer = isNinferModel(model);
+  const isBasalt = isBasaltModel(model);
+  const isNinfer = !isBasalt && isNinferModel(model);
   const [meta, setMeta] = useState<GgufCapacity | null>(null);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
   const [loading, setLoading] = useState(true);
@@ -52,9 +65,49 @@ export default function AutoProfileModal({
     return engines.some((engine) => engineKindOf(engine) === "ninfer_kvmem") ? "ninfer_kvmem" : "ninfer";
   });
 
+  const basaltEngine = pickBasaltEngine(engines);
+  const llamaEngine = engines.find((engine) => !engineKindOf(engine) && !polystrataKindOf(engine) && !isBasaltEngine(engine));
+  const polyOriginalEngine = engines.find((engine) => polystrataKindOf(engine) === "polystrata");
+  const polyKvmemEngine = engines.find((engine) => polystrataKindOf(engine) === "polystrata_kvmem");
+  const hasAnyPolyEngine = Boolean(polyOriginalEngine || polyKvmemEngine);
+
+  const ggufEngineOptions = useMemo(() => {
+    const list: { kind: GgufEngineKind; label: string; engine?: LlamaEngine }[] = [
+      { kind: "llamacpp", label: "llama.cpp", engine: llamaEngine },
+    ];
+    if (polyOriginalEngine) {
+      list.push({ kind: "polystrata", label: "PolyStrata", engine: polyOriginalEngine });
+    }
+    if (polyKvmemEngine) {
+      list.push({ kind: "polystrata_kvmem", label: "KVMem Poly", engine: polyKvmemEngine });
+    }
+    return list;
+  }, [llamaEngine, polyOriginalEngine, polyKvmemEngine]);
+
+  const [ggufEngineKind, setGgufEngineKind] = useState<GgufEngineKind>(() => {
+    const basePoly = polystrataKindOf(engines.find((engine) => engine.id === baseProfile?.engineId));
+    if (basePoly) return basePoly;
+    return "llamacpp";
+  });
+
+  const isPolystrataMode = !isBasalt && !isNinfer && (ggufEngineKind === "polystrata" || ggufEngineKind === "polystrata_kvmem");
+  const isOriginalPolystrata = !isBasalt && !isNinfer && ggufEngineKind === "polystrata";
+  const isKvmemPolystrata = !isBasalt && !isNinfer && ggufEngineKind === "polystrata_kvmem";
+  const activePolyEngine = isKvmemPolystrata ? polyKvmemEngine : polyOriginalEngine;
+
+  // 原版 PolyStrata 专家调度加速选项（存在跨显存卸载时默认开启，支持用户在弹窗内开关或微调数值）
+  const [polyTuningEnabled, setPolyTuningEnabled] = useState(true);
+  const [polyCacheBias, setPolyCacheBias] = useState<number>(DEFAULT_POLY_EXPERT_TUNING.cacheBias);
+  const [polyTailSkip, setPolyTailSkip] = useState<number>(DEFAULT_POLY_EXPERT_TUNING.tailSkip);
+  const [polyDeferRank, setPolyDeferRank] = useState<number>(DEFAULT_POLY_EXPERT_TUNING.deferRank);
+
   const engineFor = (kind: NinferEngineKind) => engines.find((engine) => engineKindOf(engine) === kind);
   const activeEngine = engineFor(engineKind);
-  const engineReady = !isNinfer || Boolean(activeEngine);
+  const engineReady = isBasalt
+    ? Boolean(basaltEngine)
+    : isNinfer
+      ? Boolean(activeEngine)
+      : (!isPolystrataMode || Boolean(activePolyEngine));
 
   useEffect(() => {
     let alive = true;
@@ -92,16 +145,55 @@ export default function AutoProfileModal({
   const ninferDtype = nvfp4Supported ? "nvfp4" : "rk4v4";
 
   const estimates = useMemo(
-    () => (capacityReady && meta && vramMb > 0 && !isNinfer ? estimateTiers(meta, { vramMb, cpuThreads }) : []),
-    [capacityReady, meta, vramMb, cpuThreads, isNinfer],
+    () => (capacityReady && meta && vramMb > 0 && !isBasalt && !isNinfer && !isPolystrataMode ? estimateTiers(meta, { vramMb, cpuThreads }) : []),
+    [capacityReady, meta, vramMb, cpuThreads, isBasalt, isNinfer, isPolystrataMode],
   );
+  const basaltEstimates = useMemo(
+    () => (capacityReady && meta && vramMb > 0 && isBasalt && engineReady
+      ? estimateBasaltTiers(meta, { vramMb, cpuThreads, systemRamMb })
+      : []),
+    [capacityReady, meta, vramMb, cpuThreads, systemRamMb, isBasalt, engineReady],
+  );
+  const polystrataEstimates = useMemo(
+    () => (capacityReady && meta && vramMb > 0 && isPolystrataMode && engineReady
+      ? estimatePolystrataTiers(
+        meta,
+        { vramMb, cpuThreads, systemRamMb },
+        ggufEngineKind as PolystrataEngineKind,
+        {
+          enabled: polyTuningEnabled,
+          cacheBias: polyCacheBias,
+          tailSkip: polyTailSkip,
+          deferRank: polyDeferRank,
+        },
+      )
+      : []),
+    [
+      capacityReady,
+      meta,
+      vramMb,
+      cpuThreads,
+      systemRamMb,
+      isPolystrataMode,
+      engineReady,
+      ggufEngineKind,
+      polyTuningEnabled,
+      polyCacheBias,
+      polyTailSkip,
+      polyDeferRank,
+    ],
+  );
+  const allPolyFullyResident = isPolystrataMode
+    && polystrataEstimates.length > 0
+    && polystrataEstimates.every((estimate) => estimate.fullyResident);
   const ninferEstimates = useMemo(
     () => (capacityReady && meta && vramMb > 0 && isNinfer && engineReady
       ? estimateNinferTiers(meta, { vramMb, cpuThreads, systemRamMb, nvfp4Supported }, engineKind)
       : []),
     [capacityReady, meta, vramMb, cpuThreads, systemRamMb, nvfp4Supported, isNinfer, engineReady, engineKind],
   );
-  const chosenCount = (isNinfer ? ninferEstimates : estimates).filter((estimate) => selected.has(estimate.tier)).length;
+  const chosenCount = (isBasalt ? basaltEstimates : isNinfer ? ninferEstimates : isPolystrataMode ? polystrataEstimates : estimates)
+    .filter((estimate) => selected.has(estimate.tier)).length;
 
   const toggleTier = (tier: EstimateTier) => {
     setSelected((previous) => {
@@ -113,6 +205,25 @@ export default function AutoProfileModal({
   };
 
   const generate = () => {
+    if (isBasalt) {
+      const chosen = basaltEstimates.filter((estimate) => selected.has(estimate.tier));
+      if (!chosen.length || !basaltEngine) return;
+      const base = baseProfile ?? DEFAULT_BASALT_PROFILES[0];
+      const pairs = chosen.map((estimate) => ({
+        tier: estimate.tier,
+        profile: applyBasaltEstimate(
+          base,
+          estimate,
+          uid("profile"),
+          autoProfileName("basalt", t(tierKey(estimate.tier, "name"))),
+          t(`autoProfile.basaltTier.${estimate.tier}.desc` as MessageKey),
+          basaltEngine.id,
+        ),
+      }));
+      const preferred = pairs.find((pair) => pair.tier === "balanced")?.profile ?? pairs[0].profile;
+      onGenerate(pairs.map((pair) => pair.profile), hasDefaultProfile ? undefined : preferred.id);
+      return;
+    }
     if (isNinfer) {
       const chosen = ninferEstimates.filter((estimate) => selected.has(estimate.tier));
       if (!chosen.length || !activeEngine) return;
@@ -124,9 +235,30 @@ export default function AutoProfileModal({
           base,
           estimate,
           uid("profile"),
-          `${t("autoProfile.namePrefix")}${t(tierKey(estimate.tier, "name"))}`,
+          autoProfileName(engineKind, t(tierKey(estimate.tier, "name"))),
           t(tierKey(estimate.tier, "desc")),
           activeEngine.id,
+        ),
+      }));
+      const preferred = pairs.find((pair) => pair.tier === "balanced")?.profile ?? pairs[0].profile;
+      onGenerate(pairs.map((pair) => pair.profile), hasDefaultProfile ? undefined : preferred.id);
+      return;
+    }
+    if (isPolystrataMode) {
+      const chosen = polystrataEstimates.filter((estimate) => selected.has(estimate.tier));
+      if (!chosen.length || !activePolyEngine) return;
+      const base = baseProfile ?? DEFAULT_PROFILES[0];
+      const pairs = chosen.map((estimate) => ({
+        tier: estimate.tier,
+        profile: applyPolystrataEstimate(
+          base,
+          estimate,
+          uid("profile"),
+          autoProfileName(ggufEngineKind, t(tierKey(estimate.tier, "name"))),
+          isKvmemPolystrata
+            ? t(`autoProfile.polyKvmemTier.${estimate.tier}.desc` as MessageKey)
+            : t(tierKey(estimate.tier, "desc")),
+          activePolyEngine.id,
         ),
       }));
       const preferred = pairs.find((pair) => pair.tier === "balanced")?.profile ?? pairs[0].profile;
@@ -143,7 +275,7 @@ export default function AutoProfileModal({
         base,
         estimate,
         uid("profile"),
-        `${t("autoProfile.namePrefix")}${t(tierKey(estimate.tier, "name"))}`,
+        autoProfileName("llamacpp", t(tierKey(estimate.tier, "name"))),
         t(tierKey(estimate.tier, "desc")),
       ),
     }));
@@ -162,13 +294,25 @@ export default function AutoProfileModal({
   const ramGbText = hardware?.systemRamMb ? String(Math.round(hardware.systemRamMb / 1024)) : "—";
   const threadText = cpuThreads > 0 ? String(cpuThreads) : "—";
   const activeLabel = NINFER_ENGINES.find((item) => item.kind === engineKind)?.label ?? "";
-  const hasEstimates = isNinfer ? ninferEstimates.length > 0 : estimates.length > 0;
+  const hasEstimates = isBasalt
+    ? basaltEstimates.length > 0
+    : isNinfer
+      ? ninferEstimates.length > 0
+      : isPolystrataMode
+        ? polystrataEstimates.length > 0
+        : estimates.length > 0;
   /** 加载中的骨架沿用真实档位卡的字段布局（标题 / 说明 / 显存 / 规格行），高度一致才不会在估算返回时跳变 */
-  const skeletonSpecKeys = isNinfer
+  const skeletonSpecKeys = isBasalt
+    ? ["specContext", "specKv", "specKvResident", "specReserve", "specResident"]
+    : isNinfer
     ? engineKind === "ninfer_kvmem"
       ? ["specContext", "specKv", "specKvBudget", "specHost"]
       : ["specContext", "specKv", "specKvCapacity", "specThreads"]
-    : ["specContext", "specKv", "specLayers", "specBatch"];
+    : isPolystrataMode
+      ? isOriginalPolystrata
+        ? ["specContext", "specKv", "specReserve", "specResident", "specExpertTuning"]
+        : ["specContext", "specKv", "specKvBudget", "specHost", "specExpertTuning"]
+      : ["specContext", "specKv", "specLayers", "specBatch"];
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
@@ -178,7 +322,9 @@ export default function AutoProfileModal({
           <div className="auto-head-text">
             <div className="auto-head-tagline">
               <span>{t("autoProfile.tag")}</span>
-              <span className={cn("hf-format-pill", isNinfer ? "ninfer" : "gguf")}>{isNinfer ? "NINFER" : "GGUF"}</span>
+              <span className={cn("hf-format-pill", isBasalt ? "basalt" : isNinfer ? "ninfer" : "gguf")}>
+                {isBasalt ? "BASALT" : isNinfer ? "NINFER" : "GGUF"}
+              </span>
             </div>
             <h2 title={modelTitle(model)}>{t("autoProfile.heading", { model: modelTitle(model) })}</h2>
           </div>
@@ -263,8 +409,107 @@ export default function AutoProfileModal({
             </div>
           )}
 
+          {/* GGUF 模型且本机安装了 PolyStrata 引擎时，提供 llama.cpp / PolyStrata 推荐引擎切换 */}
+          {!isBasalt && !isNinfer && hasAnyPolyEngine && (
+            <div className="auto-engine">
+              <span className="auto-cap">{t("autoProfile.engine")}</span>
+              <div className="auto-engine-tabs" role="tablist">
+                {ggufEngineOptions.map((option) => (
+                  <button
+                    key={option.kind}
+                    type="button"
+                    role="tab"
+                    aria-selected={ggufEngineKind === option.kind}
+                    className={cn("auto-engine-tab", ggufEngineKind === option.kind && "active")}
+                    onClick={() => setGgufEngineKind(option.kind)}
+                  >
+                    <strong>{option.label}</strong>
+                    <small>{option.engine?.name ?? option.label}</small>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* PolyStrata / KVMem PolyStrata 专家调度加速开关与说明 */}
+          {isPolystrataMode && (
+            <div className={cn("auto-poly-tuning", (!polyTuningEnabled || allPolyFullyResident) && "off")}>
+              <div className="auto-poly-tuning-head">
+                <label className="auto-poly-tuning-toggle">
+                  <input
+                    type="checkbox"
+                    checked={polyTuningEnabled && !allPolyFullyResident}
+                    disabled={allPolyFullyResident}
+                    onChange={(event) => setPolyTuningEnabled(event.target.checked)}
+                  />
+                  <strong>{t("autoProfile.polyTuningTitle")}</strong>
+                  <span className={cn("auto-poly-tuning-badge", polyTuningEnabled && !allPolyFullyResident && "on")}>
+                    {allPolyFullyResident
+                      ? t("autoProfile.polyTuningBadgeFull")
+                      : polyTuningEnabled
+                        ? t("autoProfile.polyTuningBadgeOn")
+                        : t("autoProfile.polyTuningBadgeOff")}
+                  </span>
+                </label>
+                <div className="auto-poly-tuning-fields">
+                  <label title={t("f.polyCacheBiasTooltip")}>
+                    <span>{t("f.polyCacheBias")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5}
+                      step={0.1}
+                      disabled={!polyTuningEnabled || allPolyFullyResident}
+                      value={polyCacheBias}
+                      onChange={(event) => {
+                        const v = Number.parseFloat(event.target.value);
+                        setPolyCacheBias(Number.isFinite(v) ? v : 0);
+                      }}
+                    />
+                  </label>
+                  <label title={t("f.polyTailSkipTooltip")}>
+                    <span>{t("f.polyTailSkip")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={16}
+                      step={1}
+                      disabled={!polyTuningEnabled || allPolyFullyResident}
+                      value={polyTailSkip}
+                      onChange={(event) => {
+                        const v = Number.parseInt(event.target.value, 10);
+                        setPolyTailSkip(Number.isFinite(v) ? v : 0);
+                      }}
+                    />
+                  </label>
+                  <label title={t("f.polyDeferRankTooltip")}>
+                    <span>{t("f.polyDeferRank")}</span>
+                    <input
+                      type="number"
+                      min={-1}
+                      max={16}
+                      step={1}
+                      disabled={!polyTuningEnabled || allPolyFullyResident}
+                      value={polyDeferRank}
+                      onChange={(event) => {
+                        const v = Number.parseInt(event.target.value, 10);
+                        setPolyDeferRank(Number.isFinite(v) ? v : -1);
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+              <p className="auto-poly-tuning-desc">
+                {allPolyFullyResident ? t("autoProfile.polyTuningExplainFull") : t("autoProfile.polyTuningExplain")}
+              </p>
+            </div>
+          )}
+
           {isNinfer && !engineReady && (
             <div className="auto-hint warn"><AlertTriangle size={14} />{t("autoProfile.engineMissing", { engine: activeLabel })}</div>
+          )}
+          {isBasalt && !engineReady && (
+            <div className="auto-hint warn"><AlertTriangle size={14} />{t("autoProfile.engineMissing", { engine: "Basalt" })}</div>
           )}
 
           {loading ? (
@@ -309,7 +554,40 @@ export default function AutoProfileModal({
                     <em>{t("autoProfile.sectionHint", { selected: chosenCount, total: TIER_ORDER.length })}</em>
                   </div>
                   <div className="auto-tiers">
-                    {isNinfer
+                    {isBasalt
+                      ? basaltEstimates.map((estimate, index) => {
+                        const on = selected.has(estimate.tier);
+                        const ratio = Math.min(100, Math.round((estimate.totalMb / vramMb) * 100));
+                        return (
+                          <button type="button" key={estimate.tier} className={cn("auto-tier", on && "on")} onClick={() => toggleTier(estimate.tier)} aria-pressed={on}>
+                            <div className="auto-tier-top">
+                              <span className="auto-tier-num">{String(index + 1).padStart(2, "0")}</span>
+                              <h4>{t(tierKey(estimate.tier, "name"))}</h4>
+                              <span className="auto-tier-check">{on && <Check size={11} strokeWidth={3} />}</span>
+                            </div>
+                            <p className="auto-tier-desc">{t(`autoProfile.basaltTier.${estimate.tier}.desc` as MessageKey)}</p>
+                            <div className="auto-vram-head">
+                              <span>{t("autoProfile.vramEstimate")}</span>
+                              <b>{`${gb(estimate.totalMb)} / ${gb(vramMb)} GB`}</b>
+                            </div>
+                            <div className="auto-bar"><i style={{ width: `${ratio}%` }} /></div>
+                            <div className="auto-spec"><span>{t("autoProfile.specContext")}</span><b>{estimate.contextSize.toLocaleString()}</b></div>
+                            <div className="auto-spec"><span>{t("autoProfile.specKv")}</span><b>{estimate.kvDtype}</b></div>
+                            <div className="auto-spec">
+                              <span>{t("autoProfile.specKvResident")}</span>
+                              <b>{estimate.basaltKvResident ? estimate.basaltKvResident.toLocaleString() : t("autoProfile.basaltKvFullVram")}</b>
+                            </div>
+                            <div className="auto-spec"><span>{t("autoProfile.specReserve")}</span><b>{`${estimate.vramReserveMib} MiB · ${estimate.maxRunning} slots`}</b></div>
+                            <div className="auto-spec"><span>{t("autoProfile.specResident")}</span><b>{`${estimate.residentPct}%`}</b></div>
+                            <div className={cn("auto-tier-foot", !estimate.fullyResident && estimate.residentPct < 45 && "tight")}>
+                              {estimate.fullyResident
+                                ? t("autoProfile.polyFullFoot", { reserve: estimate.vramReserveMib })
+                                : t("autoProfile.polyResidentFoot", { pct: estimate.residentPct })}
+                            </div>
+                          </button>
+                        );
+                      })
+                      : isNinfer
                       ? ninferEstimates.map((estimate, index) => {
                         const on = selected.has(estimate.tier);
                         const ratio = Math.min(100, Math.round((estimate.totalMb / vramMb) * 100));
@@ -354,6 +632,87 @@ export default function AutoProfileModal({
                           </button>
                         );
                       })
+                      : isPolystrataMode
+                      ? polystrataEstimates.map((estimate, index) => {
+                        const on = selected.has(estimate.tier);
+                        const ratio = Math.min(100, Math.round((estimate.totalMb / vramMb) * 100));
+                        return (
+                          <button type="button" key={estimate.tier} className={cn("auto-tier", on && "on")} onClick={() => toggleTier(estimate.tier)} aria-pressed={on}>
+                            <div className="auto-tier-top">
+                              <span className="auto-tier-num">{String(index + 1).padStart(2, "0")}</span>
+                              <h4>{t(tierKey(estimate.tier, "name"))}</h4>
+                              <span className="auto-tier-check">{on && <Check size={11} strokeWidth={3} />}</span>
+                            </div>
+                            <p className="auto-tier-desc">
+                              {estimate.engine === "polystrata_kvmem"
+                                ? t(`autoProfile.polyKvmemTier.${estimate.tier}.desc` as MessageKey)
+                                : t(tierKey(estimate.tier, "desc"))}
+                            </p>
+                            <div className="auto-vram-head">
+                              <span>{t("autoProfile.vramEstimate")}</span>
+                              <b>{`${gb(estimate.totalMb)} / ${gb(vramMb)} GB`}</b>
+                            </div>
+                            <div className="auto-bar"><i style={{ width: `${ratio}%` }} /></div>
+                            <div className="auto-spec"><span>{t("autoProfile.specContext")}</span><b>{estimate.contextSize.toLocaleString()}</b></div>
+                            <div className="auto-spec">
+                              <span>{t("autoProfile.specKv")}</span>
+                              <b>{estimate.engine === "polystrata_kvmem" ? `${estimate.kvDtype} · MTP ${estimate.draftTokens}` : estimate.kvDtype}</b>
+                            </div>
+                            {estimate.engine === "polystrata_kvmem" ? (
+                              <>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specKvBudget")}</span>
+                                  <b>
+                                    {estimate.kvmemSinkTokens > 0
+                                      ? `${estimate.kvmemBudget.toLocaleString()} + ${estimate.kvmemGenReserve.toLocaleString()} · ${Math.round(estimate.kvmemSinkTokens / 1024)}K`
+                                      : `${estimate.kvmemBudget.toLocaleString()} + ${estimate.kvmemGenReserve.toLocaleString()}`}
+                                  </b>
+                                </div>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specHost")}</span>
+                                  <b>{`${gb(estimate.kvmemHostMib)} GB`}</b>
+                                </div>
+                                <div
+                                  className="auto-spec"
+                                  title="--cache-bias / --tail-skip / --defer-rank"
+                                >
+                                  <span>{t("autoProfile.specExpertTuning")}</span>
+                                  <b>
+                                    {estimate.fullyResident
+                                      ? t("autoProfile.polyExpertTuningFull")
+                                      : (estimate.polyCacheBias > 0 || estimate.polyTailSkip > 0 || estimate.polyDeferRank >= 0)
+                                        ? `${estimate.polyCacheBias} / ${estimate.polyTailSkip} / ${estimate.polyDeferRank}`
+                                        : t("autoProfile.polyExpertTuningOff")}
+                                  </b>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="auto-spec"><span>{t("autoProfile.specReserve")}</span><b>{`${estimate.vramReserveMib} MiB · ${estimate.threads}`}</b></div>
+                                <div className="auto-spec"><span>{t("autoProfile.specResident")}</span><b>{`${estimate.residentPct}%`}</b></div>
+                                <div
+                                  className="auto-spec"
+                                  title="--cache-bias / --tail-skip / --defer-rank"
+                                >
+                                  <span>{t("autoProfile.specExpertTuning")}</span>
+                                  <b>
+                                    {estimate.fullyResident
+                                      ? t("autoProfile.polyExpertTuningFull")
+                                      : (estimate.polyCacheBias > 0 || estimate.polyTailSkip > 0 || estimate.polyDeferRank >= 0)
+                                        ? `${estimate.polyCacheBias} / ${estimate.polyTailSkip} / ${estimate.polyDeferRank}`
+                                        : t("autoProfile.polyExpertTuningOff")}
+                                  </b>
+                                </div>
+                              </>
+                            )}
+                            <div className={cn("auto-tier-foot", !estimate.fullyResident && estimate.residentPct < 45 && "tight")}>
+                              {estimate.fullyResident
+                                ? t("autoProfile.polyFullFoot", { reserve: estimate.vramReserveMib })
+                                : t("autoProfile.polyResidentFoot", { pct: estimate.residentPct })}
+                            </div>
+                          </button>
+                        );
+                      })
                       : estimates.map((estimate, index) => {
                         const on = selected.has(estimate.tier);
                         const ratio = Math.min(100, Math.round((estimate.totalMb / vramMb) * 100));
@@ -389,7 +748,7 @@ export default function AutoProfileModal({
                       })}
                   </div>
                 </>
-              ) : isNinfer && engineReady ? (
+              ) : (isBasalt || isNinfer || isPolystrataMode) && engineReady ? (
                 <div className="auto-hint warn"><AlertTriangle size={14} />{t("autoProfile.tooTight")}</div>
               ) : null}
             </>
@@ -397,9 +756,19 @@ export default function AutoProfileModal({
         </div>
 
         <footer>
-          <div className="auto-foot-note">{isNinfer ? t("autoProfile.footerNoteNinfer") : t("autoProfile.footerNote")}</div>
+          <div className="auto-foot-note">
+            {isBasalt
+              ? t("autoProfile.footerNoteBasalt")
+              : isNinfer
+                ? t("autoProfile.footerNoteNinfer")
+                : isKvmemPolystrata
+                  ? t("autoProfile.footerNotePolystrataKvmem")
+                  : isPolystrataMode
+                    ? t("autoProfile.footerNotePolystrata")
+                    : t("autoProfile.footerNote")}
+          </div>
           <button className="secondary-button" onClick={onClose}>{t("cancel")}</button>
-          <button className="primary-button" onClick={generate} disabled={!chosenCount || (isNinfer && !engineReady)}>
+          <button className="primary-button" onClick={generate} disabled={!chosenCount || ((isNinfer || isBasalt) && !engineReady)}>
             <Sparkles size={15} />{t("autoProfile.generate", { count: chosenCount })}
           </button>
         </footer>

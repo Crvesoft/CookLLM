@@ -3,8 +3,8 @@ export type Page = "models" | "explore" | "playground" | "profiles" | "lab" | "s
 /** 界面主题 */
 export type Theme = "dark" | "light";
 
-/** 引擎架构类型：llamacpp | ninfer | ninfer_kvmem | polystrata | polystrata_kvmem */
-export type EngineType = "llamacpp" | "ninfer" | "ninfer_kvmem" | "polystrata" | "polystrata_kvmem";
+/** 引擎架构类型：llamacpp | ninfer | ninfer_kvmem | polystrata | polystrata_kvmem | basalt */
+export type EngineType = "llamacpp" | "ninfer" | "ninfer_kvmem" | "polystrata" | "polystrata_kvmem" | "basalt";
 
 /** 引擎计算后端 */
 export type LlamaBackend = "cuda" | "hip" | "vulkan" | "cpu";
@@ -43,8 +43,8 @@ export interface ModelAsset {
   accent: "violet" | "cyan" | "amber" | "rose";
   /** 自定义标签（如角色扮演、代码、未知量化补录等） */
   tags?: string[];
-  /** 架构/参数量/量化来自 GGUF / NINFER 文件头，而非文件名猜测 */
-  metadataSource?: "gguf" | "ninfer" | "filename";
+  /** 架构/参数量/量化来自 GGUF / NINFER / BASALT 文件头，而非文件名猜测 */
+  metadataSource?: "gguf" | "ninfer" | "basalt" | "filename";
   /** 分卷 GGUF 信息（单文件时为 undefined） */
   splitInfo?: ModelSplitInfo;
 }
@@ -136,8 +136,10 @@ export interface Profile {
   kvmemGenReserve?: number;
   /** ninfer-kvmem 专属：主机内存预算配额（--kvmem-host-mib MiB） */
   kvmemHostMib?: number;
-  /** ninfer-kvmem 专属：历史会话保持数量（--kvmem-sessions 1..16） */
+  /** ninfer-kvmem / polystrata-kvmem 专属：历史会话保持数量（--kvmem-sessions / --retained-sessions 1..16） */
   kvmemSessions?: number;
+  /** KVMem 专属：固定保留开头前缀 Token 数（--sink；留空或 0 为自动对称保留，PolyStrata 质量档推荐 10240） */
+  kvmemSinkTokens?: number;
   /** ninfer 专属：默认输出 Token 上限（--default-max-tokens；0 = 不限制生成到上下文耗尽，未设置按引擎默认 8192） */
   defaultMaxTokens?: number;
   /** top-k 采样（--top-k；NInfer 0..20，llama.cpp 0 = 关闭） */
@@ -180,6 +182,24 @@ export interface Profile {
   polyTailSkip?: number;
   /** 原版 PolyStrata 专属：异步延迟计算秩（--defer-rank N，-1 关闭，>=0 开启） */
   polyDeferRank?: number;
+  /** 原版 PolyStrata 专属：长历史 KV 卸载模式（off 全放显存 | resident 流式 --kv-resident | basinkv 稀疏 --basinkv） */
+  polyKvOffload?: "off" | "resident" | "basinkv";
+  /** 原版 PolyStrata 专属：显存常驻 KV Token 数（resident 对应 --kv-resident；basinkv 对应 --basinkv-resident） */
+  polyKvResident?: number;
+  /** Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | off 关闭） */
+  basaltDrafter?: "auto" | "dflash2" | "mtp" | "off";
+  /** Basalt 专属：投机验证窗口大小（--spec N；缺省跟随模型默认） */
+  basaltSpec?: number;
+  /** Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu） */
+  basaltVision?: "dynamic" | "off" | "cpu";
+  /** Basalt 专属：PLE n-gram 内存行缓存条数（--ple-row-cache N；默认 4194304，0 关闭） */
+  basaltPleRowCache?: number;
+  /** Basalt 专属：显存常驻 KV Token 数（--kv-resident N；0 = 弹性池，推荐 >= 20480 如 49152 静态锁死长上下文防 WDDM 断流） */
+  basaltKvResident?: number;
+  /** Basalt 专属：自动收缩超出剩余上下文的 max_tokens 防止报 400（--fit-max-tokens；默认 true） */
+  basaltFitMaxTokens?: boolean;
+  /** Basalt 专属：内存锁页常驻专家池避免频繁磁盘缺页（--resident-experts；默认 true） */
+  basaltResidentExperts?: boolean;
 }
 
 /** 托管的 llama.cpp / ninfer 引擎分支版本 */

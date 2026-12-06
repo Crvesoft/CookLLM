@@ -211,6 +211,105 @@
   cursor: not-allowed;
 }
 
+/* 原版 PolyStrata 专家调度加速配置条 */
+.auto-poly-tuning {
+  margin-bottom: 14px;
+  padding: 10px 13px;
+  border: 1px solid var(--auto-accent-line);
+  border-radius: 10px;
+  background: var(--auto-accent-weak);
+  transition: border-color .15s ease, background .15s ease;
+}
+
+.auto-poly-tuning.off {
+  border-color: var(--line-soft);
+  background: var(--panel-2);
+}
+
+.auto-poly-tuning-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.auto-poly-tuning-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.auto-poly-tuning-toggle input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--auto-bar);
+  cursor: pointer;
+}
+
+.auto-poly-tuning-toggle strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.auto-poly-tuning-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-soft);
+  background: var(--panel);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.auto-poly-tuning-badge.on {
+  border-color: var(--auto-accent-line);
+  background: var(--auto-accent-soft);
+  color: var(--auto-accent);
+}
+
+.auto-poly-tuning-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.auto-poly-tuning-fields label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted-2);
+}
+
+.auto-poly-tuning-fields input {
+  width: 52px;
+  padding: 3px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--panel);
+  font: 500 11.5px "JetBrains Mono", Consolas, monospace;
+  color: var(--text);
+  text-align: right;
+}
+
+.auto-poly-tuning-fields input:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.auto-poly-tuning-desc {
+  margin: 7px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .auto-section-line {
   display: flex;
   align-items: baseline;

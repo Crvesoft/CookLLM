@@ -1038,6 +1038,12 @@
   background: #23272e;
 }
 
+.explore-format-select.basalt {
+  border-color: rgba(167, 139, 250, 0.45);
+  color: #ddd6fe;
+  background: #221c33;
+}
+
 .hf-format-pill {
   display: inline-flex;
   align-items: center;
@@ -1059,6 +1065,12 @@
   color: #7dd3c8;
   background: rgba(95, 186, 196, 0.14);
   border: 1px solid rgba(95, 186, 196, 0.32);
+}
+
+.hf-format-pill.basalt {
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.16);
+  border: 1px solid rgba(167, 139, 250, 0.38);
 }
 
 .hf-format-pill.safetensors {
@@ -1088,6 +1100,12 @@
   color: #7dd3c8;
   background: rgba(95, 186, 196, 0.14);
   border: 1px solid rgba(95, 186, 196, 0.30);
+}
+
+.hf-file-format-badge.basalt {
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.16);
+  border: 1px solid rgba(167, 139, 250, 0.36);
 }
 
 .hf-file-format-badge.safetensors,

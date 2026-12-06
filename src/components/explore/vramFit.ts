@@ -59,10 +59,25 @@ export function resolveExploreModelSize(
 
 function isRunnableModelFile(name: string): boolean {
   const lower = name.toLowerCase();
-  if (!lower.endsWith(".gguf") && !lower.endsWith(".ninfer")) return false;
-  // 排除多模态视觉投影文件（mmproj 仅作附属权重挂载，不单独作为对话模型运行）
+  if (!lower.endsWith(".gguf") && !lower.endsWith(".ninfer") && !lower.endsWith(".basalt")) return false;
+  const base = lower.split(/[\\/]/).pop() || lower;
+  // 排除多模态视觉投影文件（mmproj）及独立附属投机草稿权重（mtp-* / dspark-* / dflash-* / draft-*）
+  // 注意：仅按文件名前缀排除独立草稿文件，不误杀含内置 MTP 的主模型（如 *-MTP-Q4_K_M.gguf）
   if (/(^|[-_./])mmproj/i.test(lower)) return false;
+  if (/^(mtp|dspark|dflash\d?|draft)[-_]/i.test(base)) return false;
   return true;
+}
+
+/** 识别稀疏 MoE 架构模型（如 35B-A3B / 26B-A4B / 8x7B / Inkling-2 / DeepSeek-V3 等） */
+export function isMoeExploreModel(fileName: string, modelId?: string | null): boolean {
+  const probe = `${modelId ?? ""} ${fileName}`.toLowerCase();
+  // 显式激活参数标注（如 35B-A3B、26B-A4B、235B-A22B、30B_A3B）
+  if (/\b\d+(?:\.\d+)?b[-_]?a\d+(?:\.\d+)?b\b/i.test(probe)) return true;
+  // 经典多专家乘法记法（如 8x7B、8x22B、16x3.8B）
+  if (/\b\d+x\d+(?:\.\d+)?b\b/i.test(probe)) return true;
+  // 显式 MoE / 已知稀疏专家家族名
+  if (/(^|[-_./\s])(moe|mixtral|inkling[-_ ]?2|deepseek[-_ ]?(?:v2\.5|v3|r1))\b/i.test(probe)) return true;
+  return false;
 }
 
 const fmtGb = (mb: number): string => (mb / 1024).toFixed(1);
@@ -77,6 +92,7 @@ export function assessExploreFileVram(
   hardware: Pick<HardwareInfo, "vramTotalMb" | "systemRamMb" | "gpuName"> | null | undefined,
   vramStatus: Pick<GpuVramStatus, "totalMb" | "freeMb"> | null | undefined,
   t: TranslateFn,
+  modelId?: string | null,
 ): ExploreVramAssessment | null {
   if (!isRunnableModelFile(file.name) || !file.sizeBytes || file.sizeBytes <= 0) {
     return null;
@@ -152,7 +168,9 @@ export function assessExploreFileVram(
     };
   }
 
-  // 密集模型权重卸载比例低于 ~72% 时，大量层需落回系统内存读写，交互生成速度极慢，直接提示显存不足
+  // 密集模型权重卸载比例低于 ~72% 时，大量层需落回系统内存读写，交互生成速度极慢，直接提示显存不足；
+  // 稀疏 MoE 模型（如 35B-A3B / 26B-A4B）每 token 仅激活小比例专家，配合 PolyStrata / -ncmoe 只需约 30%+ 权重常驻显存即可流畅运行
+  const isMoe = isMoeExploreModel(file.name, modelId);
   const availableForWeightsMb = Math.max(0, safeBudgetMb - overheadMb - minKvMb);
   const offloadRatio = weightsMb > 0 ? availableForWeightsMb / weightsMb : 0;
 
@@ -166,12 +184,24 @@ export function assessExploreFileVram(
     };
   }
 
-  if (offloadRatio < 0.72) {
+  const minResidentRatio = isMoe ? 0.30 : 0.72;
+  if (offloadRatio < minResidentRatio) {
     const pct = Math.max(1, Math.min(99, Math.round(offloadRatio * 100)));
     return {
       level: "exceed",
       label: t("explore.vramExceed"),
       title: `${sizePart} · ${t("explore.vramTipHeavyCpu", { vram: vramGb, pct })}${freeNote}`,
+      totalBytes,
+      splitTotal,
+    };
+  }
+
+  if (isMoe) {
+    const pct = Math.max(1, Math.min(99, Math.round(offloadRatio * 100)));
+    return {
+      level: "partial",
+      label: t("explore.vramMoePartial"),
+      title: `${sizePart} · ${t("explore.vramTipMoePartial", { vram: vramGb, pct })}${freeNote}`,
       totalBytes,
       splitTotal,
     };

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
-import { buildAutoProfiles, nvfp4SupportedOf } from "../autoProfiles";
+import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
+import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
 import { deleteRegisteredModelFiles, findSplitGroup, getHardwareInfo, inspectGguf, splitInfoFromGroup } from "../tauri";
 import type { PickedFile } from "../tauri";
 import type { AppConfig, ModelAsset, Profile, ServerStatus } from "../types";
@@ -109,12 +109,13 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
       if (processed.has(path.toLowerCase())) continue;
 
       const isNinfer = path.toLowerCase().endsWith(".ninfer");
-      const splitGroup = !isNinfer ? await findSplitGroup(path).catch(() => null) : null;
+      const isBasalt = path.toLowerCase().endsWith(".basalt");
+      const splitGroup = !isNinfer && !isBasalt ? await findSplitGroup(path).catch(() => null) : null;
       const explicitName = item.name?.trim();
       let targetPath = path;
       let targetSize = item.sizeBytes;
       let targetName =
-        explicitName || fileName(path).replace(/\.(gguf|ninfer)$/i, "").replace(/[-_]/g, " ");
+        explicitName || fileName(path).replace(/\.(gguf|ninfer|basalt)$/i, "").replace(/[-_]/g, " ");
 
       if (splitGroup) {
         const partSet = new Set(splitGroup.parts.map((part) => part.toLowerCase()));
@@ -193,18 +194,22 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
           nvfp4Supported: nvfp4SupportedOf(hardware ?? {}),
         },
         t,
-        { isNinfer, engines: config.engines },
+        { isNinfer, isBasalt, engines: config.engines },
       );
-      const initialProfiles = auto?.profiles ?? [{ ...(isNinfer ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]), id: uid("profile") }];
+      const basaltEngine = isBasalt ? pickBasaltEngine(config.engines ?? []) : null;
+      const fallbackProfile = isBasalt
+        ? { ...DEFAULT_BASALT_PROFILES[0], id: uid("profile"), ...(basaltEngine ? { engineId: basaltEngine.id } : {}) }
+        : { ...(isNinfer ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]), id: uid("profile") };
+      const initialProfiles = auto?.profiles ?? [fallbackProfile];
       additions.push({
         id: uid("model"),
         name: targetName,
         path: targetPath,
         sizeBytes: targetSize,
-        architecture: meta.architecture || (isNinfer ? "NINFER" : "GGUF"),
+        architecture: meta.architecture || (isBasalt ? "Basalt" : isNinfer ? "NINFER" : "GGUF"),
         quantization: nameQuant || meta.quantization || t("model.unknownQuant"),
         parameters: meta.parameters || targetPath.match(/\d+(?:\.\d+)?B/i)?.[0]?.toUpperCase() || "—",
-        metadataSource: meta.architecture || meta.quantization || meta.parameters ? (isNinfer ? "ninfer" : "gguf") : "filename",
+        metadataSource: meta.architecture || meta.quantization || meta.parameters ? (isBasalt ? "basalt" : isNinfer ? "ninfer" : "gguf") : "filename",
         profiles: initialProfiles,
         defaultProfileId: auto?.defaultProfileId ?? initialProfiles[0].id,
         accent: ACCENTS[(config.models.length + index) % ACCENTS.length],

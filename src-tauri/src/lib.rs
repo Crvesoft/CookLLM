@@ -1340,22 +1340,219 @@ fn ninfer_text_weights(value: &serde_json::Value) -> u64 {
 }
 
 #[tauri::command]
-fn find_split_group(path: String) -> Option<DetectedSplitGroup> {
-    find_split_group_impl(Path::new(&path))
+async fn find_split_group(path: String) -> Option<DetectedSplitGroup> {
+    tauri::async_runtime::spawn_blocking(move || find_split_group_impl(Path::new(&path)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// 读取 .basalt 单容器头部与 `meta` JSON 段（魔数 BASALTMF，64 KiB 头，返回 `(meta_json, section_sizes)`）。
+pub(crate) fn read_basalt_header_json(path: &str) -> Option<(serde_json::Value, std::collections::HashMap<String, u64>)> {
+    use std::collections::HashMap;
+    use std::io::{Read, Seek, SeekFrom};
+
+    const HEADER_BYTES: usize = 65536;
+    const HEADER_PREFIX: usize = 64;
+    const ENTRY_SIZE: usize = 128;
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = vec![0u8; HEADER_BYTES];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..8] != b"BASALTMF" {
+        return None;
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    let n_sections = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
+    if version == 0 || n_sections == 0 || n_sections > (HEADER_BYTES - HEADER_PREFIX) / ENTRY_SIZE {
+        return None;
+    }
+
+    let mut sections: HashMap<String, (u64, u64)> = HashMap::with_capacity(n_sections);
+    let mut section_sizes: HashMap<String, u64> = HashMap::with_capacity(n_sections);
+    for i in 0..n_sections {
+        let base = HEADER_PREFIX + i * ENTRY_SIZE;
+        let raw_name = &header[base..base + 64];
+        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(64);
+        let name = std::str::from_utf8(&raw_name[..end]).ok()?.to_string();
+        let offset = u64::from_le_bytes(header[base + 64..base + 72].try_into().ok()?);
+        let size = u64::from_le_bytes(header[base + 72..base + 80].try_into().ok()?);
+        sections.insert(name.clone(), (offset, size));
+        section_sizes.insert(name, size);
+    }
+
+    let &(meta_off, meta_size) = sections.get("meta")?;
+    if meta_size == 0 || meta_size > 32 * 1024 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(meta_off)).ok()?;
+    let mut buf = vec![0u8; meta_size as usize];
+    file.read_exact(&mut buf).ok()?;
+    let json_str = std::str::from_utf8(&buf).ok()?;
+    let value: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    Some((value, section_sizes))
+}
+
+/// 读取 .basalt 单容器元数据，供模型入库、卡片展示和智能预设估算使用。
+fn read_basalt_meta(path: &str) -> GgufMeta {
+    let empty = GgufMeta {
+        architecture: String::new(),
+        parameters: String::new(),
+        quantization: String::new(),
+        block_count: 0,
+        attention_layer_count: 0,
+        head_count: 0,
+        head_count_kv: 0,
+        head_dim: 0,
+        context_length: 0,
+        weights_bytes: 0,
+    };
+    let Some((value, section_sizes)) = read_basalt_header_json(path) else {
+        return empty;
+    };
+    let kv = value.get("gguf_kv");
+    let raw_arch = kv
+        .and_then(|k| k.get("general.architecture"))
+        .and_then(|v| v.as_str())
+        .or_else(|| value.get("architecture").and_then(|v| v.as_str()))
+        .unwrap_or("basalt");
+
+    let architecture = match raw_arch {
+        "qwen4exp" => "Qwen4Exp".to_string(),
+        "qwen35moe" => "Qwen3.5 MoE".to_string(),
+        "qwen35" => "Qwen3.5".to_string(),
+        "deepseek41" => "DeepSeek4.1".to_string(),
+        "hy4flash" | "hy_v4_flash" => "Hy4-flash".to_string(),
+        "inkling2" => "Inkling2".to_string(),
+        "ernie55" => "ERNIE5.5".to_string(),
+        "gemma4" => "Gemma4".to_string(),
+        "glm5next" | "glm5-next" => "GLM5Next".to_string(),
+        other => other.to_string(),
+    };
+
+    let meta_name = value
+        .get("name")
+        .and_then(|v| v.as_str())
+        .or_else(|| kv.and_then(|k| k.get("general.name")).and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let fallback_name = Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let name_for_parse = if !meta_name.is_empty() { meta_name } else { fallback_name.as_str() };
+
+    let mut parameters = extract_parameters_from_name(name_for_parse);
+    if parameters.is_empty() && !fallback_name.is_empty() {
+        parameters = extract_parameters_from_name(&fallback_name);
+    }
+    let mut quantization = extract_quant_from_name(name_for_parse);
+    if quantization.is_empty() && !fallback_name.is_empty() {
+        quantization = extract_quant_from_name(&fallback_name);
+    }
+    if quantization.is_empty() && (name_for_parse.to_uppercase().contains("NVFP4") || fallback_name.to_uppercase().contains("NVFP4")) {
+        quantization = "NVFP4".to_string();
+    }
+
+    let kv_u32 = |suffix: &str| -> u32 {
+        let key = format!("{raw_arch}.{suffix}");
+        kv.and_then(|k| k.get(&key)).and_then(|v| v.as_u64()).unwrap_or(0) as u32
+    };
+    let block_count = kv_u32("block_count");
+    let head_count = kv_u32("attention.head_count");
+    let head_count_kv = {
+        let hkv = kv_u32("attention.head_count_kv");
+        if hkv > 0 { hkv } else { head_count }
+    };
+    let head_dim = kv_u32("attention.key_length");
+    let context_length = kv_u32("context_length");
+
+    let attention_layer_count = kv
+        .and_then(|k| k.get(&format!("{raw_arch}.attention.recurrent_layers")))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter(|item| item.as_bool() == Some(false)).count() as u32)
+        .filter(|&c| c > 0)
+        .unwrap_or_else(|| {
+            let interval = kv_u32("full_attention_interval");
+            if interval > 1 && block_count >= interval {
+                block_count / interval
+            } else {
+                block_count
+            }
+        });
+
+    // 活跃权重体积：优先汇总 experts + dense + hc8 + dflash2 + mtp（排除 SSD 流式读取的 PLE 表，避免高估显存）
+    let active_sections: u64 = section_sizes
+        .iter()
+        .filter(|(k, _)| {
+            k.as_str() == "experts"
+                || k.as_str() == "dense"
+                || k.as_str() == "hc8"
+                || k.as_str() == "dflash2"
+                || k.starts_with("mtp/")
+        })
+        .map(|(_, &sz)| sz)
+        .sum();
+    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let weights_bytes = if active_sections > 0 {
+        // 加上常驻显存的 native projections / head 估算（约 2 GiB），上限不超过文件体积
+        active_sections.saturating_add(2 * 1024 * 1024 * 1024).min(file_size.max(active_sections))
+    } else {
+        file_size
+    };
+
+    GgufMeta {
+        architecture,
+        parameters,
+        quantization,
+        block_count,
+        attention_layer_count,
+        head_count,
+        head_count_kv,
+        head_dim,
+        context_length,
+        weights_bytes,
+    }
 }
 
 #[tauri::command]
-fn inspect_gguf(path: String) -> GgufMeta {
+async fn inspect_gguf(path: String) -> GgufMeta {
+    tauri::async_runtime::spawn_blocking(move || inspect_gguf_sync(&path))
+        .await
+        .unwrap_or(GgufMeta {
+            architecture: String::new(),
+            parameters: String::new(),
+            quantization: String::new(),
+            block_count: 0,
+            attention_layer_count: 0,
+            head_count: 0,
+            head_count_kv: 0,
+            head_dim: 0,
+            context_length: 0,
+            weights_bytes: 0,
+        })
+}
+
+fn inspect_gguf_sync(path: &str) -> GgufMeta {
     let lower = path.to_lowercase();
-    if lower.ends_with(".ninfer") {
-        let meta = read_ninfer_meta(&path);
+    if lower.ends_with(".basalt") {
+        let meta = read_basalt_meta(path);
         if !meta.architecture.is_empty() || !meta.parameters.is_empty() || !meta.quantization.is_empty() {
             return meta;
         }
     }
-    let meta = read_gguf_meta(&path);
+    if lower.ends_with(".ninfer") {
+        let meta = read_ninfer_meta(path);
+        if !meta.architecture.is_empty() || !meta.parameters.is_empty() || !meta.quantization.is_empty() {
+            return meta;
+        }
+    }
+    let meta = read_gguf_meta(path);
     if meta.architecture.is_empty() && meta.quantization.is_empty() && meta.parameters.is_empty() {
-        read_ninfer_meta(&path)
+        let b = read_basalt_meta(path);
+        if !b.architecture.is_empty() || !b.parameters.is_empty() || !b.quantization.is_empty() {
+            return b;
+        }
+        read_ninfer_meta(path)
     } else {
         meta
     }
@@ -1364,7 +1561,7 @@ fn inspect_gguf(path: String) -> GgufMeta {
 #[cfg(test)]
 mod gguf_meta_tests {
     use crate::engines::detect_engine_type;
-    use super::{ninfer_has_component, parse_split_filename, read_gguf_meta, read_ninfer_meta};
+    use super::{ninfer_has_component, parse_split_filename, read_basalt_meta, read_gguf_meta, read_ninfer_meta};
 
     #[test]
     fn parse_split_filename_identifies_splits() {
@@ -1448,6 +1645,92 @@ mod gguf_meta_tests {
         assert_eq!(ninfer_has_component(&path_str, "text"), Some(true));
         assert_eq!(ninfer_has_component(&path_str, "mtp"), Some(false));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn read_basalt_meta_parses_header_and_geometry() {
+        let path = std::env::temp_dir().join("Qwen4-35B-A3B-UD-Q4_K_M-test.basalt");
+        let meta_json = r#"{
+            "name":"Qwen4-35B-A3B UD-Q4_K_M",
+            "gguf_kv":{
+                "general.architecture":"qwen4exp",
+                "general.name":"Qwen4-35B-A3B",
+                "qwen4exp.block_count":40,
+                "qwen4exp.context_length":1048576,
+                "qwen4exp.attention.head_count":16,
+                "qwen4exp.attention.head_count_kv":2,
+                "qwen4exp.attention.key_length":256,
+                "qwen4exp.full_attention_interval":4
+            }
+        }"#;
+        let meta_bytes = meta_json.as_bytes();
+        let meta_offset: u64 = 65536;
+        let file_bytes: u64 = meta_offset + meta_bytes.len() as u64;
+        let mut buf = vec![0u8; 65536];
+        buf[0..8].copy_from_slice(b"BASALTMF");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&file_bytes.to_le_bytes());
+        // section entry 0: "meta"
+        buf[64..68].copy_from_slice(b"meta");
+        buf[128..136].copy_from_slice(&meta_offset.to_le_bytes());
+        buf[136..144].copy_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(meta_bytes);
+        std::fs::write(&path, buf).unwrap();
+
+        let meta = read_basalt_meta(&path.to_string_lossy());
+        assert_eq!(meta.architecture, "Qwen4Exp");
+        assert_eq!(meta.parameters, "35B");
+        assert_eq!(meta.quantization, "Q4_K_M");
+        assert_eq!(meta.block_count, 40);
+        assert_eq!(meta.attention_layer_count, 10);
+        assert_eq!(meta.head_count, 16);
+        assert_eq!(meta.head_count_kv, 2);
+        assert_eq!(meta.head_dim, 256);
+        assert_eq!(meta.context_length, 1048576);
+        assert_eq!(detect_engine_type(r"E:\AI\basalt\bin\basalt.exe"), "basalt");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolve_venv_base_python_produces_clean_executable_path() {
+        let cand = std::path::Path::new(r"E:\AI\basalt\.venv\Scripts\python.exe");
+        if !cand.is_file() {
+            return;
+        }
+        let resolved = crate::engines::resolve_venv_base_python(cand);
+        let py_str = resolved.executable.to_string_lossy();
+        assert!(!py_str.starts_with(r"\??\"), "unexpected NT prefix in {py_str}");
+        assert!(!py_str.starts_with(r"\\?\"), "unexpected verbatim prefix in {py_str}");
+        assert!(resolved.executable.is_file(), "resolved python missing: {py_str}");
+        assert!(resolved.venv_dir.is_some());
+        let sp = resolved.site_packages.expect("expected site-packages directory");
+        assert!(sp.is_dir(), "site-packages missing: {}", sp.display());
+
+        // 验证不依赖 __PYVENV_LAUNCHER__（完全绕开 pyvenv.cfg Junction），
+        // 通过 sitecustomize + site.addsitedir 同样可激活 .venv 依赖并导入 serve.server
+        let boot_dir = std::env::temp_dir().join("cookllm_test_py_boot");
+        let _ = std::fs::create_dir_all(&boot_dir);
+        let sc = boot_dir.join("sitecustomize.py");
+        std::fs::write(&sc, crate::engines::VENV_SITECUSTOMIZE_SRC)
+            .expect("write sitecustomize.py");
+
+        let out = std::process::Command::new(&resolved.executable)
+            .current_dir(r"E:\AI\basalt")
+            .env_remove("__PYVENV_LAUNCHER__")
+            .env_remove("PYTHONHOME")
+            .env("COOKLLM_VENV_SITE_PACKAGES", &sp)
+            .env("PYTHONPATH", &boot_dir)
+            .args(["-c", "import jinja2, serve.server; print(jinja2.__file__)"])
+            .output()
+            .expect("spawn resolved python");
+        let _ = std::fs::remove_dir_all(&boot_dir);
+        assert!(out.status.success(), "python failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.to_ascii_lowercase().contains(".venv") && stdout.to_ascii_lowercase().contains("site-packages"),
+            "expected venv site-packages loaded for jinja2, got {stdout}"
+        );
     }
 
     #[test]
@@ -1816,7 +2099,7 @@ fn pick_files(app: AppHandle, filters: Vec<String>) -> Vec<PickedFile> {
 
 fn is_model_file(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.ends_with(".gguf") || lower.ends_with(".ninfer")
+    lower.ends_with(".gguf") || lower.ends_with(".ninfer") || lower.ends_with(".basalt")
 }
 
 /// 递归收集目录下的 .gguf 与 .ninfer 模型文件（含子目录）。
@@ -2266,9 +2549,14 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
                 dname == name || m.name == name
             })
             .map(|m| {
-                let is_ninfer = m.path.to_lowercase().ends_with(".ninfer")
-                    || m.architecture.to_uppercase() == "NINFER";
-                if is_ninfer { "[Ninfer] " } else { "[GGUF] " }
+                let low_path = m.path.to_lowercase();
+                if low_path.ends_with(".basalt") {
+                    "[Basalt] "
+                } else if low_path.ends_with(".ninfer") || m.architecture.to_uppercase() == "NINFER" {
+                    "[Ninfer] "
+                } else {
+                    "[GGUF] "
+                }
             })
             .unwrap_or("")
     };
@@ -2355,9 +2643,14 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(model.name.as_str());
-            let is_ninfer = model.path.to_lowercase().ends_with(".ninfer")
-                || model.architecture.to_uppercase() == "NINFER";
-            let format_tag = if is_ninfer { "[Ninfer]" } else { "[GGUF]" };
+            let low_path = model.path.to_lowercase();
+            let format_tag = if low_path.ends_with(".basalt") {
+                "[Basalt]"
+            } else if low_path.ends_with(".ninfer") || model.architecture.to_uppercase() == "NINFER" {
+                "[Ninfer]"
+            } else {
+                "[GGUF]"
+            };
             let is_current = current_model_name.map(|cur| cur == display_name || cur == model.name).unwrap_or(false);
             let label = if is_current {
                 format!("✓ {} {}", format_tag, display_name)

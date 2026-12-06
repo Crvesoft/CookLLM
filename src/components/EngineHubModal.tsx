@@ -12,6 +12,8 @@ import {
   GitBranch,
   Wrench,
   Loader2,
+  Layers,
+  ChevronRight,
 } from "lucide-react";
 import type { LlamaEngine } from "../types";
 import { useI18n } from "../i18n";
@@ -26,6 +28,7 @@ import {
   type ServerCandidate,
 } from "../tauri";
 import ConfirmModal from "./ConfirmModal";
+import SupportedEnginesModal, { SUPPORTED_ENGINES } from "./SupportedEnginesModal";
 
 interface EngineHubModalProps {
   open: boolean;
@@ -52,6 +55,7 @@ export default function EngineHubModal({
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string>(activeEngineId || engines[0]?.id || "");
   const [deletingEngine, setDeletingEngine] = useState<LlamaEngine | null>(null);
+  const [supportedOpen, setSupportedOpen] = useState(false);
 
   // 详情编辑表单状态
   const [draftName, setDraftName] = useState("");
@@ -67,6 +71,7 @@ export default function EngineHubModal({
     if (open && !prevOpenRef.current) {
       setQuery("");
       setDirCandidates(null);
+      setSupportedOpen(false);
       const initial = activeEngineId || engines[0]?.id || "";
       setSelectedId(initial);
     }
@@ -77,14 +82,14 @@ export default function EngineHubModal({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !deletingEngine) {
+      if (e.key === "Escape" && !deletingEngine && !supportedOpen) {
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose, deletingEngine]);
+  }, [open, onClose, deletingEngine, supportedOpen]);
 
   // 过滤分支列表
   const filteredEngines = useMemo(() => {
@@ -106,6 +111,15 @@ export default function EngineHubModal({
   const selectedEngine = useMemo(() => {
     return engines.find((e) => e.id === selectedId) || engines[0];
   }, [engines, selectedId]);
+
+  // 统计当前已配置的原生支持引擎类型（用于底部“支持的引擎”概览卡）
+  const configuredEngineTypes = useMemo(() => {
+    const set = new Set<EngineType>();
+    for (const eng of engines) {
+      set.add(getEngineTypeDisplay(eng.engineType, eng.path).key);
+    }
+    return set;
+  }, [engines]);
 
   // 选中切换时同步到表单并探测；探测结果只用于展示，持久化仅由保存按钮触发
   useEffect(() => {
@@ -522,9 +536,51 @@ export default function EngineHubModal({
                 <span>{t("llama.noBranchSelected")}</span>
               </div>
             )}
+
+            <button
+              type="button"
+              className="engine-hub-card engine-hub-supported-card"
+              onClick={() => setSupportedOpen(true)}
+            >
+              <div className="engine-hub-supported-head">
+                <div className="engine-hub-head-icon small">
+                  <Layers size={13} />
+                </div>
+                <span className="engine-hub-supported-title">{t("llama.supportedBtn")}</span>
+                <span className="engine-hub-count">
+                  {configuredEngineTypes.size}/{SUPPORTED_ENGINES.length}
+                </span>
+                <span className="engine-hub-supported-more">
+                  <span>{t("llama.supportedViewAll")}</span>
+                  <ChevronRight size={13} />
+                </span>
+              </div>
+              <div className="engine-hub-supported-pills">
+                {SUPPORTED_ENGINES.map((spec) => {
+                  const ready = configuredEngineTypes.has(spec.type);
+                  return (
+                    <span
+                      key={spec.type}
+                      className={cn("engine-hub-supported-pill", ready && "ready")}
+                    >
+                      <span className="engine-hub-supported-dot" />
+                      <span>{spec.name}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            </button>
           </main>
         </div>
       </div>
+
+      {/* 当前支持的引擎列表弹窗 */}
+      <SupportedEnginesModal
+        open={supportedOpen}
+        engines={engines}
+        onClose={() => setSupportedOpen(false)}
+        onAddBranch={onOpenAddModal}
+      />
 
       {/* 删除分支二次确认弹窗 */}
       {deletingEngine && (

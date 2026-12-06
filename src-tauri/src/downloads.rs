@@ -278,6 +278,7 @@ fn fetch_models_filtered(client: &reqwest::blocking::Client, base: &str, format_
                 match format_filter {
                     Some("gguf") => url.push_str("&filter=gguf"),
                     Some("ninfer") => url.push_str("&filter=ninfer"),
+                    Some("basalt") => url.push_str("&filter=basalt"),
                     _ => {}
                 }
                 let value = fetch_hf_json(client, &url)?;
@@ -319,6 +320,7 @@ fn fetch_models_filtered(client: &reqwest::blocking::Client, base: &str, format_
     match format_filter {
         Some("gguf") => url.push_str("&filter=gguf"),
         Some("ninfer") => url.push_str("&filter=ninfer"),
+        Some("basalt") => url.push_str("&filter=basalt"),
         _ => {}
     }
     let value = fetch_hf_json(client, &url)?;
@@ -353,7 +355,10 @@ fn hf_model_from_value(value: &serde_json::Value) -> Option<HuggingFaceModel> {
         .unwrap_or(false);
     let sample_quant = tags
         .iter()
-        .find(|tag| tag.to_lowercase().contains(".gguf") || tag.to_lowercase().contains(".ninfer"))
+        .find(|tag| {
+            let low = tag.to_lowercase();
+            low.contains(".gguf") || low.contains(".ninfer") || low.contains(".basalt")
+        })
         .cloned()
         .or_else(|| {
             [
@@ -452,7 +457,10 @@ fn ms_model_from_value(value: &serde_json::Value) -> Option<HuggingFaceModel> {
         .unwrap_or_default();
     let sample_quant = tags
         .iter()
-        .find(|tag| tag.to_lowercase().contains(".gguf") || tag.to_lowercase().contains(".ninfer"))
+        .find(|tag| {
+            let low = tag.to_lowercase();
+            low.contains(".gguf") || low.contains(".ninfer") || low.contains(".basalt")
+        })
         .cloned()
         .or_else(|| {
             [
@@ -528,9 +536,20 @@ fn ms_fetch_models_filtered(
                 effective_search = format!("{} ninfer", effective_search);
             }
         }
+    } else if format_filter == Some("basalt") {
+        if !effective_search.to_lowercase().contains("basalt") {
+            if effective_search.is_empty() {
+                effective_search = "basalt".to_string();
+            } else {
+                effective_search = format!("{} basalt", effective_search);
+            }
+        }
     }
 
-    let is_ninfer = format_filter == Some("ninfer") || effective_search.to_lowercase().contains("ninfer");
+    let is_ninfer = format_filter == Some("ninfer")
+        || format_filter == Some("basalt")
+        || effective_search.to_lowercase().contains("ninfer")
+        || effective_search.to_lowercase().contains("basalt");
 
     if let Some(bits) = quants {
         if !bits.is_empty() {
@@ -709,6 +728,11 @@ pub(crate) async fn hf_list_files(
                             return None;
                         }
                     }
+                    "basalt" => {
+                        if !lower.ends_with(".basalt") {
+                            return None;
+                        }
+                    }
                     _ => {
                         // "all" 或其他：不过滤文件扩展名
                     }
@@ -810,6 +834,11 @@ pub(crate) async fn ms_list_files(
                     }
                     "ninfer" => {
                         if !lower.ends_with(".ninfer") {
+                            return None;
+                        }
+                    }
+                    "basalt" => {
+                        if !lower.ends_with(".basalt") {
                             return None;
                         }
                     }

@@ -545,7 +545,7 @@ export async function pickModelsDir(): Promise<string> {
   return invoke<string>("pick_models_dir");
 }
 
-export type FormatFilter = "all" | "gguf" | "ninfer";
+export type FormatFilter = "all" | "gguf" | "ninfer" | "basalt";
 
 /** 本周 HuggingFace 热门模型（支持格式筛选） */
 export async function hfTrending(limit?: number, ggufOnly?: boolean, skip?: number, sort?: string, quants?: number[], formatFilter?: FormatFilter): Promise<HfModel[]> {

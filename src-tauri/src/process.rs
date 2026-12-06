@@ -247,26 +247,18 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut queries = vec!["IMAGENAME eq llama*".to_string()];
-        for custom in custom_exe_names {
-            let custom_lower = custom.to_lowercase();
-            if !custom_lower.starts_with("llama") && custom_lower.ends_with(".exe") {
-                let q = format!("IMAGENAME eq {}", custom);
-                if !queries.contains(&q) {
-                    queries.push(q);
-                }
-            }
-        }
 
         let mut items = Vec::new();
         let mut seen_pids = Vec::new();
+        let mut has_running_python = false;
 
-        for query in queries {
-            let output = Command::new("tasklist")
-                .args(["/FI", &query, "/FO", "CSV", "/NH"])
-                .creation_flags(0x08000000)
-                .output();
-            let Ok(output) = output else { continue; };
+        // 单次 tasklist 快照同时覆盖所有托管引擎进程并检查是否存在 python.exe，
+        // 避免逐引擎循环拉起多次 tasklist 并在无 Python 进程时白跑 PowerShell。
+        if let Ok(output) = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(0x08000000)
+            .output()
+        {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let line = line.trim();
@@ -277,6 +269,9 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
                 if parts.len() >= 2 {
                     let name = parts[0].trim_matches('"').to_string();
                     let name_lower = name.to_lowercase();
+                    if name_lower == "python.exe" || name_lower == "python3.exe" {
+                        has_running_python = true;
+                    }
                     let is_match = name_lower == "llama-server.exe"
                         || (name_lower.starts_with("llama") && name_lower.contains("server"))
                         || custom_exe_names.iter().any(|c| c.eq_ignore_ascii_case(&name));
@@ -294,14 +289,17 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
             }
         }
 
-        // 若配置中包含 PolyStrata，额外检测残留的 PolyStrata 前端 python.exe 进程
-        // （Windows venv 启动器会派生基础 python.exe 监听端口，只查 strata-poly.exe 会漏掉占端口的前端进程）
+        // 若配置中包含 PolyStrata 或 Basalt 且当前确实有 python.exe 在运行，合并为单次 PowerShell 查询检测残留前端进程
         let has_polystrata = custom_exe_names.iter().any(|c| {
             let low = c.to_ascii_lowercase();
             low.contains("strata-poly") || low.contains("polystrata")
         });
-        if has_polystrata {
-            let ps_script = "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='python3.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine -match 'polystrata' -and $_.CommandLine -match 'server\\.py' } | ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)\" }";
+        let has_basalt = custom_exe_names.iter().any(|c| {
+            let low = c.to_ascii_lowercase();
+            low == "basalt.exe" || low == "basalt"
+        });
+        if has_running_python && (has_polystrata || has_basalt) {
+            let ps_script = "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='python3.exe'\" | ForEach-Object { $c = $_.CommandLine; if ($c) { if ($c -match 'polystrata' -and $c -match 'server\\.py') { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)|PolyStrata\" } elseif ($c -match 'basalt' -and $c -match 'serve') { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)|Basalt\" } } }";
             if let Ok(output) = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
                 .creation_flags(0x08000000)
@@ -310,9 +308,12 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
                 let text = String::from_utf8_lossy(&output.stdout);
                 for line in text.lines() {
                     let parts: Vec<&str> = line.trim().split('|').collect();
-                    if parts.len() >= 3 {
+                    if parts.len() >= 4 {
+                        let tag = parts[3];
+                        if (tag == "PolyStrata" && !has_polystrata) || (tag == "Basalt" && !has_basalt) {
+                            continue;
+                        }
                         if let (Ok(pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
-                            // 排除当前托管进程本身及其派生的子 python.exe（venv stub -> real python.exe）
                             if managed_pid == Some(pid) || managed_pid == Some(ppid) {
                                 continue;
                             }
@@ -321,7 +322,7 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
                                 let path = get_process_path(pid);
                                 items.push(OrphanProcessItem {
                                     pid,
-                                    name: format!("{} (PolyStrata)", parts[2]),
+                                    name: format!("{} ({})", parts[2], tag),
                                     path,
                                 });
                             }
@@ -369,9 +370,9 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
     }
 }
 
-/// 检查是否存在后台残留的 server 进程
+/// 检查是否存在后台残留的 server 进程（放到阻塞线程池，避免启动瞬间卡住 WebView2 UI 主线程）
 #[tauri::command]
-pub(crate) fn check_orphan_server(app: AppHandle, state: State<ProcessState>) -> Result<OrphanServerInfo, String> {
+pub(crate) async fn check_orphan_server(app: AppHandle, state: State<'_, ProcessState>) -> Result<OrphanServerInfo, String> {
     let managed_pid = {
         let mut guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
         if let Some(managed) = guard.as_mut() {
@@ -388,64 +389,72 @@ pub(crate) fn check_orphan_server(app: AppHandle, state: State<ProcessState>) ->
         }
     };
 
-    let config = read_config(&app).ok();
-    let custom_exe_names = collect_configured_exe_names(config.as_ref());
-    let processes = find_orphan_servers(managed_pid, &custom_exe_names);
-    let pids = processes.iter().map(|p| p.pid).collect();
-    Ok(OrphanServerInfo {
-        has_orphan: !processes.is_empty(),
-        pids,
-        processes,
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = read_config(&app).ok();
+        let custom_exe_names = collect_configured_exe_names(config.as_ref());
+        let processes = find_orphan_servers(managed_pid, &custom_exe_names);
+        let pids = processes.iter().map(|p| p.pid).collect();
+        Ok(OrphanServerInfo {
+            has_orphan: !processes.is_empty(),
+            pids,
+            processes,
+        })
     })
+    .await
+    .map_err(|_| "残留进程探测任务已中断".to_string())?
 }
 
-/// 终止指定的（或全部未托管的）后台残留 server 进程
+/// 终止指定的（或全部未托管的）后台残留 server 进程（放到阻塞线程池避免阻塞 UI）
 #[tauri::command]
-pub(crate) fn kill_orphan_server(app: AppHandle, state: State<ProcessState>, pids: Option<Vec<u32>>) -> Result<usize, String> {
+pub(crate) async fn kill_orphan_server(app: AppHandle, state: State<'_, ProcessState>, pids: Option<Vec<u32>>) -> Result<usize, String> {
     let managed_pid = {
         let guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
         guard.as_ref().map(|m| m.child.id())
     };
 
-    let target_pids: Vec<u32> = match pids {
-        Some(list) if !list.is_empty() => list
-            .into_iter()
-            .filter(|&pid| Some(pid) != managed_pid)
-            .collect(),
-        _ => {
-            let config = read_config(&app).ok();
-            let custom_exe_names = collect_configured_exe_names(config.as_ref());
-            find_orphan_servers(managed_pid, &custom_exe_names).into_iter().map(|p| p.pid).collect()
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_pids: Vec<u32> = match pids {
+            Some(list) if !list.is_empty() => list
+                .into_iter()
+                .filter(|&pid| Some(pid) != managed_pid)
+                .collect(),
+            _ => {
+                let config = read_config(&app).ok();
+                let custom_exe_names = collect_configured_exe_names(config.as_ref());
+                find_orphan_servers(managed_pid, &custom_exe_names).into_iter().map(|p| p.pid).collect()
+            }
+        };
+
+        let count = target_pids.len();
+        if count == 0 {
+            return Ok(0);
         }
-    };
 
-    let count = target_pids.len();
-    if count == 0 {
-        return Ok(0);
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        for pid in &target_pids {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(0x08000000)
-                .output();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            for pid in &target_pids {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(0x08000000)
+                    .output();
+            }
         }
-    }
 
-    #[cfg(not(windows))]
-    {
-        for pid in &target_pids {
-            let _ = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .output();
+        #[cfg(not(windows))]
+        {
+            for pid in &target_pids {
+                let _ = Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .output();
+            }
         }
-    }
 
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    Ok(count)
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Ok(count)
+    })
+    .await
+    .map_err(|_| "终止残留进程任务已中断".to_string())?
 }
 
 /// start/stop 专用串行化锁：kill 旧进程最长 5 秒的等待只占用这把锁，
@@ -545,7 +554,8 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
     let needs_hosted_webui = plan.engine_type == "ninfer"
         || plan.engine_type == "ninfer_kvmem"
         || plan.engine_type == "polystrata"
-        || plan.engine_type == "polystrata_kvmem";
+        || plan.engine_type == "polystrata_kvmem"
+        || plan.engine_type == "basalt";
     let webui_ui = if needs_hosted_webui {
         let state = std::sync::Arc::new(crate::webui_proxy::UiState::new());
         crate::webui_assets::prepare_webui(app.clone(), state.clone());

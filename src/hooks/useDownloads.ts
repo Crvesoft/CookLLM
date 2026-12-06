@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
-import { DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
-import { buildAutoProfiles, nvfp4SupportedOf } from "../autoProfiles";
+import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
+import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
 import { parseSplitShardName } from "../components/explore/vramFit";
 import { findSplitGroup, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, pickModelsDir, removeLocalFile, revealInFolder } from "../tauri";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, DownloadErrorCode, DownloadErrorPayload, ModelAsset, ModelDownloadProgress } from "../types";
@@ -161,6 +161,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
       // 否则 persist 会把用户中途修改的主题 / 语言 / 代理等一并回滚
       const currentConfig = configRef.current;
       const isNinfer = path.toLowerCase().endsWith(".ninfer");
+      const isBasalt = path.toLowerCase().endsWith(".basalt");
       const isGguf = path.toLowerCase().endsWith(".gguf");
       const splitGroup = isGguf ? await findSplitGroup(path).catch(() => null) : null;
       if (splitGroup) {
@@ -237,7 +238,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
 
       let targetPath = path;
       let targetSize = sizeBytes ?? download.sizeBytes;
-      let targetName = fileBaseName.replace(/\.(gguf|ninfer)$/i, "").replace(/[-_]/g, " ");
+      let targetName = fileBaseName.replace(/\.(gguf|ninfer|basalt)$/i, "").replace(/[-_]/g, " ");
       if (splitGroup) {
         targetPath = splitGroup.primaryPath;
         targetSize = splitGroup.totalBytes > 0 ? splitGroup.totalBytes : targetSize;
@@ -270,19 +271,23 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
           nvfp4Supported: nvfp4SupportedOf(hardware ?? {}),
         },
         t,
-        { isNinfer, engines: currentConfig.engines },
+        { isNinfer, isBasalt, engines: currentConfig.engines },
       );
-      const initialProfiles = auto?.profiles ?? [{ ...(isNinfer ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]), id: uid("profile") }];
+      const basaltEngine = isBasalt ? pickBasaltEngine(currentConfig.engines ?? []) : null;
+      const fallbackProfile = isBasalt
+        ? { ...DEFAULT_BASALT_PROFILES[0], id: uid("profile"), ...(basaltEngine ? { engineId: basaltEngine.id } : {}) }
+        : { ...(isNinfer ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]), id: uid("profile") };
+      const initialProfiles = auto?.profiles ?? [fallbackProfile];
       const defaultProfileId = auto?.defaultProfileId ?? initialProfiles[0].id;
       const model: ModelAsset = {
         id: uid("model"),
         name: targetName,
         path: targetPath,
         sizeBytes: targetSize,
-        architecture: meta.architecture || (isNinfer ? "NINFER" : isGguf ? "GGUF" : ext),
+        architecture: meta.architecture || (isBasalt ? "Basalt" : isNinfer ? "NINFER" : isGguf ? "GGUF" : ext),
         quantization: nameQuant || meta.quantization || t("model.unknownQuant"),
         parameters,
-        metadataSource: meta.architecture || meta.quantization || meta.parameters ? (isNinfer ? "ninfer" : isGguf ? "gguf" : "filename") : "filename",
+        metadataSource: meta.architecture || meta.quantization || meta.parameters ? (isBasalt ? "basalt" : isNinfer ? "ninfer" : isGguf ? "gguf" : "filename") : "filename",
         profiles: initialProfiles,
         defaultProfileId,
         accent: ACCENTS[currentConfig.models.length % ACCENTS.length],

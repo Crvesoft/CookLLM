@@ -87,7 +87,7 @@ export default function FileModal({ model, files, filesLoading, filesError, pref
               : (
                 <div className="hf-files-list">
                   {ordered.map((file) => (
-                    <FileRow key={file.name} file={file} allFiles={files} hardware={hardwareInfo} vramStatus={vramStatus} disabled={false} preferred={isPreferredFile(file.name)} queued={queuedKeys.has(model.id + "::" + file.name)} progress={progressMap[model.id + "::" + file.name]} onDownload={onDownloadFile} onCancel={onCancelDownloadFile} />
+                    <FileRow key={file.name} file={file} modelId={model.id} allFiles={files} hardware={hardwareInfo} vramStatus={vramStatus} disabled={false} preferred={isPreferredFile(file.name)} queued={queuedKeys.has(model.id + "::" + file.name)} progress={progressMap[model.id + "::" + file.name]} onDownload={onDownloadFile} onCancel={onCancelDownloadFile} />
                   ))}
                 </div>
               )

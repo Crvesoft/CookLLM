@@ -375,6 +375,9 @@ export default function App() {
     if (!activeProfile) return false;
     if (status.engineType === "ninfer_kvmem") return activeProfile.specMtp ?? true;
     if (status.engineType === "ninfer") return activeProfile.specMtp ?? activeProfile.mtp;
+    if (status.engineType === "basalt") {
+      return (activeProfile.basaltDrafter ?? "auto") !== "off" && activeProfile.basaltSpec !== 0;
+    }
     if (status.engineType === "polystrata" || status.engineType === "polystrata_kvmem") {
       if (activeProfile.specType) return activeProfile.specType !== "none";
       return activeProfile.mtp || Boolean(activeProfile.mtpDraftPath?.trim());
@@ -389,6 +392,13 @@ export default function App() {
   const specBackend = useMemo(() => {
     if (!mtpEnabled || !activeProfile) return null;
     if (status.engineType === "ninfer" || status.engineType === "ninfer_kvmem") return activeProfile.ninferSpecType ?? "mtp";
+    if (status.engineType === "basalt") {
+      if (activeProfile.basaltDrafter === "mtp") return "mtp";
+      return "dflash2";
+    }
+    if (status.engineType === "polystrata" || status.engineType === "polystrata_kvmem") {
+      return activeProfile.specType === "draft" ? "draft" : "mtp";
+    }
     if (activeProfile.ninferSpecType) return activeProfile.ninferSpecType;
     return activeProfile.specType === "mtp" ? "mtp" : null;
   }, [mtpEnabled, activeProfile, status.engineType]);

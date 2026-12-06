@@ -88,7 +88,7 @@ export default function ExplorePage(props: Props) {
   const [formatFilter, setFormatFilter] = useState<FormatFilter>(() => {
     try {
       const saved = localStorage.getItem("cookllm_explore_format_filter");
-      if (saved === "all" || saved === "gguf" || saved === "ninfer") return saved;
+      if (saved === "all" || saved === "gguf" || saved === "ninfer" || saved === "basalt") return saved;
     } catch {}
     return "all";
   });
@@ -732,6 +732,7 @@ export default function ExplorePage(props: Props) {
                   <option value="all">{t("explore.formatAll")}</option>
                   <option value="gguf">{t("explore.formatGguf")}</option>
                   <option value="ninfer">{t("explore.formatNinfer")}</option>
+                  <option value="basalt">{t("explore.formatBasalt")}</option>
                 </select>
               </div>
             </div>

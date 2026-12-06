@@ -28,9 +28,13 @@ const NINFER_KV_DTYPES = [
   "nvfp4",
   "k8v4",
 ];
-const POLYSTRATA_KV_TYPES = ["f16", "q8_0", "fp8", "int8", "int8k"];
+const POLYSTRATA_KV_TYPES = ["f16", "q8_0", "q4_0", "fp8", "int8", "int8k"];
+const POLYSTRATA_KVMEM_KV_TYPES = ["f16", "q8_0", "fp8", "int8", "int8k"];
+const POLYSTRATA_KVMEM_REASONING_EFFORTS = ["auto", "minimal", "low", "medium", "high", "xhigh", "max"];
 const NINFER_CUDA_POLICIES = ["default", "mixed", "strict"];
 const NINFER_REASONING_EFFORTS = ["high", "xhigh", "medium", "low", "minimal", "none"];
+const BASALT_KV_TYPES = ["int8", "fp16", "fp8", "k8v5", "k8v4", "q4_0", "nvfp4"];
+const BASALT_REASONING_EFFORTS = ["auto", "none", "low", "medium", "high", "xhigh", "max"];
 
 type ToggleBoxProps = {
   checked: boolean;
@@ -159,11 +163,20 @@ export default function ProfileEditor({
   const activeEngine = engines.find((e) => e.id === activeEngineId) || engines[0];
   const targetEngine = selectedEngine || activeEngine;
 
-  const engineType = targetEngine?.engineType || detectEngineType(targetEngine?.path) || (model?.path?.toLowerCase().endsWith(".ninfer") ? "ninfer" : "llamacpp");
-  const isPolystrataKvmem = engineType === "polystrata_kvmem";
-  const isPolystrata = engineType === "polystrata" || isPolystrataKvmem;
-  const isNinfer = !isPolystrata && (engineType === "ninfer" || engineType === "ninfer_kvmem" || Boolean(model?.path?.toLowerCase().endsWith(".ninfer")));
-  const isNinferKvmem = !isPolystrata && (engineType === "ninfer_kvmem" || (isNinfer && Boolean(targetEngine?.path?.toLowerCase().includes("kvmem"))));
+  const engineType =
+    targetEngine?.engineType ||
+    detectEngineType(targetEngine?.path) ||
+    (model?.path?.toLowerCase().endsWith(".basalt")
+      ? "basalt"
+      : model?.path?.toLowerCase().endsWith(".ninfer")
+        ? "ninfer"
+        : "llamacpp");
+  const isBasalt = engineType === "basalt" || Boolean(model?.path?.toLowerCase().endsWith(".basalt"));
+  const isPolystrataKvmem = !isBasalt && engineType === "polystrata_kvmem";
+  const isPolyHip = isPolystrataKvmem && String(targetEngine?.backend ?? "").toLowerCase() === "hip";
+  const isPolystrata = !isBasalt && (engineType === "polystrata" || isPolystrataKvmem);
+  const isNinfer = !isBasalt && !isPolystrata && (engineType === "ninfer" || engineType === "ninfer_kvmem" || Boolean(model?.path?.toLowerCase().endsWith(".ninfer")));
+  const isNinferKvmem = !isBasalt && !isPolystrata && (engineType === "ninfer_kvmem" || (isNinfer && Boolean(targetEngine?.path?.toLowerCase().includes("kvmem"))));
 
   const activeEngineName = activeEngine?.name;
 
@@ -201,15 +214,6 @@ export default function ProfileEditor({
         mtpDraftPath: cur.mtpDraftPath ?? "",
         specDraftNMax: cur.specDraftNMax && cur.specDraftNMax > 0 ? cur.specDraftNMax : 3,
       }));
-    }
-  };
-
-  const attachExpertProfile = async () => {
-    try {
-      const files = await pickFiles(["txt"]);
-      if (files[0]?.path) update("expertProfilePath", files[0].path);
-    } catch {
-      // 用户取消选择
     }
   };
 
@@ -274,7 +278,25 @@ export default function ProfileEditor({
       const picked = await pickFiles(["gguf"]);
       const file = picked[0];
       if (!file) return;
-      update("mmprojPath", file.path);
+      if (isPolystrataKvmem) {
+        setDraft((cur) => {
+          const hasPlacement = Boolean(cur.visionResidency || cur.noMmprojOffload || cur.visionCpu);
+          const defaultResidency = isPolyHip ? "cpu" : "overlay";
+          return {
+            ...cur,
+            mmprojPath: file.path,
+            ...(hasPlacement
+              ? {}
+              : {
+                visionResidency: defaultResidency,
+                noMmprojOffload: defaultResidency === "cpu",
+                visionCpu: defaultResidency === "cpu",
+              }),
+          };
+        });
+      } else {
+        update("mmprojPath", file.path);
+      }
     } catch (error) {
       setVisionError(t("mmproj.failed", { error: error instanceof Error ? error.message : String(error) }));
     }
@@ -297,14 +319,14 @@ export default function ProfileEditor({
       <section className="profile-editor">
         <header>
           <div className="profile-header-title-group">
-            <div className={cn("editor-icon", isNinfer ? "ninfer" : "gguf")}>
+            <div className={cn("editor-icon", isBasalt ? "basalt" : isNinfer ? "ninfer" : "gguf")}>
               <SlidersHorizontal size={19} />
             </div>
             <div className="profile-header-title-text">
               <div className="profile-header-tag-line">
                 <span>RUNTIME PROFILE</span>
-                <span className={cn("hf-format-pill", isNinfer ? "ninfer" : "gguf")}>
-                  {isNinfer ? "NINFER" : "GGUF"}
+                <span className={cn("hf-format-pill", isBasalt ? "basalt" : isNinfer ? "ninfer" : "gguf")}>
+                  {isBasalt ? "BASALT" : isNinfer ? "NINFER" : "GGUF"}
                 </span>
               </div>
               <h2 title={`${t("editorTitle")}${model ? ` · ${fileName(model.path)}` : ""}`}>
@@ -358,7 +380,7 @@ export default function ProfileEditor({
                 <input value={draft.description} onChange={(e) => update("description", e.target.value)} />
               </Field>
               <Field
-                label={isNinfer ? (t("ed.runtimeEngineLabel") || "推理引擎") : t("llama.presetEngineLabel")}
+                label={(isNinfer || isBasalt) ? (t("ed.runtimeEngineLabel") || "推理引擎") : t("llama.presetEngineLabel")}
                 hint={t("f.engineHint")}
                 colSpan={2}
               >
@@ -438,10 +460,30 @@ export default function ProfileEditor({
               <span>02</span>
               <div>
                 <h3>{t("ed.s2Title")}</h3>
-                <p>{isNinfer ? t("ed.s2DescNinfer") : t("ed.s2Desc")}</p>
+                <p>{isBasalt ? t("ed.s2DescBasalt") : isNinfer ? t("ed.s2DescNinfer") : t("ed.s2Desc")}</p>
               </div>
             </div>
-            {isPolystrata ? (
+            {isBasalt ? (
+              <div className="form-grid four">
+                <Field label={t("f.contextLength")} hint="--max-context">
+                  <input type="number" min="1024" step="1024" value={draft.contextSize} onChange={number("contextSize")} />
+                </Field>
+                <Field label={t("f.basaltMaxRunning")} hint="--max-running">
+                  <input type="number" min="1" max="64" step="1" value={draft.parallel} onChange={number("parallel")} />
+                </Field>
+                <Field label={t("f.deviceIndex")} hint="--gpu">
+                  <input type="number" min="0" step="1" value={draft.deviceIndex ?? 0} onChange={number("deviceIndex")} />
+                </Field>
+                <Field label={t("f.basaltFitMaxTokens")} hint="--fit-max-tokens">
+                  <ToggleBox
+                    checked={draft.basaltFitMaxTokens ?? true}
+                    onChange={(next) => update("basaltFitMaxTokens", next)}
+                    activeLabel={t("f.toggleEnabled")}
+                    inactiveLabel={t("f.toggleDisabled")}
+                  />
+                </Field>
+              </div>
+            ) : isPolystrata ? (
               <div className="form-grid three">
                 <Field label={t("f.contextLength")} hint={isPolystrataKvmem ? "--context" : "--max-context"}>
                   <input type="number" min="512" step="512" value={draft.contextSize} onChange={number("contextSize")} />
@@ -456,15 +498,21 @@ export default function ProfileEditor({
                   <input type="number" min="0" step="1" value={draft.deviceIndex ?? 0} onChange={number("deviceIndex")} />
                 </Field>
                 {isPolystrataKvmem ? (
-                  <Field label={t("f.defaultMaxTokens")} hint="--max-tokens">
-                    <input
-                      type="number"
-                      min="128"
-                      step="256"
-                      value={draft.defaultMaxTokens && draft.defaultMaxTokens > 0 ? draft.defaultMaxTokens : 4096}
-                      onChange={number("defaultMaxTokens")}
-                    />
-                  </Field>
+                  <>
+                    <Field label={t("f.defaultMaxTokens")} hint="--max-tokens">
+                      <input
+                        type="number"
+                        min="0"
+                        step="256"
+                        value={typeof draft.defaultMaxTokens === "number" && draft.defaultMaxTokens >= 0 ? draft.defaultMaxTokens : 0}
+                        placeholder="0"
+                        onChange={number("defaultMaxTokens")}
+                      />
+                    </Field>
+                    <Field label={t("f.cpuThreads")} hint="--threads">
+                      <input type="number" min="1" value={draft.threads} onChange={number("threads")} />
+                    </Field>
+                  </>
                 ) : (
                   <Field label={t("f.cpuThreads")} hint="--threads">
                     <input type="number" min="1" value={draft.threads} onChange={number("threads")} />
@@ -540,20 +588,93 @@ export default function ProfileEditor({
               <span>03</span>
               <div>
                 <h3>{t("ed.s3Title")}</h3>
-                <p>{isNinfer ? t("ed.s3DescNinfer") : t("ed.s3Desc")}</p>
+                <p>{isBasalt ? t("ed.s3DescBasalt") : isNinfer ? t("ed.s3DescNinfer") : t("ed.s3Desc")}</p>
               </div>
             </div>
-            {isPolystrata ? (
-              <div className="section-grid-stack">
-                <div className="form-grid three">
-                  <Field label={t("f.kvDtype")} hint={isPolystrataKvmem ? "--kv-type" : "--kv"}>
+            {isBasalt ? (
+              <div className="form-grid three">
+                <Field label={t("f.kvDtype")} hint="--kv">
+                  {(() => {
+                    const currentKv = (draft.kvDtype || "int8").toLowerCase();
+                    const normalized = BASALT_KV_TYPES.includes(currentKv) ? currentKv : "int8";
+                    return (
+                      <select value={normalized} onChange={select("kvDtype")}>
+                        {BASALT_KV_TYPES.map((v) => (
+                          <option key={v} value={v}>
+                            {v}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  })()}
+                </Field>
+                <Field label={t("f.vramReserveMib")} hint="--vram-reserve-mib">
+                  <input
+                    type="number"
+                    min="256"
+                    max="8192"
+                    step="64"
+                    value={draft.vramReserveMib ?? 900}
+                    onChange={number("vramReserveMib")}
+                  />
+                </Field>
+                <Field label={t("f.basaltKvResident")} hint="--kv-resident (0 = 弹性)">
+                  <input
+                    type="number"
+                    min="0"
+                    step="4096"
+                    value={draft.basaltKvResident ?? 0}
+                    placeholder="49152"
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") { update("basaltKvResident", undefined); return; }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) update("basaltKvResident", Math.max(0, Math.trunc(num)));
+                    }}
+                  />
+                </Field>
+                <Field label={t("f.basaltResidentExperts")} hint="--resident-experts">
+                  <ToggleBox
+                    checked={draft.basaltResidentExperts ?? true}
+                    onChange={(next) => update("basaltResidentExperts", next)}
+                    activeLabel={t("f.toggleEnabled")}
+                    inactiveLabel={t("f.toggleDisabled")}
+                  />
+                </Field>
+                <Field label={t("f.basaltPleRowCache")} hint="--ple-row-cache">
+                  <input
+                    type="number"
+                    min="0"
+                    step="1048576"
+                    value={draft.basaltPleRowCache ?? 4194304}
+                    placeholder="4194304"
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") { update("basaltPleRowCache", undefined); return; }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) update("basaltPleRowCache", Math.max(0, Math.trunc(num)));
+                    }}
+                  />
+                </Field>
+                <Field label={t("f.basaltExpertProfileSave")} hint="--expert-profile-save">
+                  <input
+                    type="text"
+                    value={draft.expertProfilePath ?? ""}
+                    placeholder={t("filePicker.expertProfilePlaceholder")}
+                    onChange={(e) => update("expertProfilePath", e.target.value || undefined)}
+                  />
+                </Field>
+              </div>
+            ) : isPolystrata ? (
+              isPolystrataKvmem ? (
+                <div className="form-grid four">
+                  <Field label={t("f.kvDtype")} hint="--kv-type">
                     {(() => {
-                      const defaultKv = isPolystrataKvmem ? "f16" : "q8_0";
-                      const currentKv = (draft.kvDtype || defaultKv).toLowerCase();
-                      const normalized = POLYSTRATA_KV_TYPES.includes(currentKv) ? currentKv : defaultKv;
+                      const currentKv = (draft.kvDtype || "q8_0").toLowerCase();
+                      const normalized = POLYSTRATA_KVMEM_KV_TYPES.includes(currentKv) ? currentKv : "q8_0";
                       return (
                         <select value={normalized} onChange={select("kvDtype")}>
-                          {POLYSTRATA_KV_TYPES.map((v) => (
+                          {POLYSTRATA_KVMEM_KV_TYPES.map((v) => (
                             <option key={v} value={v}>
                               {v}
                             </option>
@@ -565,30 +686,149 @@ export default function ProfileEditor({
                   <Field label={t("f.vramReserveMib")} hint="--vram-reserve-mib">
                     <input
                       type="number"
-                      min="0"
+                      min="256"
                       step="64"
-                      value={draft.vramReserveMib ?? (isPolystrataKvmem ? 256 : 768)}
+                      value={draft.vramReserveMib ?? 256}
                       onChange={number("vramReserveMib")}
                     />
                   </Field>
-                  {isPolystrataKvmem ? (
-                    <>
-                      <Field label={t("f.kvmemBudget")} hint="--budget">
-                        <input type="number" min="1024" step="1024" value={draft.kvmemBudget ?? 16384} onChange={number("kvmemBudget")} />
+                  <Field label={t("f.kvmemBudget")} hint="--budget">
+                    <input type="number" min="1024" step="1024" value={draft.kvmemBudget ?? 16384} onChange={number("kvmemBudget")} />
+                  </Field>
+                  <Field label={t("f.kvmemGenReserve")} hint="--reserve">
+                    <input type="number" min="256" step="256" value={draft.kvmemGenReserve ?? 2048} onChange={number("kvmemGenReserve")} />
+                  </Field>
+                  <Field label={t("f.kvmemSinkTokens")} hint="--sink" tooltip={t("f.kvmemSinkTokensTooltip")}>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1024"
+                      value={draft.kvmemSinkTokens && draft.kvmemSinkTokens > 0 ? draft.kvmemSinkTokens : ""}
+                      placeholder="auto"
+                      onChange={(e) => {
+                        const val = e.target.value.trim();
+                        if (val === "") { update("kvmemSinkTokens", undefined); return; }
+                        const num = Number(val);
+                        if (Number.isFinite(num)) update("kvmemSinkTokens", num > 0 ? Math.trunc(num) : undefined);
+                      }}
+                    />
+                  </Field>
+                  <Field label={t("f.kvmemHostMib")} hint="--host-mib">
+                    <input type="number" min="1024" step="1024" value={draft.kvmemHostMib ?? 12288} onChange={number("kvmemHostMib")} />
+                  </Field>
+                  <Field label={t("f.kvmemSessions")} hint="--retained-sessions">
+                    <input type="number" min="1" max="16" step="1" value={draft.kvmemSessions ?? 2} onChange={number("kvmemSessions")} />
+                  </Field>
+                  <Field label={t("f.ramExpertsMib")} hint="--ram-experts-mib" tooltip={t("f.ramExpertsMibTooltip")}>
+                    <input
+                      type="number"
+                      min="-2"
+                      step="1"
+                      value={draft.ramExpertsMib ?? -1}
+                      onChange={number("ramExpertsMib")}
+                    />
+                  </Field>
+                  <Field label={t("f.polyCacheBias")} hint="--cache-bias" tooltip={t("f.polyCacheBiasTooltip")}>
+                    <input
+                      type="number"
+                      min="0"
+                      max="5"
+                      step="0.1"
+                      value={draft.polyCacheBias ?? 0}
+                      onChange={number("polyCacheBias")}
+                    />
+                  </Field>
+                  <Field label={t("f.polyTailSkip")} hint="--tail-skip" tooltip={t("f.polyTailSkipTooltip")}>
+                    <input
+                      type="number"
+                      min="0"
+                      max="16"
+                      step="1"
+                      value={draft.polyTailSkip ?? 0}
+                      onChange={number("polyTailSkip")}
+                    />
+                  </Field>
+                  <Field label={t("f.polyDeferRank")} hint="--defer-rank" tooltip={t("f.polyDeferRankTooltip")}>
+                    <input
+                      type="number"
+                      min="-1"
+                      max="16"
+                      step="1"
+                      value={draft.polyDeferRank ?? -1}
+                      onChange={number("polyDeferRank")}
+                    />
+                  </Field>
+                </div>
+              ) : (
+                (() => {
+                  const kvOffload = draft.polyKvOffload ?? "off";
+                  const currentKv = (draft.kvDtype || "q8_0").toLowerCase();
+                  const normalizedKv = POLYSTRATA_KV_TYPES.includes(currentKv) ? currentKv : "q8_0";
+                  return (
+                    <div className="form-grid four">
+                      <Field label={t("f.kvDtype")} hint={kvOffload === "basinkv" ? "BasinKV 托管" : "--kv"}>
+                        <select
+                          disabled={kvOffload === "basinkv"}
+                          value={normalizedKv}
+                          onChange={select("kvDtype")}
+                        >
+                          {POLYSTRATA_KV_TYPES.map((v) => (
+                            <option key={v} value={v}>
+                              {v}
+                            </option>
+                          ))}
+                        </select>
                       </Field>
-                      <Field label={t("f.kvmemGenReserve")} hint="--reserve">
-                        <input type="number" min="256" step="256" value={draft.kvmemGenReserve ?? 2048} onChange={number("kvmemGenReserve")} />
+                      <Field label={t("f.vramReserveMib")} hint="--vram-reserve-mib">
+                        <input
+                          type="number"
+                          min="0"
+                          step="64"
+                          value={draft.vramReserveMib ?? 768}
+                          onChange={number("vramReserveMib")}
+                        />
                       </Field>
-                      <Field label={t("f.kvmemHostMib")} hint="--host-mib">
-                        <input type="number" min="1024" step="1024" value={draft.kvmemHostMib ?? 16384} onChange={number("kvmemHostMib")} />
+                      <Field
+                        label={t("f.polyKvOffload")}
+                        hint="--kv-resident / --basinkv"
+                        colSpan={kvOffload === "off" ? 2 : 1}
+                      >
+                        <select
+                          value={kvOffload}
+                          onChange={(e) => {
+                            const next = e.target.value as "off" | "resident" | "basinkv";
+                            setDraft((cur) => ({
+                              ...cur,
+                              polyKvOffload: next,
+                              polyKvResident:
+                                next === "basinkv"
+                                  ? 2048
+                                  : next === "resident"
+                                    ? 16384
+                                    : undefined,
+                            }));
+                          }}
+                        >
+                          <option value="off">{t("f.polyKvOffloadOff")}</option>
+                          <option value="resident">{t("f.polyKvOffloadResident")}</option>
+                          <option value="basinkv">{t("f.polyKvOffloadBasinkv")}</option>
+                        </select>
                       </Field>
-                      <Field label={t("f.kvmemSessions")} hint="--retained-sessions">
-                        <input type="number" min="1" max="16" step="1" value={draft.kvmemSessions ?? 4} onChange={number("kvmemSessions")} />
-                      </Field>
-                    </>
-                  ) : (
-                    <>
-                      <Field label={t("f.ramExpertsMib")} hint="--ram-experts-mib (-1 关 / -2 自动)">
+                      {kvOffload !== "off" && (
+                        <Field
+                          label={kvOffload === "basinkv" ? t("f.polyBasinkvResidentTokens") : t("f.polyKvResidentTokens")}
+                          hint={kvOffload === "basinkv" ? "--basinkv-resident" : "--kv-resident"}
+                        >
+                          <input
+                            type="number"
+                            min="256"
+                            step={kvOffload === "basinkv" ? "256" : "1024"}
+                            value={draft.polyKvResident ?? (kvOffload === "basinkv" ? 2048 : 16384)}
+                            onChange={number("polyKvResident")}
+                          />
+                        </Field>
+                      )}
+                      <Field label={t("f.ramExpertsMib")} hint="--ram-experts-mib" tooltip={t("f.ramExpertsMibTooltip")}>
                         <input
                           type="number"
                           min="-2"
@@ -597,7 +837,7 @@ export default function ProfileEditor({
                           onChange={number("ramExpertsMib")}
                         />
                       </Field>
-                      <Field label={t("f.polyCacheBias")} hint="--cache-bias (0 关)">
+                      <Field label={t("f.polyCacheBias")} hint="--cache-bias" tooltip={t("f.polyCacheBiasTooltip")}>
                         <input
                           type="number"
                           min="0"
@@ -607,7 +847,7 @@ export default function ProfileEditor({
                           onChange={number("polyCacheBias")}
                         />
                       </Field>
-                      <Field label={t("f.polyTailSkip")} hint="--tail-skip (0 关)">
+                      <Field label={t("f.polyTailSkip")} hint="--tail-skip" tooltip={t("f.polyTailSkipTooltip")}>
                         <input
                           type="number"
                           min="0"
@@ -617,7 +857,7 @@ export default function ProfileEditor({
                           onChange={number("polyTailSkip")}
                         />
                       </Field>
-                      <Field label={t("f.polyDeferRank")} hint="--defer-rank (-1 关)">
+                      <Field label={t("f.polyDeferRank")} hint="--defer-rank" tooltip={t("f.polyDeferRankTooltip")}>
                         <input
                           type="number"
                           min="-1"
@@ -627,25 +867,10 @@ export default function ProfileEditor({
                           onChange={number("polyDeferRank")}
                         />
                       </Field>
-                    </>
-                  )}
-                </div>
-                {!isPolystrataKvmem && (
-                  <div className="form-grid">
-                    <Field label={t("f.expertProfilePath")} hint="--expert-profile">
-                      <PickerGroup
-                        value={draft.expertProfilePath ?? ""}
-                        placeholder={t("filePicker.expertProfilePlaceholder")}
-                        browseLabel={t("browse")}
-                        replaceLabel={t("filePicker.replace")}
-                        clearLabel={t("filePicker.clear")}
-                        onPick={attachExpertProfile}
-                        onClear={() => update("expertProfilePath", undefined)}
-                      />
-                    </Field>
-                  </div>
-                )}
-              </div>
+                    </div>
+                  );
+                })()
+              )
             ) : isNinfer ? (
               <div className="form-grid three">
                 <Field label={t("f.kvDtype")} hint="--kv-dtype" tooltip={t("f.kvDtypeTooltip")}>
@@ -759,7 +984,42 @@ export default function ProfileEditor({
           </div>
           <div className="form-section">
             <div className="form-section-title"><span>04</span><div><h3>{t("ed.s4Title")}</h3><p>{isPolystrata ? t("ed.s4DescPolystrata") : t("ed.s4Desc")}</p></div></div>
-            {isNinfer ? (
+            {isBasalt ? (
+              <div className="form-grid two">
+                <Field label={t("f.reasoningEffort")} hint="reasoning-effort">
+                  <select
+                    value={BASALT_REASONING_EFFORTS.includes((draft.reasoningEffort || "auto").toLowerCase()) ? (draft.reasoningEffort || "auto").toLowerCase() : "auto"}
+                    onChange={select("reasoningEffort")}
+                  >
+                    {BASALT_REASONING_EFFORTS.map((value) => (
+                      <option key={value} value={value}>
+                        {value}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={t("f.reasoningBudget")} hint="reasoning-budget-tokens">
+                  <input
+                    type="number"
+                    min="0"
+                    step="256"
+                    value={typeof draft.reasoningBudget === "number" && draft.reasoningBudget > 0 ? draft.reasoningBudget : ""}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") {
+                        update("reasoningBudget", undefined);
+                        return;
+                      }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) {
+                        update("reasoningBudget", Math.max(0, Math.trunc(num)));
+                      }
+                    }}
+                    placeholder={t("f.reasoningBudgetPlaceholder")}
+                  />
+                </Field>
+              </div>
+            ) : isNinfer ? (
               <div className="form-grid three">
                 <Field label={t("f.reasoningEffort")} hint="--default-reasoning-effort">
                   <select value={draft.reasoningEffort || "high"} onChange={select("reasoningEffort")}>
@@ -782,6 +1042,61 @@ export default function ProfileEditor({
                 <Field label={t("f.preserveThinking")} hint="--preserve-thinking" tooltip={t("f.preserveThinkingTooltip")}>
                   <ToggleBox
                     checked={draft.preserveThinking ?? true}
+                    onChange={(next) => update("preserveThinking", next)}
+                    activeLabel={t("f.toggleEnabled")}
+                    inactiveLabel={t("f.toggleDisabled")}
+                  />
+                </Field>
+              </div>
+            ) : isPolystrataKvmem ? (
+              <div className="form-grid two">
+                <Field label={t("f.reasoningMode")} hint="--thinking-mode">
+                  <select value={draft.reasoning === "none" ? "off" : draft.reasoning || "auto"} onChange={select("reasoning")}>
+                    {REASONING_MODES.map((value) => (
+                      <option key={value} value={value}>
+                        {value}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={t("f.reasoningEffort")} hint="--reasoning-effort">
+                  <select
+                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
+                    value={POLYSTRATA_KVMEM_REASONING_EFFORTS.includes((draft.reasoningEffort || "auto").toLowerCase()) ? (draft.reasoningEffort || "auto").toLowerCase() : "auto"}
+                    onChange={select("reasoningEffort")}
+                  >
+                    {POLYSTRATA_KVMEM_REASONING_EFFORTS.map((value) => (
+                      <option key={value} value={value}>
+                        {value}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={t("f.reasoningBudget")} hint="--thinking-budget">
+                  <input
+                    type="number"
+                    min="0"
+                    step="256"
+                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
+                    value={typeof draft.reasoningBudget === "number" && draft.reasoningBudget >= 0 ? draft.reasoningBudget : ""}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "" || val === "-") {
+                        update("reasoningBudget", undefined);
+                        return;
+                      }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) {
+                        update("reasoningBudget", Math.max(0, Math.trunc(num)));
+                      }
+                    }}
+                    placeholder={t("f.reasoningBudgetPlaceholder")}
+                  />
+                </Field>
+                <Field label={t("f.preserveThinking")} hint="--preserve-thinking" tooltip={t("f.preserveThinkingTooltip")}>
+                  <ToggleBox
+                    checked={draft.preserveThinking ?? true}
+                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
                     onChange={(next) => update("preserveThinking", next)}
                     activeLabel={t("f.toggleEnabled")}
                     inactiveLabel={t("f.toggleDisabled")}
@@ -839,7 +1154,7 @@ export default function ProfileEditor({
           <div className="form-section">
             <div className="form-section-title"><span>05</span><div><h3>{t("ed.s5Title")}</h3><p>{t("ed.s5Desc")}</p></div></div>
             <div className="form-grid profile-sampling-grid">
-              <Field label="Temperature" hint={isNinfer ? "--temperature" : "--temp"}>
+              <Field label="Temperature" hint={(isNinfer || isBasalt) ? "--temperature" : "--temp"}>
                 <input type="number" min="0" max="2" step="0.05" value={draft.temperature} onChange={number("temperature")} />
               </Field>
               <Field label="Top-P" hint="--top-p">
@@ -922,11 +1237,24 @@ export default function ProfileEditor({
             <div className="form-section-title">
               <span>06</span>
               <div>
-                <h3>{isNinfer ? t("ed.s6TitleNinfer") : t("ed.s6Title")}</h3>
-                <p>{isNinfer ? t("ed.s6DescNinfer") : t("ed.s6Desc")}</p>
+                <h3>{(isNinfer || isBasalt) ? t("ed.s6TitleNinfer") : t("ed.s6Title")}</h3>
+                <p>{isBasalt ? t("ed.s6DescBasalt") : isNinfer ? t("ed.s6DescNinfer") : isPolystrataKvmem ? t("ed.s6DescPolystrataKvmem") : t("ed.s6Desc")}</p>
               </div>
             </div>
-            {isNinfer ? (
+            {isBasalt ? (
+              <div className="form-grid">
+                <Field label={t("f.basaltVision")} hint="--vision">
+                  <select
+                    value={draft.basaltVision ?? "dynamic"}
+                    onChange={(e) => update("basaltVision", e.target.value as "dynamic" | "off" | "cpu")}
+                  >
+                    <option value="dynamic">{t("f.basaltVisionDynamic")}</option>
+                    <option value="off">{t("f.basaltVisionOff")}</option>
+                    <option value="cpu">{t("f.basaltVisionCpu")}</option>
+                  </select>
+                </Field>
+              </div>
+            ) : isNinfer ? (
               <div className="form-grid three">
                 {/* 第 1 行：启用图片与视频输入、快捷开启 CPU 视觉、视觉组件放置位置 */}
                 <Field label={t("f.vision")} hint="--vision" tooltip={t("f.visionTooltip")}>
@@ -1003,6 +1331,81 @@ export default function ProfileEditor({
                   />
                 </Field>
               </div>
+            ) : isPolystrataKvmem ? (
+              <div className="section-grid-stack">
+                <div className="form-grid">
+                  <Field label={t("f.visionModel")} hint="--mmproj">
+                    <PickerGroup
+                      value={draft.mmprojPath ?? ""}
+                      placeholder={t("mmproj.placeholder")}
+                      browseLabel={t("browse")}
+                      replaceLabel={t("filePicker.replace")}
+                      clearLabel={t("filePicker.clear")}
+                      onPick={attachMmproj}
+                      onClear={() => {
+                        setDraft((cur) => ({
+                          ...cur,
+                          mmprojPath: undefined,
+                          noMmprojOffload: false,
+                          visionCpu: false,
+                          visionResidency: undefined,
+                        }));
+                        setVisionError(null);
+                      }}
+                    />
+                    {visionError && <p className="import-error">{visionError}</p>}
+                  </Field>
+                </div>
+                <div className="form-grid two">
+                  <Field label={t("f.visionResidency")} hint="--vision-device / --vision-elastic" tooltip={t("f.polyVisionResidencyTooltip")}>
+                    {(() => {
+                      const rawPlacement = (draft.noMmprojOffload || draft.visionCpu || draft.visionResidency === "cpu")
+                        ? "cpu"
+                        : draft.visionResidency === "overlay"
+                          ? (isPolyHip ? "cpu" : "overlay")
+                          : "resident";
+                      return (
+                        <select
+                          disabled={!draft.mmprojPath?.trim()}
+                          value={rawPlacement}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraft((cur) => ({
+                              ...cur,
+                              visionResidency: val,
+                              noMmprojOffload: val === "cpu",
+                              visionCpu: val === "cpu",
+                            }));
+                          }}
+                        >
+                          <option value="overlay" disabled={isPolyHip}>
+                            {isPolyHip ? t("f.polyVisionResidencyOverlayHip") : t("f.polyVisionResidencyOverlay")}
+                          </option>
+                          <option value="resident">{t("f.visionResidencyResident")}</option>
+                          <option value="cpu">{t("f.visionResidencyCpu")}</option>
+                        </select>
+                      );
+                    })()}
+                  </Field>
+                  <Field label={t("f.visionMaxMerged")} hint="--vision-tokens" tooltip={t("f.polyVisionTokensTooltip")}>
+                    <input
+                      type="number"
+                      min="64"
+                      max="16384"
+                      step="64"
+                      disabled={!draft.mmprojPath?.trim()}
+                      value={draft.visionMaxMerged ?? ""}
+                      placeholder="1024"
+                      onChange={(e) => {
+                        const val = e.target.value.trim();
+                        if (val === "") { update("visionMaxMerged", undefined); return; }
+                        const num = Number(val);
+                        if (Number.isFinite(num)) update("visionMaxMerged", Math.min(16384, Math.max(1, Math.trunc(num))));
+                      }}
+                    />
+                  </Field>
+                </div>
+              </div>
             ) : (
               <div className="form-grid">
                 <Field label={t("f.visionModel")} hint="--mmproj">
@@ -1039,10 +1442,41 @@ export default function ProfileEditor({
               <span>07</span>
               <div>
                 <h3>{t("ed.s8Title")}</h3>
-                <p>{isNinfer ? t("ed.s8DescNinfer") : t("ed.s8Desc")}</p>
+                <p>{isBasalt ? t("ed.s8DescBasalt") : isNinfer ? t("ed.s8DescNinfer") : t("ed.s8Desc")}</p>
               </div>
             </div>
-            {isPolystrata ? (
+            {isBasalt ? (
+              <div className="form-grid two">
+                <Field label={t("f.basaltDrafter")} hint="--drafter">
+                  <select
+                    value={draft.basaltDrafter ?? "auto"}
+                    onChange={(e) => update("basaltDrafter", e.target.value as "auto" | "dflash2" | "mtp" | "off")}
+                  >
+                    <option value="auto">{t("f.basaltDrafterAuto")}</option>
+                    <option value="dflash2">DFlash 2 (dflash2)</option>
+                    <option value="mtp">MTP (mtp)</option>
+                    <option value="off">{t("f.basaltDrafterOff")}</option>
+                  </select>
+                </Field>
+                <Field label={t("f.basaltSpec")} hint="--spec">
+                  <input
+                    type="number"
+                    min="0"
+                    max="64"
+                    step="1"
+                    disabled={(draft.basaltDrafter ?? "auto") === "off"}
+                    value={draft.basaltSpec ?? ""}
+                    placeholder="auto"
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") { update("basaltSpec", undefined); return; }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) update("basaltSpec", Math.min(64, Math.max(0, Math.trunc(num))));
+                    }}
+                  />
+                </Field>
+              </div>
+            ) : isPolystrata ? (
               <div className="section-grid-stack">
                 {(() => {
                   const polySpec: "none" | "mtp" | "draft" =
@@ -1297,21 +1731,79 @@ export default function ProfileEditor({
                     mtpDraftPath: draft.mtpDraftPath?.trim() || undefined,
                     reasoningBudget: sanitizedBudget,
                     noMmprojOffload: Boolean(draft.noMmprojOffload),
-                    ...(isPolystrata
+                    ...(isBasalt
                       ? {
-                        kvDtype: POLYSTRATA_KV_TYPES.includes((draft.kvDtype || "").toLowerCase()) ? (draft.kvDtype || (isPolystrataKvmem ? "f16" : "q8_0")).toLowerCase() : (isPolystrataKvmem ? "f16" : "q8_0"),
+                        kvDtype: BASALT_KV_TYPES.includes((draft.kvDtype || "").toLowerCase())
+                          ? (draft.kvDtype || "int8").toLowerCase()
+                          : "int8",
+                        cacheTypeK: BASALT_KV_TYPES.includes((draft.kvDtype || "").toLowerCase())
+                          ? (draft.kvDtype || "int8").toLowerCase()
+                          : "int8",
+                        cacheTypeV: BASALT_KV_TYPES.includes((draft.kvDtype || "").toLowerCase())
+                          ? (draft.kvDtype || "int8").toLowerCase()
+                          : "int8",
+                        parallel: Math.min(64, Math.max(1, Math.trunc(draft.parallel || 1))),
+                        deviceIndex: draft.deviceIndex ?? 0,
+                        vramReserveMib:
+                          typeof draft.vramReserveMib === "number" && Number.isFinite(draft.vramReserveMib)
+                            ? Math.min(8192, Math.max(256, Math.trunc(draft.vramReserveMib)))
+                            : 900,
+                        basaltKvResident:
+                          typeof draft.basaltKvResident === "number" && Number.isFinite(draft.basaltKvResident) && draft.basaltKvResident >= 20480
+                            ? Math.trunc(draft.basaltKvResident)
+                            : undefined,
+                        basaltFitMaxTokens: draft.basaltFitMaxTokens ?? true,
+                        basaltResidentExperts: draft.basaltResidentExperts ?? true,
+                        basaltDrafter: draft.basaltDrafter ?? "auto",
+                        basaltSpec:
+                          (draft.basaltDrafter ?? "auto") === "off"
+                            ? undefined
+                            : typeof draft.basaltSpec === "number" && Number.isFinite(draft.basaltSpec) && draft.basaltSpec > 0
+                              ? Math.min(64, Math.trunc(draft.basaltSpec))
+                              : undefined,
+                        basaltVision: draft.basaltVision ?? "dynamic",
+                        basaltPleRowCache:
+                          typeof draft.basaltPleRowCache === "number" && Number.isFinite(draft.basaltPleRowCache)
+                            ? Math.max(0, Math.trunc(draft.basaltPleRowCache))
+                            : 4194304,
+                        expertProfilePath: draft.expertProfilePath?.trim() || undefined,
+                        reasoningEffort: BASALT_REASONING_EFFORTS.includes((draft.reasoningEffort || "auto").toLowerCase())
+                          ? (draft.reasoningEffort || "auto").toLowerCase()
+                          : "auto",
+                        reasoningBudget:
+                          typeof draft.reasoningBudget === "number" && Number.isFinite(draft.reasoningBudget) && draft.reasoningBudget > 0
+                            ? Math.trunc(draft.reasoningBudget)
+                            : undefined,
+                      }
+                      : isPolystrata
+                      ? {
+                        kvDtype: (isPolystrataKvmem ? POLYSTRATA_KVMEM_KV_TYPES : POLYSTRATA_KV_TYPES).includes((draft.kvDtype || "").toLowerCase())
+                          ? (draft.kvDtype || "q8_0").toLowerCase()
+                          : "q8_0",
                         prefillChunk: draft.prefillChunk ?? 512,
                         deviceIndex: draft.deviceIndex ?? 0,
-                        vramReserveMib: typeof draft.vramReserveMib === "number" && Number.isFinite(draft.vramReserveMib) ? Math.max(0, Math.trunc(draft.vramReserveMib)) : (isPolystrataKvmem ? 256 : 768),
+                        vramReserveMib: typeof draft.vramReserveMib === "number" && Number.isFinite(draft.vramReserveMib)
+                          ? Math.max(isPolystrataKvmem ? 256 : 0, Math.trunc(draft.vramReserveMib))
+                          : (isPolystrataKvmem ? 256 : 768),
                         ramExpertsMib: typeof draft.ramExpertsMib === "number" && Number.isFinite(draft.ramExpertsMib) ? Math.max(-2, Math.trunc(draft.ramExpertsMib)) : -1,
                         expertProfilePath: draft.expertProfilePath?.trim() || undefined,
                         polyCacheBias: typeof draft.polyCacheBias === "number" && Number.isFinite(draft.polyCacheBias) ? Math.max(0, draft.polyCacheBias) : 0,
                         polyTailSkip: typeof draft.polyTailSkip === "number" && Number.isFinite(draft.polyTailSkip) ? Math.max(0, Math.trunc(draft.polyTailSkip)) : 0,
                         polyDeferRank: typeof draft.polyDeferRank === "number" && Number.isFinite(draft.polyDeferRank) ? Math.max(-1, Math.trunc(draft.polyDeferRank)) : -1,
+                        polyKvOffload: draft.polyKvOffload ?? "off",
+                        polyKvResident:
+                          (draft.polyKvOffload ?? "off") === "off"
+                            ? undefined
+                            : typeof draft.polyKvResident === "number" && Number.isFinite(draft.polyKvResident)
+                              ? Math.max(256, Math.trunc(draft.polyKvResident))
+                              : draft.polyKvOffload === "basinkv" ? 2048 : 16384,
                         kvmemBudget: draft.kvmemBudget ?? 16384,
                         kvmemGenReserve: draft.kvmemGenReserve ?? 2048,
-                        kvmemHostMib: draft.kvmemHostMib ?? 16384,
-                        kvmemSessions: Math.min(16, Math.max(1, Math.trunc(draft.kvmemSessions ?? 4))),
+                        kvmemSinkTokens: typeof draft.kvmemSinkTokens === "number" && Number.isFinite(draft.kvmemSinkTokens) && draft.kvmemSinkTokens > 0
+                          ? Math.trunc(draft.kvmemSinkTokens)
+                          : undefined,
+                        kvmemHostMib: draft.kvmemHostMib ?? 12288,
+                        kvmemSessions: Math.min(16, Math.max(1, Math.trunc(draft.kvmemSessions ?? 2))),
                         specType: specMode === "draft" || specMode === "dflash" ? "draft" : specMode === "mtp" ? "mtp" : "none",
                         specMtp: specMode !== "none",
                         mtp: specMode === "mtp",
@@ -1321,8 +1813,32 @@ export default function ProfileEditor({
                         ngramDraftTokens: isPolystrataKvmem
                           ? undefined
                           : Math.min(32, Math.max(0, Math.trunc(draft.ngramDraftTokens ?? 3))),
-                        defaultMaxTokens: draft.defaultMaxTokens && draft.defaultMaxTokens > 0 ? Math.trunc(draft.defaultMaxTokens) : 4096,
+                        defaultMaxTokens: isPolystrataKvmem
+                          ? (typeof draft.defaultMaxTokens === "number" && Number.isFinite(draft.defaultMaxTokens) && draft.defaultMaxTokens >= 0
+                            ? Math.trunc(draft.defaultMaxTokens)
+                            : 0)
+                          : (draft.defaultMaxTokens && draft.defaultMaxTokens > 0 ? Math.trunc(draft.defaultMaxTokens) : 4096),
                         preserveThinking: draft.preserveThinking ?? true,
+                        ...(isPolystrataKvmem
+                          ? (() => {
+                            const residency = !draft.mmprojPath?.trim()
+                              ? undefined
+                              : (draft.noMmprojOffload || draft.visionCpu || draft.visionResidency === "cpu")
+                                ? "cpu"
+                                : draft.visionResidency === "overlay"
+                                  ? (isPolyHip ? "cpu" : "overlay")
+                                  : "resident";
+                            return {
+                              visionResidency: residency,
+                              noMmprojOffload: residency === "cpu",
+                              visionCpu: residency === "cpu",
+                              visionMaxMerged:
+                                draft.mmprojPath?.trim() && typeof draft.visionMaxMerged === "number" && Number.isFinite(draft.visionMaxMerged) && draft.visionMaxMerged > 0
+                                  ? Math.min(16384, Math.trunc(draft.visionMaxMerged))
+                                  : undefined,
+                            };
+                          })()
+                          : {}),
                       }
                       : isNinfer
                       ? {

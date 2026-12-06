@@ -22,7 +22,7 @@ interface Props {
 async function walkEntry(entry: Record<string, any>, base: string): Promise<PickedFile[]> {
   if (entry.isFile) {
     const file = await new Promise<File | null>((resolve, reject) => entry.file(resolve, reject)).catch(() => null);
-    if (file && (file.name.toLowerCase().endsWith(".gguf") || file.name.toLowerCase().endsWith(".ninfer"))) return [{ path: `${base}${file.name}`, sizeBytes: file.size }];
+    if (file && (file.name.toLowerCase().endsWith(".gguf") || file.name.toLowerCase().endsWith(".ninfer") || file.name.toLowerCase().endsWith(".basalt"))) return [{ path: `${base}${file.name}`, sizeBytes: file.size }];
     return [];
   }
   if (!entry.isDirectory) return [];
@@ -94,7 +94,7 @@ export default function ImportModelModal({ existingPaths, onImport, onClose }: P
     setBusy(true);
     setError(null);
     try {
-      const items = await pickFiles(["gguf", "ninfer"]);
+      const items = await pickFiles(["gguf", "ninfer", "basalt"]);
       if (!items.length) return;
       merge(items);
     } catch (err) {
@@ -178,7 +178,7 @@ export default function ImportModelModal({ existingPaths, onImport, onClose }: P
       const files = transfers.files;
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
-        if (file.name.toLowerCase().endsWith(".gguf") || file.name.toLowerCase().endsWith(".ninfer")) items.push({ path: file.name, sizeBytes: file.size });
+        if (file.name.toLowerCase().endsWith(".gguf") || file.name.toLowerCase().endsWith(".ninfer") || file.name.toLowerCase().endsWith(".basalt")) items.push({ path: file.name, sizeBytes: file.size });
       }
     } else {
       for (const entry of entries) items.push(...(await walkEntry(entry, "")));

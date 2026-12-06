@@ -2,8 +2,11 @@ import React from "react";
 import { cn } from "../utils";
 import { useI18n } from "../i18n";
 
+export type ModelFormatKind = "gguf" | "ninfer" | "basalt";
+
 interface ModelFormatBadgeProps {
-  isNinfer: boolean;
+  isNinfer?: boolean;
+  format?: ModelFormatKind;
   compact?: boolean;
   children?: React.ReactNode;
   className?: string;
@@ -85,25 +88,73 @@ export function NinferTurboIcon({ size = 27, className }: { size?: number; class
 }
 
 /**
+ * 玄武岩六边形柱群矢量徽标 (代表 Basalt 原生 Blackwell 高速引擎)
+ */
+export function BasaltColumnIcon({ size = 27, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={cn("model-format-svg basalt-svg", className)}
+    >
+      <path
+        d="M12 2.8 L18.4 6.4 V13.8 L12 17.4 L5.6 13.8 V6.4 Z"
+        fill="currentColor"
+        fillOpacity="0.22"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M5.6 6.4 L12 10.0 L18.4 6.4 M12 10.0 V17.4"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+        strokeOpacity="0.6"
+      />
+      <path
+        d="M5.6 13.8 V17.6 L12 21.2 L18.4 17.6 V13.8"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+        strokeOpacity="0.85"
+      />
+    </svg>
+  );
+}
+
+/**
  * 模型格式专属徽标组件（纯图形图标框 + 外部格式胶囊配合使用）
  */
-export function ModelFormatBadge({ isNinfer, compact, children, className }: ModelFormatBadgeProps) {
+export function ModelFormatBadge({ isNinfer, format, compact, children, className }: ModelFormatBadgeProps) {
   const { t } = useI18n();
-  const title = isNinfer
-    ? (t("models.formatNinferTitle") || "NINFER 格式 (专有高性能推理引擎)")
-    : (t("models.formatGgufTitle") || "GGUF 格式 (llama.cpp 驱动)");
+  const resolved: ModelFormatKind = format ?? (isNinfer ? "ninfer" : "gguf");
+  const title = resolved === "basalt"
+    ? (t("models.formatBasaltTitle") || "BASALT 格式 (Blackwell 专属高速引擎)")
+    : resolved === "ninfer"
+      ? (t("models.formatNinferTitle") || "NINFER 格式 (专有高性能推理引擎)")
+      : (t("models.formatGgufTitle") || "GGUF 格式 (llama.cpp 驱动)");
 
   const iconSize = compact ? 20 : 27;
 
   return (
     <div
-      className={cn("model-symbol", isNinfer ? "ninfer" : "gguf", compact && "compact", className)}
+      className={cn("model-symbol", resolved, compact && "compact", className)}
       title={title}
       aria-label={title}
     >
       {children}
       <div className="model-symbol-icon">
-        {isNinfer ? <NinferTurboIcon size={iconSize} /> : <GgufLlamaIcon size={iconSize} />}
+        {resolved === "basalt" ? (
+          <BasaltColumnIcon size={iconSize} />
+        ) : resolved === "ninfer" ? (
+          <NinferTurboIcon size={iconSize} />
+        ) : (
+          <GgufLlamaIcon size={iconSize} />
+        )}
       </div>
     </div>
   );

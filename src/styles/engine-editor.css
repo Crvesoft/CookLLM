@@ -945,6 +945,12 @@
   border: 1px solid rgba(95, 186, 196, 0.36);
 }
 
+.editor-icon.basalt {
+  color: #c4b5fd;
+  background: rgba(76, 29, 149, 0.42);
+  border: 1px solid rgba(167, 139, 250, 0.38);
+}
+
 .profile-header-tag-line {
   display: flex;
   align-items: center;

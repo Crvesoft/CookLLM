@@ -14,11 +14,31 @@ use crate::app_update::{
 };
 use crate::config::{read_config, save_config, AppConfig};
 use crate::system::{
-    build_net_client, detect_hardware, extract_cuda_full_version, extract_cuda_major_version,
+    build_net_client, detect_hardware_sync, extract_cuda_full_version, extract_cuda_major_version,
     get_installed_cuda_version, has_cuda_runtime_dll, is_cuda_runtime_complete,
 };
 use crate::now_ms;
 use crate::process::ProcessState;
+
+/// 检测 PolyStrata Worker 目录是否为 AMD HIP（ROCm）构建：
+/// 兼容 ROCm 7（amdhip64_7.dll，含 RX 9000 / RX 7000 / RX 6000）及未来 amdhip64_*.dll 版本。
+pub(crate) fn is_polystrata_hip_dir(bin_dir: &Path) -> bool {
+    let has_hip_dll = |dir: &Path| -> bool {
+        if dir.join("amdhip64_7.dll").is_file() {
+            return true;
+        }
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("amdhip64") && name.ends_with(".dll") && entry.path().is_file()
+            })
+    };
+    has_hip_dll(&bin_dir.join("rocm").join("bin")) || has_hip_dll(bin_dir)
+}
 
 /// 查找 KVMem PolyStrata 独立运行包根目录（向上最多 4 层匹配 tools/polystrata/server.py）
 pub(crate) fn find_polystrata_kvmem_root(worker_path: &Path) -> Option<PathBuf> {
@@ -50,7 +70,170 @@ pub(crate) fn find_polystrata_terminal_dir(worker_path: &Path) -> Option<PathBuf
     None
 }
 
-/// 智能识别引擎架构类型：llamacpp | ninfer | ninfer_kvmem | polystrata | polystrata_kvmem
+/// 查找 Basalt 根目录（向上最多 3 层匹配 serve/server.py）
+pub(crate) fn find_basalt_root(exe_path: &Path) -> Option<PathBuf> {
+    let mut current = exe_path.parent();
+    for _ in 0..3 {
+        let dir = current?;
+        if dir.join("serve").join("server.py").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// 在 Basalt 根目录中查找 Python 解释器（优先 .venv）
+pub(crate) fn find_basalt_python(root: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates = [
+        root.join(".venv").join("Scripts").join("python.exe"),
+        root.join("venv").join("Scripts").join("python.exe"),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [
+        root.join(".venv").join("bin").join("python3"),
+        root.join(".venv").join("bin").join("python"),
+        root.join("venv").join("bin").join("python3"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 轻量 sitecustomize.py 源码：在绕开 pyvenv.cfg Junction 直连底层 Python 时，
+/// 通过 `site.addsitedir` 激活虚拟环境 site-packages（含 .pth 文件）并将其提到 sys.path 前部。
+pub(crate) const VENV_SITECUSTOMIZE_SRC: &str = concat!(
+    "import os, site, sys\n",
+    "_sp = os.environ.get('COOKLLM_VENV_SITE_PACKAGES', '')\n",
+    "if _sp and os.path.isdir(_sp):\n",
+    "    _before = len(sys.path)\n",
+    "    site.addsitedir(_sp)\n",
+    "    _added = sys.path[_before:]\n",
+    "    if _added:\n",
+    "        sys.path[_before:] = []\n",
+    "        _pos = 1 if (sys.path and sys.path[0] == '') else 0\n",
+    "        sys.path[_pos:_pos] = _added\n",
+);
+
+/// 虚拟环境底层 Python 解析结果
+pub(crate) struct VenvPythonResolution {
+    /// 真实底层 Python 解释器路径（已解引用 Junction 并剥离 \??\ / \\?\ 前缀）
+    pub(crate) executable: PathBuf,
+    /// 虚拟环境根目录（如 E:\AI\basalt\.venv）
+    pub(crate) venv_dir: Option<PathBuf>,
+    /// 虚拟环境 site-packages 目录（用于绕开 pyvenv.cfg 目录联接直接激活依赖）
+    pub(crate) site_packages: Option<PathBuf>,
+}
+
+/// 在虚拟环境目录内查找 site-packages 路径（兼容 Windows `Lib\site-packages` 与 Unix `lib/python*/site-packages`）
+fn find_venv_site_packages(venv_dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let sp = venv_dir.join("Lib").join("site-packages");
+        if sp.is_dir() {
+            return Some(sp);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let lib_dir = venv_dir.join("lib");
+        if let Ok(entries) = fs::read_dir(&lib_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("python") {
+                    let sp = entry.path().join("site-packages");
+                    if sp.is_dir() {
+                        return Some(sp);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 解析 venv 的真实底层 Python 解释器路径、venv 根目录与 site-packages：
+/// 1) Windows 下 `uv venv` 生成的 `.venv\Scripts\python.exe` 是 46KB 的 uv-trampoline 跳板程序，
+///    且 `pyvenv.cfg` 的 `home` 通常指向用户自建的 NTFS 目录联接（Junction）。
+/// 2) 当 CookLLM 由 MSI 安装程序（msiexec.exe）安装完毕自动拉起时，子进程会继承 Windows 的
+///    `ProcessRedirectionTrustPolicy`（RedirectionGuard）安全缓解策略，内核会拦截所有用户级 Junction：
+///    - 走 uv-trampoline 会报 `uv trampoline failed to spawn Python child process (os error 2)`；
+///    - 即使直连底层 `python.exe`，若仍传 `__PYVENV_LAUNCHER__` 让 CPython 读取 `pyvenv.cfg`，
+///      `<frozen getpath>` 仍会访问 Junction 目录并触发 `OSError: [Errno 22] Invalid argument`。
+/// 因此读取 `pyvenv.cfg` 的 `home` 并解引用到真实目录直连底层 `python.exe`，同时定位 `site-packages`，
+/// 启动时通过轻量 `sitecustomize.py` 注入 `site.addsitedir` 激活虚拟环境，彻底绕开 uv-trampoline 与 Junction。
+pub(crate) fn resolve_venv_base_python(venv_python: &Path) -> VenvPythonResolution {
+    let Some(scripts_dir) = venv_python.parent() else {
+        return VenvPythonResolution {
+            executable: venv_python.to_path_buf(),
+            venv_dir: None,
+            site_packages: None,
+        };
+    };
+    let Some(venv_dir) = scripts_dir.parent() else {
+        return VenvPythonResolution {
+            executable: venv_python.to_path_buf(),
+            venv_dir: None,
+            site_packages: None,
+        };
+    };
+    let site_packages = find_venv_site_packages(venv_dir);
+    let cfg_path = venv_dir.join("pyvenv.cfg");
+    let Ok(cfg_text) = fs::read_to_string(&cfg_path) else {
+        return VenvPythonResolution {
+            executable: venv_python.to_path_buf(),
+            venv_dir: Some(venv_dir.to_path_buf()),
+            site_packages,
+        };
+    };
+
+    for line in cfg_text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if !k.trim().eq_ignore_ascii_case("home") {
+            continue;
+        }
+        let home_str = v.trim();
+        if home_str.is_empty() {
+            continue;
+        }
+        let home_path = PathBuf::from(home_str);
+        // 若 home 是 Windows Junction / 符号链接，展开到真实目标目录并剥离 NT 前缀（\??\ 或 \\?\），
+        // 避免后续在 RedirectionGuard 下触发 Junction 拦截或传入 NT 前缀。
+        let resolved_home = fs::read_link(&home_path)
+            .ok()
+            .and_then(|target| {
+                let s = target.to_string_lossy();
+                let cleaned = s
+                    .strip_prefix(r"\\?\")
+                    .or_else(|| s.strip_prefix(r"\??\"))
+                    .unwrap_or(&s);
+                let p = PathBuf::from(cleaned);
+                if p.is_dir() { Some(p) } else { None }
+            })
+            .unwrap_or(home_path);
+
+        #[cfg(windows)]
+        let base_candidates = [resolved_home.join("python.exe")];
+        #[cfg(not(windows))]
+        let base_candidates = [resolved_home.join("python3"), resolved_home.join("python")];
+
+        if let Some(base_py) = base_candidates.into_iter().find(|p| p.is_file()) {
+            return VenvPythonResolution {
+                executable: base_py,
+                venv_dir: Some(venv_dir.to_path_buf()),
+                site_packages,
+            };
+        }
+    }
+
+    VenvPythonResolution {
+        executable: venv_python.to_path_buf(),
+        venv_dir: Some(venv_dir.to_path_buf()),
+        site_packages,
+    }
+}
+
+/// 智能识别引擎架构类型：llamacpp | ninfer | ninfer_kvmem | polystrata | polystrata_kvmem | basalt
 pub(crate) fn detect_engine_type(path: &str) -> &'static str {
     let lower = path.to_lowercase();
     let p = Path::new(path);
@@ -58,6 +241,9 @@ pub(crate) fn detect_engine_type(path: &str) -> &'static str {
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_else(|| lower.clone());
+    if name == "basalt.exe" || name == "basalt" {
+        return "basalt";
+    }
     if name == "strata-poly.exe"
         || name == "strata-poly"
         || name.contains("strata-poly")
@@ -164,6 +350,8 @@ fn find_server_fuzzy(dir: &Path, depth: usize) -> Option<PathBuf> {
                     || name.starts_with("ninfer")
                     || name == "strata-poly.exe"
                     || name == "strata-poly"
+                    || name == "basalt.exe"
+                    || name == "basalt"
                 {
                     candidate_llama_server = Some(path);
                     break;
@@ -241,7 +429,9 @@ pub(crate) fn collect_server_candidates(root: &Path, dir: &Path, depth: usize, o
                     || name_lower == "ninfer-serve"
                     || (name_lower.starts_with("ninfer") && (name_lower.contains("serve") || name_lower.contains("server")))
                     || name_lower == "strata-poly.exe"
-                    || name_lower == "strata-poly";
+                    || name_lower == "strata-poly"
+                    || name_lower == "basalt.exe"
+                    || name_lower == "basalt";
                 if is_server {
                     let rel_path = path.strip_prefix(root)
                         .map(|p| p.to_string_lossy().to_string())
@@ -452,10 +642,16 @@ fn local_llamacpp_version(bin_dir: &Path) -> Option<String> {
     bin_dir.file_name().and_then(|name| name.to_str()).and_then(extract_build_number)
 }
 
-/// 读取本地安装状态（纯本地逻辑，不访问网络）。支持指定 custom_path 检测特定分支或目录。
+/// 读取本地安装状态（纯本地逻辑，不访问网络；放到阻塞线程池避免探针子进程阻塞 UI 主线程）。
 #[tauri::command]
-pub(crate) fn get_llamacpp_status(app: AppHandle, custom_path: Option<String>) -> Result<LlamaCppLocalStatus, String> {
-    let config = read_config(&app)?;
+pub(crate) async fn get_llamacpp_status(app: AppHandle, custom_path: Option<String>) -> Result<LlamaCppLocalStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || get_llamacpp_status_impl(&app, custom_path))
+        .await
+        .map_err(|_| "引擎状态探测任务已中断".to_string())?
+}
+
+fn get_llamacpp_status_impl(app: &AppHandle, custom_path: Option<String>) -> Result<LlamaCppLocalStatus, String> {
+    let config = read_config(app)?;
     let (server_path, install_dir) = if let Some(target) = custom_path.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(target);
         if p.is_file() {
@@ -487,7 +683,7 @@ pub(crate) fn get_llamacpp_status(app: AppHandle, custom_path: Option<String>) -
                 (None, p)
             }
         } else {
-            let install_dir = llamacpp_root(&app, &config)?;
+            let install_dir = llamacpp_root(app, &config)?;
             let server_path = if install_dir.exists() {
                 find_server_executable(&install_dir, 0)
             } else {
@@ -504,9 +700,51 @@ pub(crate) fn get_llamacpp_status(app: AppHandle, custom_path: Option<String>) -
         let engine_type = detect_engine_type(&exe_str);
         let bin_dir = exe.parent().unwrap_or(&install_dir).to_path_buf();
 
+        if engine_type == "basalt" {
+            local_backend = "cuda".into();
+            let mut local_cuda_version = get_installed_cuda_version(&bin_dir);
+            if local_cuda_version.is_none() {
+                if bin_dir.join("cublas64_13.dll").is_file() || bin_dir.join("cudart64_13.dll").is_file() {
+                    local_cuda_version = Some("13".into());
+                }
+            }
+            // 通过 basalt --version 探测实际版本号（失败时回退目录名或 "Basalt"）
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--version");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            if let Ok(out) = cmd.output() {
+                let text = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if let Some(tok) = text
+                    .split_whitespace()
+                    .find(|w| w.starts_with('v') && w.chars().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false))
+                {
+                    local_version = Some(tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-').to_string());
+                }
+            }
+            if local_version.is_none() {
+                local_version = Some("Basalt".into());
+            }
+            return Ok(LlamaCppLocalStatus {
+                install_dir: install_dir.to_string_lossy().to_string(),
+                local_version,
+                local_backend,
+                cuda_version: local_cuda_version,
+                server_available: true,
+                server_path: Some(exe_str),
+                engine_type: Some(engine_type.to_string()),
+            });
+        }
+
         if engine_type == "polystrata" || engine_type == "polystrata_kvmem" {
-            let is_hip = bin_dir.join("rocm").join("bin").join("amdhip64_7.dll").is_file()
-                || bin_dir.join("amdhip64_7.dll").is_file();
+            let is_hip = is_polystrata_hip_dir(&bin_dir);
             local_backend = if is_hip { "hip" } else { "cuda" }.into();
             let mut local_cuda_version = None;
 
@@ -811,7 +1049,7 @@ fn check_llamacpp_update_impl(app: &AppHandle, backend: Option<String>, cuda_ver
     }
     let assets = parse_win_assets(&value);
     let cudart_assets = parse_cudart_assets(&value);
-    let requested = backend.unwrap_or_else(|| detect_hardware().recommended_backend);
+    let requested = backend.unwrap_or_else(|| detect_hardware_sync().recommended_backend);
     let matched = pick_asset(&assets, &requested, cuda_version.as_deref().unwrap_or("auto")).cloned();
     Ok(LlamaCppRelease { tag, assets, cudart_assets, match_backend: requested, match_asset: matched })
 }
@@ -1109,6 +1347,35 @@ pub(crate) async fn download_llamacpp(app: AppHandle, backend: String, cuda_vers
     tauri::async_runtime::spawn_blocking(move || download_llamacpp_impl(app, backend, cuda_version, asset_url, asset_name, tag))
         .await
         .map_err(|error| format!("更新任务中断：{}", error))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_polystrata_hip_dir;
+    use std::fs;
+
+    #[test]
+    fn detects_polystrata_hip_and_cuda_dirs() {
+        let base = std::env::temp_dir().join(format!("cookllm_poly_hip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let cuda_dir = base.join("cuda");
+        fs::create_dir_all(&cuda_dir).unwrap();
+        fs::write(cuda_dir.join("cudart64_13.dll"), b"").unwrap();
+        assert!(!is_polystrata_hip_dir(&cuda_dir));
+
+        let hip_rocm = base.join("hip_rocm");
+        fs::create_dir_all(hip_rocm.join("rocm").join("bin")).unwrap();
+        fs::write(hip_rocm.join("rocm").join("bin").join("amdhip64_7.dll"), b"").unwrap();
+        assert!(is_polystrata_hip_dir(&hip_rocm));
+
+        let hip_flat = base.join("hip_flat");
+        fs::create_dir_all(&hip_flat).unwrap();
+        fs::write(hip_flat.join("amdhip64_8.dll"), b"").unwrap();
+        assert!(is_polystrata_hip_dir(&hip_flat));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 

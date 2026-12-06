@@ -24,6 +24,9 @@ function inferBranchName(filePath: string, fileName?: string): string {
   // 若为专用定制或分支编译产物（如 polystrata / ninfer / ninfer-kvmem / llama-kvmem-server）
   const lower = rawExe.toLowerCase();
   const pathLower = filePath.toLowerCase();
+  if (lower === "basalt") {
+    return "Basalt";
+  }
   if (lower === "strata-poly" || lower.includes("strata-poly") || lower.includes("polystrata")) {
     if (pathLower.includes("kvmem") || pathLower.includes("workers\\polystrata") || pathLower.includes("workers/polystrata")) {
       return "KVMem PolyStrata";

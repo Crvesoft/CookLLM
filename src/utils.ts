@@ -33,11 +33,24 @@ export function fileName(path: string) {
 }
 
 
+/** 判断模型路径是否为 .basalt 单文件格式 */
+export function isBasaltModelPath(path?: string | null): boolean {
+  return Boolean(path && path.trim().toLowerCase().endsWith(".basalt"));
+}
+
+/** 判断模型路径是否为 .ninfer 容器格式 */
+export function isNinferModelPath(path?: string | null): boolean {
+  return Boolean(path && path.trim().toLowerCase().endsWith(".ninfer"));
+}
+
 /** 智能推断可执行程序的引擎类型 */
 export function detectEngineType(path?: string): EngineType {
   if (!path) return "llamacpp";
   const lower = path.toLowerCase();
   const file = lower.split(/[\/\\]/).pop() || lower;
+  if (file === "basalt.exe" || file === "basalt") {
+    return "basalt";
+  }
   if (
     file === "strata-poly.exe"
     || file === "strata-poly"
@@ -58,14 +71,15 @@ export function detectEngineType(path?: string): EngineType {
   return "llamacpp";
 }
 
-/** 获取引擎架构类型元数据（key 与规范显示名称：llama.cpp | ninfer | kvmem-ninfer | polystrata | kvmem-polystrata） */
+/** 获取引擎架构类型元数据（key 与规范显示名称：llama.cpp | ninfer | kvmem-ninfer | polystrata | kvmem-polystrata | basalt） */
 export function getEngineTypeDisplay(
   engineType?: string | null,
   path?: string | null,
-): { key: EngineType; label: "llama.cpp" | "ninfer" | "kvmem-ninfer" | "polystrata" | "kvmem-polystrata" } {
+): { key: EngineType; label: "llama.cpp" | "ninfer" | "kvmem-ninfer" | "polystrata" | "kvmem-polystrata" | "basalt" } {
   let key: EngineType = "llamacpp";
   if (
-    engineType === "polystrata_kvmem"
+    engineType === "basalt"
+    || engineType === "polystrata_kvmem"
     || engineType === "polystrata"
     || engineType === "ninfer_kvmem"
     || engineType === "ninfer"
@@ -76,15 +90,17 @@ export function getEngineTypeDisplay(
     key = detectEngineType(path);
   }
   const label =
-    key === "polystrata_kvmem"
-      ? "kvmem-polystrata"
-      : key === "polystrata"
-        ? "polystrata"
-        : key === "ninfer_kvmem"
-          ? "kvmem-ninfer"
-          : key === "ninfer"
-            ? "ninfer"
-            : "llama.cpp";
+    key === "basalt"
+      ? "basalt"
+      : key === "polystrata_kvmem"
+        ? "kvmem-polystrata"
+        : key === "polystrata"
+          ? "polystrata"
+          : key === "ninfer_kvmem"
+            ? "kvmem-ninfer"
+            : key === "ninfer"
+              ? "ninfer"
+              : "llama.cpp";
   return { key, label };
 }
 
@@ -319,6 +335,130 @@ export function parseInferenceLogFragments(line: string): LogTimingFragment[] {
     return fragments;
   }
 
+  // 0.26 PolyStrata 原生日志解析（[strata] 前缀）：
+  // - 完成汇总: "[strata] request prompt 51200 cached 26624 output 6120 prompt_read 2450 ms total 50120 ms prefill 10031.0 tok/s decode 128.4 tok/s, drafts accepted 1950 of 2840"
+  // - Prefill 进度: "[strata] reading the prompt: 12,000 of 51,200 tokens, 5 s so far"
+  // - Decode 进度: "[strata] thinking: 4809 of max 130694 tokens, 129.0 tok/s, 41 s"
+  if (/^\s*\[strata\]/i.test(line)) {
+    // A. 单轮完成汇总行
+    if (/^\s*\[strata\]\s+request\s+prompt\b/i.test(line)) {
+      const promptMatch = line.match(/\bprompt\s+(\d+)\b/i);
+      const cachedMatch = line.match(/\bcached\s+(\d+)\b/i);
+      const outputMatch = line.match(/\boutput\s+(\d+)\b/i);
+      const promptReadMatch = line.match(/\bprompt_read\s+([0-9.]+)\s*ms\b/i);
+      const totalMatch = line.match(/\btotal\s+([0-9.]+)\s*ms\b/i);
+      const prefillMatch = line.match(/\bprefill\s+([0-9.]+)\s*tok\/s\b/i);
+      const decodeMatch = line.match(/\bdecode\s+([0-9.]+)\s*tok\/s\b/i);
+      const draftsMatch = line.match(/\bdrafts\s+accepted\s+(\d+)\s+of\s+(\d+)\b/i);
+
+      const promptTokens = promptMatch ? parseInt(promptMatch[1], 10) : undefined;
+      const cachedTokens = cachedMatch ? parseInt(cachedMatch[1], 10) : 0;
+      const decodeTokens = outputMatch ? parseInt(outputMatch[1], 10) : undefined;
+      const promptReadMs = promptReadMatch ? Math.round(parseFloat(promptReadMatch[1])) : undefined;
+      const totalTimeMs = totalMatch ? Math.round(parseFloat(totalMatch[1])) : undefined;
+      const prefillTps = prefillMatch ? parseFloat(prefillMatch[1]) : undefined;
+      const decodeTps = decodeMatch ? parseFloat(decodeMatch[1]) : undefined;
+
+      const cacheHitRatio = promptTokens && promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0;
+      const computedPrefill = promptTokens != null ? Math.max(0, promptTokens - cachedTokens) : undefined;
+      const decodeTimeMs = totalTimeMs != null && promptReadMs != null && totalTimeMs >= promptReadMs
+        ? Math.max(0, totalTimeMs - promptReadMs)
+        : decodeTokens && decodeTps && decodeTps > 0
+          ? Math.round((decodeTokens / decodeTps) * 1000)
+          : undefined;
+
+      fragments.push({
+        type: "cache",
+        totalPromptTokens: promptTokens,
+        cachedTokens,
+        cacheHitRatio,
+      });
+
+      if (prefillTps != null || promptReadMs != null || computedPrefill != null) {
+        fragments.push({
+          type: "prefill",
+          tokens: computedPrefill,
+          timeMs: promptReadMs,
+          speed: prefillTps,
+        });
+      }
+
+      if (promptReadMs != null) {
+        fragments.push({ type: "ttft", timeMs: promptReadMs });
+      }
+
+      if (decodeTps != null || decodeTokens != null || decodeTimeMs != null) {
+        fragments.push({
+          type: "decode",
+          tokens: decodeTokens,
+          speed: decodeTps,
+          timeMs: decodeTimeMs,
+        });
+      }
+
+      if (totalTimeMs != null) {
+        fragments.push({
+          type: "total",
+          timeMs: totalTimeMs,
+          tokens: decodeTokens,
+        });
+      }
+
+      if (draftsMatch) {
+        const accepted = parseInt(draftsMatch[1], 10);
+        const offered = parseInt(draftsMatch[2], 10);
+        if (offered > 0) {
+          fragments.push({
+            type: "mtp",
+            specBackend: "mtp",
+            mtpAcceptedTokens: accepted,
+            mtpDraftTokens: offered,
+            mtpAcceptRatio: Number(((accepted / offered) * 100).toFixed(1)),
+          });
+        }
+      }
+
+      fragments.push({ type: "task_end" });
+      return fragments;
+    }
+
+    // B. 实时 Prefill 进度行
+    const strataPrefillMatch = line.match(/^\s*\[strata\]\s+reading\s+the\s+prompt:\s*([\d,]+)(?:\s+of\s+([\d,]+))?\s+tokens,\s*([0-9.]+)\s*s\b/i);
+    if (strataPrefillMatch) {
+      const doneTokens = parseInt(strataPrefillMatch[1].replace(/,/g, ""), 10);
+      const totalTokens = strataPrefillMatch[2] ? parseInt(strataPrefillMatch[2].replace(/,/g, ""), 10) : doneTokens;
+      const elapsedSec = parseFloat(strataPrefillMatch[3]);
+      const speed = elapsedSec > 0 && doneTokens > 0 ? Number((doneTokens / elapsedSec).toFixed(1)) : undefined;
+      if (totalTokens > 0) {
+        fragments.push({
+          type: "cache",
+          totalPromptTokens: totalTokens,
+        });
+      }
+      fragments.push({
+        type: "prefill",
+        tokens: doneTokens,
+        timeMs: Math.round(elapsedSec * 1000),
+        speed,
+      });
+      return fragments;
+    }
+
+    // C. 实时 Decode / 思考 / 回答进度行（每秒输出）
+    const strataDecodeMatch = line.match(/^\s*\[strata\]\s+(?:thinking|writing|answering|tool\s+call[^:]*):\s*([\d,]+)\s+of\b.*?,\s*([0-9.]+)\s*tok\/s/i);
+    if (strataDecodeMatch) {
+      fragments.push({
+        type: "decode_progress",
+        tokens: parseInt(strataDecodeMatch[1].replace(/,/g, ""), 10),
+        speed: parseFloat(strataDecodeMatch[2]),
+      });
+      return fragments;
+    }
+
+    // D. 其他 [strata] 信息/配置行直接忽略，避免落入通用速度正则污染指标
+    return fragments;
+  }
+
   // 0.3 任务分配/启动感知（例如 "slot launch_slot_: id 0 | task 0 | processing task"）
   if (/slot\s+launch_slot_.*?processing\s+task|launch_slot_:.*?task\s+\d+/i.test(line)) {
     fragments.push({
@@ -328,7 +468,9 @@ export function parseInferenceLogFragments(line: string): LogTimingFragment[] {
   }
 
   // 0.5 任务完成感知（例如 "slot release_slot_: id 0 | task 0" 或 "HTTP/1.1 200 OK"）
-  if (/slot\s+release_slot_|release_slot_:.*?task\s+\d+|request\s+finished|HTTP\/1\.[01]\s+200/i.test(line)) {
+  // 排除状态/健康/模型列表轮询的 HTTP 200 access log（如 GET /status、GET /slots），防止截断正在推理的轮次
+  const isProbeHttp200 = /"(?:GET|HEAD|OPTIONS)\s+\/(?:status|slots|health|api\/health|props|stats|metrics|models|v1\/models|v1\/status)(?:\?[^"]*)?\s+HTTP\/1\.[01]"\s+200\b/i.test(line);
+  if (!isProbeHttp200 && /slot\s+release_slot_|release_slot_:.*?task\s+\d+|request\s+finished|HTTP\/1\.[01]\s+200/i.test(line)) {
     fragments.push({
       type: "task_end",
       taskId,
@@ -532,6 +674,115 @@ export function parseInferenceLogFragments(line: string): LogTimingFragment[] {
         mtpDraftTokens: drafted,
         mtpAcceptRatio: parseFloat((parseFloat(draftAcceptMatch[1]) * 100).toFixed(1)),
       });
+    }
+  }
+
+  // 5.6 Basalt 控制台请求摘要行：
+  // "[server] s1 done  pp=96/89c 0.1s  tg=1720 119.6t/s acc=65% dl=2.9  ttft=0.1s  end=stop  hit=89.7%  pcie=39.3%"
+  // "[server] live | s1 tg=21005/131072 208.6t/s | total 209t/s"
+  // "[server] s1 live  tg=320 212.4t/s ..."
+  if (line.includes("[server]")) {
+    const basaltDone = line.match(/\[server\]\s+s(\d+)\s+done\b/i);
+    const basaltLive = basaltDone
+      ? null
+      : (line.match(/\[server\]\s+live\s*\|\s*s(\d+)\b/i) ?? line.match(/\[server\]\s+s(\d+)\s+live\b/i));
+    const matchedSlot = basaltDone ?? basaltLive;
+    if (matchedSlot) {
+      const slotTask = `basalt-s${matchedSlot[1]}`;
+      let tgTokens = 0;
+      let tgDurMs = 0;
+      let ppDurMs = 0;
+      let ttftMs: number | null = null;
+
+      if (basaltDone) {
+        const ppMatch = line.match(/\bpp=(\d+)(?:\/(\d+)c)?(?:\s+([0-9.]+)(ms|s))?/i);
+        if (ppMatch) {
+          const totalPp = parseInt(ppMatch[1], 10);
+          const cachedPp = ppMatch[2] ? parseInt(ppMatch[2], 10) : 0;
+          const newPp = Math.max(0, totalPp - cachedPp);
+          if (totalPp > 0) {
+            fragments.push({
+              type: "cache",
+              taskId: slotTask,
+              cachedTokens: cachedPp,
+              totalPromptTokens: totalPp,
+              cacheHitRatio: parseFloat(((cachedPp / totalPp) * 100).toFixed(1)),
+            });
+          }
+          if (ppMatch[3] && ppMatch[4]) {
+            const durVal = parseFloat(ppMatch[3]);
+            ppDurMs = ppMatch[4].toLowerCase() === "s" ? durVal * 1000 : durVal;
+            if (newPp > 0 && ppDurMs > 0) {
+              fragments.push({
+                type: "prefill",
+                taskId: slotTask,
+                tokens: newPp,
+                timeMs: ppDurMs,
+                speed: parseFloat((newPp / (ppDurMs / 1000)).toFixed(1)),
+              });
+            }
+          }
+        }
+        const ttftMatch = line.match(/\bttft=([0-9.]+)(ms|s)\b/i);
+        if (ttftMatch) {
+          const v = parseFloat(ttftMatch[1]);
+          ttftMs = ttftMatch[2].toLowerCase() === "s" ? v * 1000 : v;
+          if (ttftMs > 0) {
+            fragments.push({
+              type: "ttft",
+              taskId: slotTask,
+              timeMs: Math.round(ttftMs),
+            });
+          }
+        }
+      }
+
+      const tgMatch = line.match(/\btg=(\d+)(?:\/\d+)?\s+([0-9.]+)\s*t\/s/i);
+      if (tgMatch) {
+        tgTokens = parseInt(tgMatch[1], 10);
+        const speed = parseFloat(tgMatch[2]);
+        tgDurMs = speed > 0 ? (tgTokens / speed) * 1000 : 0;
+        fragments.push({
+          type: basaltDone ? "decode" : "decode_progress",
+          taskId: slotTask,
+          tokens: tgTokens,
+          speed,
+          timeMs: tgDurMs > 0 ? Math.round(tgDurMs) : undefined,
+        });
+      }
+
+      if (basaltDone) {
+        const totalMs = Math.round((ttftMs ?? ppDurMs) + tgDurMs);
+        if (totalMs > 0) {
+          fragments.push({
+            type: "total",
+            taskId: slotTask,
+            timeMs: totalMs,
+          });
+        }
+        const accMatch = line.match(/\bacc=([0-9.]+)%/i);
+        if (accMatch) {
+          const ratio = parseFloat(accMatch[1]);
+          const dlMatch = line.match(/\bdl=([0-9.]+)/i);
+          const dl = dlMatch ? parseFloat(dlMatch[1]) : 0;
+          let mtpAcceptedTokens: number | undefined;
+          let mtpDraftTokens: number | undefined;
+          if (tgTokens > 0 && dl > 1 && ratio > 0) {
+            mtpAcceptedTokens = Math.max(1, Math.round((tgTokens * (dl - 1)) / dl));
+            mtpDraftTokens = Math.max(mtpAcceptedTokens, Math.round(mtpAcceptedTokens / (ratio / 100)));
+          }
+          fragments.push({
+            type: "mtp",
+            taskId: slotTask,
+            mtpAcceptRatio: ratio,
+            mtpAcceptedTokens,
+            mtpDraftTokens,
+          });
+        }
+      }
+      if (fragments.length > 0) {
+        return fragments;
+      }
     }
   }
 
@@ -1240,18 +1491,23 @@ export function extractLlamaSlotSample(data: unknown): LlamaSlotSample {
   let prefillTokens = 0;
   for (const slot of busy) {
     const timings = timingsOf(slot);
-    decodeTokens += num(timings?.predicted_n ?? slot?.next_token?.[0]?.n_decoded ?? slot?.n_decoded ?? slot?.predicted_n);
-    prefillTokens += num(slot?.n_prompt_tokens_processed ?? timings?.prompt_n ?? slot?.prompt_n);
+    decodeTokens += num(timings?.predicted_n ?? slot?.next_token?.[0]?.n_decoded ?? slot?.n_decoded ?? slot?.predicted_n ?? slot?.generated);
+    prefillTokens += num(slot?.n_prompt_tokens_processed ?? timings?.prompt_n ?? slot?.prompt_n ?? slot?.prefill_done);
   }
+  const firstBusy = busy[0];
+  const basaltPrefillHint =
+    busy.length === 1 && typeof firstBusy?.prefill_done === "number" && typeof firstBusy?.prompt_ms === "number" && firstBusy.prompt_ms > 0
+      ? Math.max(0, firstBusy.prefill_done - num(firstBusy.reused)) / (firstBusy.prompt_ms / 1000)
+      : null;
   const rateHint = busy.length === 1
-    ? (timingsOf(busy[0])?.prompt_per_second ?? busy[0]?.prompt_per_second ?? null)
+    ? (timingsOf(firstBusy)?.prompt_per_second ?? firstBusy?.prompt_per_second ?? basaltPrefillHint)
     : null;
   return {
     active: true,
     decodeTokens,
     prefillTokens,
-    taskKey: busy.map((slot: any) => String(slot?.id_task ?? "")).join(","),
-    prefillRateHint: typeof rateHint === "number" && Number.isFinite(rateHint) ? rateHint : null,
+    taskKey: busy.map((slot: any) => String(slot?.id_task ?? slot?.started ?? "")).join(","),
+    prefillRateHint: typeof rateHint === "number" && Number.isFinite(rateHint) && rateHint > 0 ? rateHint : null,
   };
 }
 
@@ -1654,6 +1910,9 @@ export function formatEngineBackend(
     base = backend?.toUpperCase() || "CUDA";
   }
 
+  if (engineType === "basalt") {
+    return base.toLowerCase().includes("basalt") ? base : `${base} · Basalt`;
+  }
   if (engineType === "polystrata_kvmem") {
     return base.toLowerCase().includes("kvmem") ? base : `${base} · PolyStrata KVMem`;
   }

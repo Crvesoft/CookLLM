@@ -1081,6 +1081,24 @@
   box-shadow: 0 4px 14px rgba(36, 121, 133, 0.14), inset 0 1px 0 rgba(255, 255, 255, 1);
 }
 
+[data-theme="light"] .model-symbol.basalt {
+  color: #6d28d9;
+  background: linear-gradient(145deg, #faf7ff, #efe9fe);
+  border: 1px solid rgba(124, 58, 237, 0.28);
+  box-shadow: 0 2px 8px rgba(109, 40, 217, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+[data-theme="light"] .model-symbol.basalt span,
+[data-theme="light"] .model-symbol.basalt .model-symbol-tag {
+  color: #6d28d9;
+  text-shadow: none;
+}
+
+[data-theme="light"] .model-symbol.basalt:hover {
+  border-color: rgba(124, 58, 237, 0.54);
+  box-shadow: 0 4px 14px rgba(109, 40, 217, 0.16), inset 0 1px 0 rgba(255, 255, 255, 1);
+}
+
 [data-theme="light"] .model-symbol.violet {
   background: #efe9fb;
   color: #6d3fd4
@@ -2161,6 +2179,12 @@
   background: #eef6f7;
   color: #247985;
   border-color: rgba(47, 143, 158, 0.28);
+}
+
+[data-theme="light"] .editor-icon.basalt {
+  background: #f5f3ff;
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.28);
 }
 
 [data-theme="light"] .form-section-title>span {

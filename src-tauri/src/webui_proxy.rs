@@ -524,7 +524,7 @@ fn is_api_path(target: &str) -> bool {
     let path = target.split(|c| c == '?' || c == '#').next().unwrap_or("");
     path == "/v1"
         || path.starts_with("/v1/")
-        || matches!(path, "/health" | "/metrics" | "/stats" | "/slots" | "/props")
+        || matches!(path, "/health" | "/metrics" | "/stats" | "/status" | "/slots" | "/props")
         || path == "/models"
         || path.starts_with("/models/")
         || path == "/tools"

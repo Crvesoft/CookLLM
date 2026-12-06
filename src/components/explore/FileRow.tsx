@@ -8,6 +8,7 @@ import { assessExploreFileVram } from "./vramFit";
 
 interface FileRowProps {
   file: HfFile;
+  modelId?: string;
   allFiles?: HfFile[] | null;
   hardware?: HardwareInfo | null;
   vramStatus?: GpuVramStatus | null;
@@ -35,6 +36,13 @@ function fileFormatBadge(name: string, t: ReturnType<typeof useI18n>["t"]) {
       title: t("models.formatNinferTitle"),
     };
   }
+  if (lower.endsWith(".basalt")) {
+    return {
+      className: "basalt",
+      text: "BASALT",
+      title: t("models.formatBasaltTitle"),
+    };
+  }
   if (lower.endsWith(".safetensors")) {
     return {
       className: "safetensors",
@@ -51,13 +59,13 @@ function fileFormatBadge(name: string, t: ReturnType<typeof useI18n>["t"]) {
   };
 }
 
-export default function FileRow({ file, allFiles, hardware, vramStatus, progress, disabled, queued, preferred, onDownload, onCancel }: FileRowProps) {
+export default function FileRow({ file, modelId, allFiles, hardware, vramStatus, progress, disabled, queued, preferred, onDownload, onCancel }: FileRowProps) {
   const { t } = useI18n();
   const active = progress !== undefined && progress.phase !== "paused" && progress.phase !== "cancelled" && progress.phase !== "error";
   const quant = quantBadge(file.name);
   const speed = active ? humanSpeed(progress.speedBps) : "";
   const fmt = fileFormatBadge(file.name, t);
-  const vram = assessExploreFileVram(file, allFiles, hardware, vramStatus, t);
+  const vram = assessExploreFileVram(file, allFiles, hardware, vramStatus, t, modelId);
 
   return (
     <div className={cn("hf-file-row", preferred && "hf-file-row-preferred", active && "downloading")}>

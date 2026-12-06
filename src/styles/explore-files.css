@@ -842,6 +842,12 @@
   background: #f8fafc;
 }
 
+[data-theme="light"] .explore-format-select.basalt {
+  border-color: rgba(124, 58, 237, 0.35);
+  color: #6d28d9;
+  background: #f5f3ff;
+}
+
 [data-theme="light"] .hf-format-pill.gguf {
   color: #c25e1a;
   background: #fff7ed;
@@ -852,6 +858,12 @@
   color: #247985;
   background: #eef6f7;
   border: 1px solid rgba(47, 143, 158, 0.28);
+}
+
+[data-theme="light"] .hf-format-pill.basalt {
+  color: #6d28d9;
+  background: #f5f3ff;
+  border: 1px solid rgba(124, 58, 237, 0.3);
 }
 
 [data-theme="light"] .hf-format-pill.safetensors {
@@ -870,6 +882,12 @@
   color: #247985;
   background: #f4f9fa;
   border: 1px solid rgba(47, 143, 158, 0.28);
+}
+
+[data-theme="light"] .hf-file-format-badge.basalt {
+  color: #6d28d9;
+  background: #f5f3ff;
+  border: 1px solid rgba(124, 58, 237, 0.3);
 }
 
 [data-theme="light"] .hf-file-format-badge.safetensors,
