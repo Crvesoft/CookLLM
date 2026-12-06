@@ -1,7 +1,7 @@
 # 🦙 CookLLM
 
-> **llama.cpp / Ninfer / KVMem / PolyStrata 轻量管理器** —— 面向 GGUF / Ninfer 模型打造的 Windows 桌面管理程序。
-> 内置模型库、硬件感知智能推荐（自动测算显存与生成多档预设）、运行参数模板、一键启停、性能监测、实时运行日志以及内置对话网页，本地模型管理一套搞定。
+> **轻量本地大模型桌面启动器（支持 llama.cpp / Basalt / PolyStrata / KVMem / NInfer）** —— 面向 GGUF / BASALT / NINFER 模型打造的 Windows 桌面管理程序。
+> 内置模型库、多引擎统一管理、硬件感知智能推荐（自动测算显存与生成多档预设）、运行参数模板、一键启停、性能监测、实时日志、社区模型下载以及内置对话网页，本地模型管理一套搞定。
 
 ---
 
@@ -183,15 +183,24 @@
 - **开关可控**：可在设置中关闭自动检测
 
 ---
-### 🧭 引擎管理（llama.cpp / Ninfer / KVMem / PolyStrata）
+### 🧭 引擎管理与支持清单
 
-统一管理 llama.cpp、Ninfer、Ninfer-KVMem 与 [PolyStrata](https://github.com/simplexai-labs/PolyStrata) 四类引擎分支，引擎与运行预设可自由组合，启动时自动匹配对应引擎。
+统一管理 6 类本地推理引擎分支，引擎与运行预设可自由组合，启动时自动匹配对应引擎与环境：
 
-- **引擎分支**：登记 `llama-server.exe`、`ninfer-serve.exe`、`ninfer-kvmem-server.exe`、`strata-poly.exe` 等可执行程序，选择目录时自动扫描多个 Server 程序并辅助挑选，按目录结构与运行时探测精准识别架构类型
-- **PolyStrata 托管**：导入本地 [PolyStrata](https://github.com/simplexai-labs/PolyStrata) 目录即可自动挂载 `.venv` / CUDA 动态库、缺失时从 GGUF 自动导出 Tokenizer 并托管专家热度配置（`--expert-profile`），开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型
+| 引擎 | 模型格式 | 入口程序 | 支持后端 | 核心特性 |
+| --- | --- | --- | --- | --- |
+| **[llama.cpp](https://github.com/ggml-org/llama.cpp)** | `GGUF` | `llama-server.exe` | CUDA / Vulkan / HIP / CPU | 通用主力，支持一键在线更新官方 Release、mmproj 视觉与 MTP / DFlash / 外置草稿 |
+| **[Basalt](https://github.com/jesdga95/basalt)** | `BASALT` | `basalt.exe` + `.venv` | CUDA | 面向 Blackwell / RTX 50 优化，支持 256K 弹性 KV、常驻 MoE 专家缓存、DFlash 2 / MTP 与动态视觉 |
+| **[PolyStrata](https://github.com/simplexai-labs/PolyStrata)** | `GGUF` | `strata-poly.exe` + `.venv` | CUDA / AMD HIP | 原版动态 MoE 专家卸载引擎，支持专家调度加速、BasinKV / 流式 KV 卸载与自动热度托管 |
+| **[KVMem PolyStrata](https://github.com/kvmem/kvmem)** | `GGUF` | `workers/polystrata/strata-poly.exe` | CUDA / AMD HIP | PolyStrata + KVMem 分层分页版，6 GB+ 显存可跑 256K 上下文，支持 GPU Overlay 按需视觉与专家调度加速 |
+| **NInfer** | `NINFER` | `ninfer-serve.exe` | CUDA | 高性能 `.ninfer` 容器推理引擎，支持 `k8v4 / rk8v4 / nvfp4` KV 量化、MTP / DFlash 2 与原生视觉 |
+| **NInfer KVMem** | `NINFER` | `ninfer-kvmem-server.exe` | CUDA | NInfer 分层 KVMem 版，将历史 KV 分页驻留主机内存，适合小显存跑 256K 超长上下文 |
+
+- **引擎分支**：登记上述可执行程序，选择目录时自动扫描多个 Server 程序并辅助挑选，按目录结构与运行时探测精准识别架构类型
+- **PolyStrata / Basalt 托管**：导入本地目录即可自动挂载 `.venv` / CUDA / ROCm 动态库、缺失时从 GGUF 自动导出 Tokenizer 并按模型持久化专家热度配置（`--expert-profile`）
 - **预设绑定**：每个运行预设可跟随全局主引擎，也可固定指定分支，切换模型时自动使用对应引擎，支持独立路径配置
 - **自动识别**：启动检测 NVIDIA、AMD HIP 与 Vulkan 环境，自动选用 CUDA / HIP / Vulkan / CPU 最优加速方案并显示显卡
-- **一键更新**：拉取 llama.cpp 官方 Windows 版本，自动匹配后端与 CUDA 版本；Ninfer / KVMem / PolyStrata 分支按提示手动替换
+- **一键更新**：拉取 llama.cpp 官方 Windows 版本，自动匹配后端与 CUDA 版本；其他引擎分支按提示手动替换
 - **强制修复**：同版本文件损坏时可重新下载安装
 
 ### 🌐 网络与代理
