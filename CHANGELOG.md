@@ -2,6 +2,19 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.5.4
+
+#### 🚀 引擎支持与适配
+
+- **新增 Basalt 引擎**：支持 `.basalt` 格式、弹性 KV、动态视觉与智能推荐。
+- **适配 KVMem PolyStrata**：同步 `v0.20.poly1`，支持 Qwen4、`--sink` 与 GPU Overlay 视觉。
+- **引擎总览与探索**：新增支持引擎弹窗，优化社区 MoE 显存评估。
+
+#### 🛠️ 性能调优与修复
+
+- **PolyStrata 调优**：打通专家加速与热度托管，6 GB+ 全档 256K 按 TPS/精度推荐。
+- **稳定性修复**：解决 MSI 虚拟环境拦截、无 Key 拒启、WebUI 误加载与启动卡顿。
+
 ## v0.5.3
 
 #### ⚡ PolyStrata 预设完善
