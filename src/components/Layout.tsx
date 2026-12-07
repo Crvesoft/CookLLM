@@ -1,14 +1,25 @@
 import { Activity, Check, ChevronDown, Copy, FlaskConical, MessageSquareText, PanelLeftClose, PanelLeftOpen, Play, Power, Settings, SlidersHorizontal, SquareTerminal, Boxes, Globe, Loader2, Minimize, type LucideIcon } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { isTauri } from "../tauri";
 import type { InferenceMetrics, LlamaLogPayload, ModelAsset, Page, PerfMonitorConfig, PerformanceStats, RealtimeTpsSample, ServerStatus } from "../types";
 import { cn, lineKind, modelTitle, timeLabel, copyTextToClipboard, formatLogsPlainText } from "../utils";
 import { LlamaMark } from "./LlamaMark";
 import MiniStatusBar from "./MiniStatusBar";
-import InferenceInspector from "./InferenceInspector";
+
+const InferenceInspector = lazy(() => import("./InferenceInspector"));
+
+const pageLogMetaCache = new WeakMap<LlamaLogPayload, { kind: ReturnType<typeof lineKind>; time: string }>();
+function getPageLogMeta(log: LlamaLogPayload) {
+  let meta = pageLogMetaCache.get(log);
+  if (!meta) {
+    meta = { kind: lineKind(log.stream, log.line), time: timeLabel(log.timestamp) };
+    pageLogMetaCache.set(log, meta);
+  }
+  return meta;
+}
 
 /* ==================== 自定义标题栏：窗口控制按钮（无边框窗口） ==================== */
 
@@ -55,7 +66,7 @@ function WindowControls({ zenToggle }: { zenToggle?: React.ReactNode }) {
   );
 }
 
-export function Sidebar({ page, onPage, downloadBadge, badgeProgress, updateAvailable, navOrder, hiddenPages, status, abnormal, perfStats, perfConfig, collapsed, onToggleCollapsed, theme, onToggleTheme }: { page: Page; onPage: (page: Page) => void; downloadBadge?: string; badgeProgress?: number; updateAvailable?: boolean; navOrder: Page[]; hiddenPages: Set<Page>; status: ServerStatus; abnormal: boolean; perfStats: PerformanceStats | null; perfConfig: PerfMonitorConfig; collapsed: boolean; onToggleCollapsed: () => void; theme: string; onToggleTheme: () => void }) {
+export const Sidebar = memo(function Sidebar({ page, onPage, downloadBadge, badgeProgress, updateAvailable, navOrder, hiddenPages, status, abnormal, perfStats, perfConfig, collapsed, onToggleCollapsed, theme, onToggleTheme }: { page: Page; onPage: (page: Page) => void; downloadBadge?: string; badgeProgress?: number; updateAvailable?: boolean; navOrder: Page[]; hiddenPages: Set<Page>; status: ServerStatus; abnormal: boolean; perfStats: PerformanceStats | null; perfConfig: PerfMonitorConfig; collapsed: boolean; onToggleCollapsed: () => void; theme: string; onToggleTheme: () => void }) {
   const { t } = useI18n();
   const navMeta: Record<Page, { label: string; icon: LucideIcon; badge?: string; badgeProgress?: number }> = {
     models: { label: t("nav.models"), icon: Boxes },
@@ -78,9 +89,9 @@ export function Sidebar({ page, onPage, downloadBadge, badgeProgress, updateAvai
     {/* 收起时仅用 CSS 隐藏（保持挂载）：迷你图的采样历史在收放之间不丢失 */}
     <MiniStatusBar status={status} abnormal={abnormal} perfStats={perfStats} perfConfig={perfConfig} theme={theme} updateAvailable={updateAvailable} onToggleTheme={onToggleTheme} />
   </aside>;
-}
+});
 
-export function Topbar({ page, status, abnormal, busy, serviceStarting, onToggleService, models, modelId, onSelectModel, zenMode, onToggleZenMode }: { page: Page; status: ServerStatus; abnormal: boolean; busy: boolean; serviceStarting?: boolean; onToggleService: () => void; models: ModelAsset[]; modelId: string; onSelectModel: (id: string) => void; zenMode?: boolean; onToggleZenMode?: () => void }) {
+export const Topbar = memo(function Topbar({ page, status, abnormal, busy, serviceStarting, onToggleService, models, modelId, onSelectModel, zenMode, onToggleZenMode }: { page: Page; status: ServerStatus; abnormal: boolean; busy: boolean; serviceStarting?: boolean; onToggleService: () => void; models: ModelAsset[]; modelId: string; onSelectModel: (id: string) => void; zenMode?: boolean; onToggleZenMode?: () => void }) {
   const { t } = useI18n();
   /** 状态融入模型组件：运行中用只读胶囊替代下拉框（绿点 + 模型名称），停止服务后自动还原为可选下拉框 */
   const active = models.find((model) => model.id === status.modelId);
@@ -200,7 +211,7 @@ export function Topbar({ page, status, abnormal, busy, serviceStarting, onToggle
       />
     </header>
   );
-}
+});
 
 export function LogsPage({
   logs,
@@ -312,24 +323,26 @@ export function LogsPage({
 
       {tab === "perf" ? (
         <div className="dock-perf-pane">
-          <InferenceInspector
-            metrics={latestMetrics ?? null}
-            history={inferenceHistory || []}
-            realtime={realtimeSamples || []}
-            mtpEnabled={mtpEnabled}
-            specBackend={specBackend}
-            serviceRunning={status.running}
-            onClearHistory={onClearHistory}
-            mode="page"
-          />
+          <Suspense fallback={null}>
+            <InferenceInspector
+              metrics={latestMetrics ?? null}
+              history={inferenceHistory || []}
+              realtime={realtimeSamples || []}
+              mtpEnabled={mtpEnabled}
+              specBackend={specBackend}
+              serviceRunning={status.running}
+              onClearHistory={onClearHistory}
+              mode="page"
+            />
+          </Suspense>
         </div>
       ) : (
         <div className="console-lines">
           {logs.length ? logs.map((log, index) => {
-            const kind = lineKind(log.stream, log.line);
+            const { kind, time } = getPageLogMeta(log);
             return (
               <div className={cn("log-line", kind)} key={`${log.timestamp}-${index}`}>
-                <span>{timeLabel(log.timestamp)}</span>
+                <span>{time}</span>
                 <em>{kind === "err" ? "ERR" : kind === "warn" ? "WRN" : kind === "system" ? "SYS" : "OUT"}</em>
                 <code>{log.line}</code>
               </div>

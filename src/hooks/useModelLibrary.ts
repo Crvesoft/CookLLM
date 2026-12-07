@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
-import { deleteRegisteredModelFiles, findSplitGroup, getHardwareInfo, inspectGguf, splitInfoFromGroup } from "../tauri";
-import type { PickedFile } from "../tauri";
+import { parseSplitShardName } from "../components/explore/vramFit";
+import { deleteRegisteredModelFiles, findSplitGroup, getHardwareInfo, inspectGguf, linkSplitShard, splitInfoFromGroup } from "../tauri";
+import type { LinkSplitShardResult, PickedFile } from "../tauri";
 import type { AppConfig, ModelAsset, Profile, ServerStatus } from "../types";
 import { ACCENTS, fileName, modelTitle, parseQuantization } from "../utils";
 import type { PersistConfig, Translate } from "./types";
@@ -28,23 +29,31 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
   configRef.current = config;
 
   // 启动后按磁盘实况校准一次分卷快照：用户可能在应用关闭期间补齐/移动了分卷文件。
-  // 只更新 path / sizeBytes / splitInfo，不动预设与其它配置，保证旧配置平滑兼容。
+  // 仅检查分卷命名（-00001-of-00005）或已有 splitInfo 的 GGUF，跳过普通单文件以消除启动期无谓 IPC。
   const splitRefreshRef = useRef(false);
   useEffect(() => {
     if (!configReady || splitRefreshRef.current) return;
     splitRefreshRef.current = true;
+    const candidates = config.models.filter((model) => {
+      if (!model.path.toLowerCase().endsWith(".gguf")) return false;
+      return Boolean(model.splitInfo || parseSplitShardName(fileName(model.path)));
+    });
+    if (!candidates.length) return;
     void (async () => {
-      const updates: ModelAsset[] = [];
-      for (const model of config.models) {
-        if (!model.path.toLowerCase().endsWith(".gguf")) continue;
-        const group = await findSplitGroup(model.path).catch(() => null);
-        const splitInfo = group ? splitInfoFromGroup(group) : undefined;
-        if (!group && !model.splitInfo) continue;
-        const nextPath = group?.primaryPath ?? model.path;
-        const nextSize = group && group.totalBytes > 0 ? group.totalBytes : model.sizeBytes;
-        if (nextPath === model.path && nextSize === model.sizeBytes && JSON.stringify(splitInfo) === JSON.stringify(model.splitInfo)) continue;
-        updates.push({ ...model, path: nextPath, sizeBytes: nextSize, splitInfo });
-      }
+      const checked = await Promise.all(
+        candidates.map(async (model): Promise<ModelAsset | null> => {
+          const group = await findSplitGroup(model.path).catch(() => null);
+          const splitInfo = group ? splitInfoFromGroup(group) : undefined;
+          if (!group && !model.splitInfo) return null;
+          const nextPath = group?.primaryPath ?? model.path;
+          const nextSize = group && group.totalBytes > 0 ? group.totalBytes : model.sizeBytes;
+          if (nextPath === model.path && nextSize === model.sizeBytes && JSON.stringify(splitInfo) === JSON.stringify(model.splitInfo)) {
+            return null;
+          }
+          return { ...model, path: nextPath, sizeBytes: nextSize, splitInfo };
+        }),
+      );
+      const updates = checked.filter((item): item is ModelAsset => item !== null);
       if (!updates.length) return;
       const latest = configRef.current;
       const byId = new Map(updates.map((model) => [model.id, model]));
@@ -431,6 +440,67 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
     void persist({ ...config, preferredModelId: makingDefault ? modelId : undefined }, t(makingDefault ? "toast.launchModelSet" : "toast.launchModelUnset"));
   };
 
+  /** 手动关联/替换分卷 GGUF 的指定分片（支持零空间硬链接与跨盘确认复制），同步更新分卷快照与元数据 */
+  const linkModelSplitShard = async (
+    modelId: string,
+    partIndex: number,
+    sourcePath: string,
+    options?: { overwrite?: boolean; allowCopyFallback?: boolean },
+  ): Promise<LinkSplitShardResult> => {
+    const currentConfig = configRef.current;
+    const target = currentConfig.models.find((item) => item.id === modelId);
+    if (!target) {
+      throw new Error(t("splitModal.modelNotFound"));
+    }
+    if (status.running && status.modelId === modelId) {
+      throw new Error(t("splitModal.stopFirst"));
+    }
+    const result = await linkSplitShard({
+      modelId,
+      primaryPath: target.path,
+      partIndex,
+      sourcePath,
+      overwrite: options?.overwrite,
+      allowCopyFallback: options?.allowCopyFallback,
+    });
+    if (result.mode === "cross_device") {
+      return result;
+    }
+    const group = result.group ?? (await findSplitGroup(target.path).catch(() => null));
+    if (group) {
+      let updated: ModelAsset = {
+        ...target,
+        path: group.primaryPath,
+        sizeBytes: group.totalBytes > 0 ? group.totalBytes : target.sizeBytes,
+        splitInfo: splitInfoFromGroup(group),
+      };
+      if (!updated.splitInfo?.missingParts && target.metadataSource === "filename") {
+        const meta = await inspectGguf(group.primaryPath).catch(() => null);
+        if (meta && (meta.architecture || meta.quantization || meta.parameters)) {
+          updated = {
+            ...updated,
+            architecture: meta.architecture || updated.architecture,
+            quantization: parseQuantization(group.primaryPath, "") || meta.quantization || updated.quantization,
+            parameters: meta.parameters || updated.parameters,
+            metadataSource: "gguf",
+          };
+        }
+      }
+      const latest = configRef.current;
+      const toastMsg =
+        result.mode === "same_file"
+          ? t("toast.splitShardAlreadyLinked", { part: partIndex })
+          : result.mode === "copy"
+            ? t("toast.splitShardCopied", { part: partIndex })
+            : t("toast.splitShardLinked", { part: partIndex });
+      await persist(
+        { ...latest, models: latest.models.map((item) => (item.id === modelId ? updated : item)) },
+        toastMsg,
+      );
+    }
+    return result;
+  };
+
   return {
     query, setQuery,
     menuModelId, setMenuModelId,
@@ -440,6 +510,6 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
     filteredModels,
     addModelFromPaths, removeModel, reorderModels, removeMultipleModels,
     upsertProfile, saveProfile, createProfiles, deleteProfile, reorderProfiles, deleteMultipleProfiles,
-    duplicateProfile, setDefaultProfile, renameModel, updateModelTags, setDefaultModel,
+    duplicateProfile, setDefaultProfile, renameModel, updateModelTags, setDefaultModel, linkModelSplitShard,
   };
 }

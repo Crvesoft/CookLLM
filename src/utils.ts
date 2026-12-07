@@ -422,30 +422,38 @@ export function parseInferenceLogFragments(line: string): LogTimingFragment[] {
       return fragments;
     }
 
-    // B. 实时 Prefill 进度行
+    // B. 实时 Prefill 进度行：
+    // - 有实际进度: "[strata] reading the prompt: 12,000 of 51,200 tokens, 5 s so far"
+    // - 刚开始尚无进度(无 of): "[strata] reading the prompt: 51,200 tokens, 1 s so far"（数字是总 prompt，不可误算成已读速率）
     const strataPrefillMatch = line.match(/^\s*\[strata\]\s+reading\s+the\s+prompt:\s*([\d,]+)(?:\s+of\s+([\d,]+))?\s+tokens,\s*([0-9.]+)\s*s\b/i);
     if (strataPrefillMatch) {
-      const doneTokens = parseInt(strataPrefillMatch[1].replace(/,/g, ""), 10);
-      const totalTokens = strataPrefillMatch[2] ? parseInt(strataPrefillMatch[2].replace(/,/g, ""), 10) : doneTokens;
+      const hasProgress = Boolean(strataPrefillMatch[2]);
+      const firstCount = parseInt(strataPrefillMatch[1].replace(/,/g, ""), 10);
+      const totalTokens = strataPrefillMatch[2] ? parseInt(strataPrefillMatch[2].replace(/,/g, ""), 10) : firstCount;
       const elapsedSec = parseFloat(strataPrefillMatch[3]);
-      const speed = elapsedSec > 0 && doneTokens > 0 ? Number((doneTokens / elapsedSec).toFixed(1)) : undefined;
       if (totalTokens > 0) {
         fragments.push({
           type: "cache",
           totalPromptTokens: totalTokens,
         });
       }
-      fragments.push({
-        type: "prefill",
-        tokens: doneTokens,
-        timeMs: Math.round(elapsedSec * 1000),
-        speed,
-      });
+      if (hasProgress) {
+        const speed = elapsedSec > 0 && firstCount > 0 ? Number((firstCount / elapsedSec).toFixed(1)) : undefined;
+        fragments.push({
+          type: "prefill",
+          tokens: firstCount,
+          timeMs: elapsedSec > 0 ? Math.round(elapsedSec * 1000) : undefined,
+          speed,
+        });
+      }
       return fragments;
     }
 
-    // C. 实时 Decode / 思考 / 回答进度行（每秒输出）
-    const strataDecodeMatch = line.match(/^\s*\[strata\]\s+(?:thinking|writing|answering|tool\s+call[^:]*):\s*([\d,]+)\s+of\b.*?,\s*([0-9.]+)\s*tok\/s/i);
+    // C. 实时 Decode / 思考 / 回答 / 工具调用进度行（每秒输出）
+    // 覆盖全部 server.py phase：thinking / answering / writing a tool call: <tool> / tool call complete / 首字过渡态 reading the prompt
+    const strataDecodeMatch = line.match(
+      /^\s*\[strata\]\s+(?:thinking|answering|tool\s+call[^:]*|reading\s+the\s+prompt|writing(?:\s+a\s+tool\s+call:\s*.+?)?):\s*([\d,]+)\s+of\s+(?:max|budget)\b[^,]*,\s*([0-9.]+)\s*tok\/s/i,
+    );
     if (strataDecodeMatch) {
       fragments.push({
         type: "decode_progress",
@@ -455,7 +463,28 @@ export function parseInferenceLogFragments(line: string): LogTimingFragment[] {
       return fragments;
     }
 
-    // D. 其他 [strata] 信息/配置行直接忽略，避免落入通用速度正则污染指标
+    // D. 请求完成前端汇总行（"[strata] done: 6120 tokens in 50 s (128.4 tok/s) (stop, cancel=False)..."）
+    // 注意：正常请求结束时此行早于 echo_requests 输出的 "[strata] request prompt ..." 约 0~200ms，
+    // 因此仅作非终结进度更新（不发 task_end），避免把一轮拆成两轮；若异常/取消未触发 request 行，
+    // 由空闲兜底超时自动收尾归档，确保至少保留产出 token 与速率。
+    const strataDoneMatch = line.match(
+      /^\s*\[strata\]\s+done:\s*([\d,]+)\s+tokens\s+in\s+([0-9.]+)\s*s\s*\(([^)]*)\)/i,
+    );
+    if (strataDoneMatch) {
+      const doneTokens = parseInt(strataDoneMatch[1].replace(/,/g, ""), 10);
+      const speedMatch = strataDoneMatch[3].match(/([0-9.]+)\s*tok\/s/i);
+      const speed = speedMatch ? parseFloat(speedMatch[1]) : undefined;
+      if (doneTokens > 0 || speed != null) {
+        fragments.push({
+          type: "decode_progress",
+          tokens: doneTokens > 0 ? doneTokens : undefined,
+          speed,
+        });
+      }
+      return fragments;
+    }
+
+    // E. 其他 [strata] 信息/配置行直接忽略，避免落入通用速度正则污染指标
     return fragments;
   }
 
@@ -945,6 +974,13 @@ export class InferenceTracker {
           this.current.decodeTimeMs = frag.timeMs;
         } else if (frag.tokens != null && frag.speed != null && frag.speed > 0) {
           this.current.decodeTimeMs = Math.round((frag.tokens / frag.speed) * 1000);
+        }
+        if (this.current.decodeStartAt == null && this.current.decodeTokens != null && this.current.decodeTokens > 0) {
+          const rate = this.current.decodeTps;
+          this.current.decodeStartAt =
+            rate != null && rate > 0
+              ? Math.round(now - (this.current.decodeTokens / rate) * 1000)
+              : now;
         }
         // 如果是从任务启动到第一次收到生成心跳，计算实际首字延迟（TTFT）与预热耗时
         if (this.current.taskStartTime && this.current.ttftMs == null) {
@@ -1511,6 +1547,93 @@ export function extractLlamaSlotSample(data: unknown): LlamaSlotSample {
   };
 }
 
+/**
+ * 从 PolyStrata（原版与 KVMem）的 /metrics（及旧版 /status 降级）提取实时累计计数器。
+ * - /metrics.totals 在请求结束后累加 output_tokens / (prompt_tokens - reused)，
+ *   进行中再叠加 live.generated 与 live.prompt_read（或进入 generating 后的新增 prompt），
+ *   构造跨越「预热 → 生成 → 空闲」全局单调递增计数器，使 1s 实时 Prefill / Decode 曲线
+ *   在长预热、首秒、收尾及 <2s 短请求下都能完整采样，不再恒为 0。
+ */
+export function extractPolystrataMetricsSample(
+  metrics: unknown,
+  fallbackStatus?: unknown,
+): Omit<RealtimeThroughputInput, "now"> {
+  const num = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+  const optNum = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+  const m = metrics && typeof metrics === "object" ? (metrics as Record<string, any>) : null;
+  const live = m?.live && typeof m.live === "object" ? (m.live as Record<string, any>) : null;
+  const totals = m?.totals && typeof m.totals === "object" ? (m.totals as Record<string, any>) : null;
+
+  if (live && totals) {
+    const state = typeof live.state === "string" ? live.state.toLowerCase() : "";
+    const slots = Array.isArray(live.slots) ? (live.slots as Array<Record<string, any>>) : null;
+    const busySlots = slots ? slots.filter((s) => s && s.state && s.state !== "idle") : null;
+    const active = Boolean(
+      state === "reading"
+      || state === "generating"
+      || (typeof live.running === "number" && live.running > 0)
+      || (busySlots && busySlots.length > 0),
+    );
+
+    const baseDecode = optNum(totals.output_tokens);
+    const totalPrompt = optNum(totals.prompt_tokens);
+    const basePrefill = totalPrompt != null ? Math.max(0, totalPrompt - num(totals.reused)) : null;
+
+    let liveDecode = 0;
+    let livePrefill = 0;
+    if (active) {
+      if (busySlots && busySlots.length > 0) {
+        for (const slot of busySlots) {
+          liveDecode += num(slot.generated);
+          if (slot.state === "reading") {
+            livePrefill += num(slot.prompt_read);
+          } else {
+            livePrefill += num(slot.prompt_tokens);
+          }
+        }
+      } else {
+        liveDecode = num(live.generated);
+        const reused = num(live.reused);
+        if (state === "reading") {
+          // reading 阶段 live.prompt_read 为 null 表示尚未收到首块进度，必须记 0 避免把总长误当已读
+          const read = optNum(live.prompt_read);
+          livePrefill = read != null ? Math.max(0, read - reused) : 0;
+        } else {
+          // generating 阶段 prompt 已读完（live.prompt_read 会被置为 null），以本轮新增 prompt 计数
+          const promptTok = optNum(live.prompt_tokens);
+          livePrefill = promptTok != null ? Math.max(0, promptTok - reused) : 0;
+        }
+      }
+    }
+
+    // 短 Prefill（<1s）在首个 generating 采样点一次性跳变：用引擎本轮实测 prefill_tok_s_mean 避免摊平到 1s 被低估；
+    // 长 Prefill（reading 阶段）走逐秒 Δtokens/Δt 反映实时速率变化。
+    const prefillMean = optNum(live.prefill_tok_s_mean);
+    const prefillRateHint = active && state === "generating" && prefillMean != null && prefillMean > 0
+      ? prefillMean
+      : null;
+
+    return {
+      active,
+      decodeTokens: baseDecode != null ? baseDecode + liveDecode : (active ? liveDecode : null),
+      prefillTokens: basePrefill != null ? basePrefill + livePrefill : (active ? livePrefill : null),
+      prefillRateHint,
+    };
+  }
+
+  // 兼容降级：旧版 PolyStrata 无 /metrics 时退回 /status（保留结束后的最终 generated 以支持尾段补发）
+  const st = fallbackStatus && typeof fallbackStatus === "object" ? (fallbackStatus as Record<string, any>) : null;
+  const busy = Boolean(st?.busy);
+  const generated = optNum(st?.generated);
+  return {
+    active: busy,
+    decodeTokens: generated,
+    prefillTokens: null,
+    prefillRateHint: null,
+  };
+}
+
 export class RealtimeThroughputSampler {
   private base: { at: number; decode: number | null; prefill: number | null; taskKey: string | null } | null = null;
 
@@ -1538,21 +1661,20 @@ export class RealtimeThroughputSampler {
       // llama.cpp 空闲时 /slots 不返回计数（decode/prefill 为 null），天然不会误报。
       const prev = this.base;
       const idleDtSec = prev ? (input.now - prev.at) / 1000 : 0;
+      const hasDecode = decode != null && prev?.decode != null;
+      const hasPrefill = prefill != null && prev?.prefill != null;
       if (
         !prev ||
         prev.taskKey !== taskKey ||
         !(idleDtSec > 0) ||
         idleDtSec > 3 ||
-        decode == null ||
-        prefill == null ||
-        prev.decode == null ||
-        prev.prefill == null
+        (!hasDecode && !hasPrefill)
       ) {
         rebase();
         return zero;
       }
-      const dDecode = decode - prev.decode;
-      const dPrefill = prefill - prev.prefill;
+      const dDecode = hasDecode ? decode - prev.decode! : 0;
+      const dPrefill = hasPrefill ? prefill - prev.prefill! : 0;
       rebase();
       if (dDecode < 0 || dPrefill < 0) return zero;
       return {

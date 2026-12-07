@@ -82,6 +82,12 @@
   border-color: #6a3041
 }
 
+.hf-vram-tag.aux {
+  color: #c4b5fd;
+  background: #1f1933;
+  border-color: #4c3b7a
+}
+
 .hf-download-btn.queued {
   color: #62dca7;
   border-color: #2b5948;

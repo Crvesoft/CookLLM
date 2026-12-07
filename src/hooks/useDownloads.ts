@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
-import { parseSplitShardName } from "../components/explore/vramFit";
+import { isNgramAuxFile, parseSplitShardName } from "../components/explore/vramFit";
 import { findSplitGroup, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, pickModelsDir, removeLocalFile, revealInFolder } from "../tauri";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, DownloadErrorCode, DownloadErrorPayload, ModelAsset, ModelDownloadProgress } from "../types";
 import { ACCENTS, fileName, parseQuantization } from "../utils";
@@ -132,6 +132,12 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
       if (fileBaseName.toLowerCase().includes("mmproj")) {
         patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
         setToast(t("toast.downloadDoneMmproj", { name: fileBaseName }));
+        return;
+      }
+      // 独立 N-gram / Engram 共享嵌入表（如 Qwen4-35B-A3B-ngram-BF16.gguf）不作为独立模型入库，供模型仓库手动关联为分卷
+      if (isNgramAuxFile(fileBaseName)) {
+        patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
+        setToast(t("toast.downloadDoneNgram", { name: fileBaseName }));
         return;
       }
 

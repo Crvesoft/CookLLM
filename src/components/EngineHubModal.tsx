@@ -123,6 +123,7 @@ export default function EngineHubModal({
 
   // 选中切换时同步到表单并探测；探测结果只用于展示，持久化仅由保存按钮触发
   useEffect(() => {
+    if (!open) return;
     if (selectedEngine) {
       setDraftName(selectedEngine.name);
       setDraftPath(selectedEngine.path);
@@ -140,7 +141,7 @@ export default function EngineHubModal({
         setProbeStatus(null);
       }
     }
-  }, [selectedEngine]);
+  }, [open, selectedEngine]);
 
   // 探测到的运行时元数据与已保存值不同：允许通过保存按钮显式更新
   const probeChanged = Boolean(

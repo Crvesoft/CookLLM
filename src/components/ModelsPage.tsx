@@ -1,27 +1,32 @@
-import { AlertTriangle, Box, Check, ChevronDown, Cpu, Database, Gauge, Globe, HardDrive, Layers3, LayoutGrid, List, ListChecks, Loader2, MemoryStick, MoreHorizontal, PenLine, Pencil, Play, Plus, Power, Search, SlidersHorizontal, Star, Tag, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, Box, Check, ChevronDown, Cpu, Database, Gauge, Globe, HardDrive, Layers3, LayoutGrid, Link2, List, ListChecks, Loader2, MemoryStick, MoreHorizontal, PenLine, Pencil, Play, Plus, Power, Search, SlidersHorizontal, Star, Tag, Trash2 } from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { usePointerReorder, type CardHandlers } from "../hooks/usePointerReorder";
+import type { LinkSplitShardResult } from "../tauri";
 import type { AppConfig, ModelAsset, Profile, ServerStatus } from "../types";
-import { cn, copyTextToClipboard, fileName, formatBytes, modelTitle } from "../utils";
+import { cn, fileName, formatBytes, modelTitle } from "../utils";
 import ConfirmModal from "./ConfirmModal";
 import ModelTagModal from "./ModelTagModal";
 import LanAccessModal from "./LanAccessModal";
+import SplitShardModal from "./SplitShardModal";
 import { ModelFormatBadge } from "./ModelFormatBadge";
+import { parseSplitShardName } from "./explore/vramFit";
 
 interface Props {
   config: AppConfig; models: ModelAsset[]; status: ServerStatus; selectedProfiles: Record<string, string>; busy: boolean; serviceStarting?: boolean; startingModelId?: string | null; query: string; onQuery: (value: string) => void;
   onAddModel: () => void; onSelectProfile: (modelId: string, profileId: string) => void; onStart: (model: ModelAsset) => void; onStop: () => void;
   onEditProfile: (model: ModelAsset, profile: Profile) => void; onAddProfile: (model: ModelAsset) => void; onRenameModel: (modelId: string, displayName: string) => void;
   onUpdateModelTags: (modelId: string, quantization: string, tags: string[], nextPool?: string[]) => void;
-  onSetDefaultModel: (modelId: string) => void; onReorderModel: (orderedIds: string[]) => void; onDeleteMultipleModels: (ids: string[], deleteFiles?: boolean) => Promise<boolean>;
+  onSetDefaultModel: (modelId: string) => void;
+  onLinkSplitShard: (modelId: string, partIndex: number, sourcePath: string, options?: { overwrite?: boolean; allowCopyFallback?: boolean }) => Promise<LinkSplitShardResult>;
+  onReorderModel: (orderedIds: string[]) => void; onDeleteMultipleModels: (ids: string[], deleteFiles?: boolean) => Promise<boolean>;
   onOpenProfiles: () => void; menuModelId: string | null; onMenuModel: (id: string | null) => void; onRemoveModel: (id: string, deleteFiles?: boolean) => Promise<boolean>;
   /** 下载完成后刚导入的模型 id（卡片显示「刚刚导入」Badge） */
   justImportedIds: Set<string>;
   onToast?: (msg: string) => void;
 }
 
-export default function ModelsPage(props: Props) {
+const ModelsPage = memo(function ModelsPage(props: Props) {
   const { t } = useI18n();
   const totalBytes = props.config.models.reduce((sum, model) => sum + model.sizeBytes, 0);
   const profileCount = props.config.models.reduce((sum, model) => sum + model.profiles.length, 0);
@@ -35,6 +40,7 @@ export default function ModelsPage(props: Props) {
   } | null>(null);
   const [removing, setRemoving] = useState(false);
   const [tagModalModel, setTagModalModel] = useState<ModelAsset | null>(null);
+  const [splitModalModelId, setSplitModalModelId] = useState<string | null>(null);
   const [lanModalTarget, setLanModalTarget] = useState<{ model: ModelAsset; profile?: Profile } | null>(null);
   /** 视图模式：卡片网格 / 紧凑列表（本地持久化） */
   const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
@@ -192,6 +198,7 @@ export default function ModelsPage(props: Props) {
         onAddProfile: props.onAddProfile,
         onRenameModel: props.onRenameModel,
         onOpenTagModal: () => setTagModalModel(model),
+        onOpenSplitModal: () => setSplitModalModelId(model.id),
         onSetDefaultModel: props.onSetDefaultModel,
         onRemove: () => requestRemoveModels([model], false),
         selectMode,
@@ -295,6 +302,19 @@ export default function ModelsPage(props: Props) {
         }}
       />
     )}
+    {splitModalModelId && (() => {
+      const targetModel = props.config.models.find((item) => item.id === splitModalModelId);
+      if (!targetModel) return null;
+      return (
+        <SplitShardModal
+          model={targetModel}
+          modelsDir={props.config.modelsDir}
+          isRunning={props.status.running && props.status.modelId === targetModel.id}
+          onLinkShard={props.onLinkSplitShard}
+          onClose={() => setSplitModalModelId(null)}
+        />
+      );
+    })()}
     {lanModalTarget && (
       <LanAccessModal
         isOpen={Boolean(lanModalTarget)}
@@ -307,18 +327,20 @@ export default function ModelsPage(props: Props) {
       />
     )}
   </>;
-}
+});
+
+export default ModelsPage;
 
 interface ModelItemProps {
   model: ModelAsset; profiles: Profile[]; selectedProfileId?: string; isDefaultModel: boolean; isRunning: boolean; isStarting: boolean; busy: boolean; menuOpen: boolean;
   onMenu: () => void; onSelectProfile: (id: string) => void; onStart: () => void; onStop: () => void; onEditProfile: (model: ModelAsset, profile: Profile) => void; onAddProfile: (model: ModelAsset) => void;
-  onRenameModel: (modelId: string, displayName: string) => void; onOpenTagModal: () => void; onSetDefaultModel: (modelId: string) => void; onRemove: () => void;
+  onRenameModel: (modelId: string, displayName: string) => void; onOpenTagModal: () => void; onOpenSplitModal: () => void; onSetDefaultModel: (modelId: string) => void; onRemove: () => void;
   selectMode: boolean; isSelected: boolean; isJustImported: boolean; isDragging: boolean; cardHandlers: CardHandlers;
   onToggleSelect: () => void;
   onOpenApiAccess: () => void;
 }
 
-function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
+function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onOpenSplitModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
   const { t } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -328,6 +350,7 @@ function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunni
   const isBasalt = Boolean(model.path?.toLowerCase().endsWith(".basalt") || model.metadataSource === "basalt");
   const isNinfer = !isBasalt && Boolean(model.path?.toLowerCase().endsWith(".ninfer") || model.metadataSource === "ninfer" || model.architecture?.toUpperCase() === "NINFER");
   const modelFormat = isBasalt ? "basalt" : isNinfer ? "ninfer" : "gguf";
+  const isSplitModel = Boolean(model.splitInfo || parseSplitShardName(fileName(model.path)));
   const mmprojPath = selected?.mmprojPath?.trim();
   const hasMmproj = Boolean(mmprojPath);
   const isMmprojRam = Boolean(selected?.noMmprojOffload);
@@ -338,22 +361,27 @@ function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunni
     onClick={selectMode ? onToggleSelect : undefined}>
     {isDefaultModel && <span className="corner-flag"><Star size={10} fill="currentColor" /></span>}
     <span className={cn("card-select-check", isSelected && "checked")} aria-hidden="true"><Check size={13} strokeWidth={2.5} /></span>
-    <div className="model-card-top"><ModelFormatBadge format={modelFormat} /><div className="model-title"><div>{renaming ? <input className="model-rename-input" autoFocus value={draftName} placeholder={modelTitle(model)} onChange={(e) => setDraftName(e.target.value)} onBlur={commitRename} onKeyDown={(e) => { if (e.key === "Enter") commitRename(); if (e.key === "Escape") { setRenaming(false); } }} /> : <h3>{modelTitle(model)}</h3>}{isRunning && !isStarting && <span className="live-badge" title={t("card.viewApiEndpoint")} style={{ cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); onOpenApiAccess(); }}><i />LIVE</span>}</div><p title={model.path}>{fileName(model.path)}</p></div><div className="model-menu-wrap" onClick={(event) => event.stopPropagation()}>{isJustImported && <span className="just-imported-badge"><Check size={10} />{t("models.justImported")}</span>}<button className="ghost-icon" onClick={onMenu}><MoreHorizontal size={18} /></button>{menuOpen && <div className="context-menu"><button onClick={() => { onSetDefaultModel(model.id); onMenu(); }}><Star size={14} />{isDefaultModel ? t("card.unsetDefault") : t("card.setDefault")}</button><button onClick={() => { setDraftName(modelTitle(model)); setRenaming(true); onMenu(); }}><PenLine size={14} />{t("card.renameModel")}</button><button onClick={() => { onMenu(); onOpenTagModal(); }}><Tag size={14} />{t("card.customTags")}</button><button onClick={() => { onMenu(); if (selected) onEditProfile(model, selected); else onAddProfile(model); }}><Pencil size={14} />{selected ? t("card.editProfile") : t("newProfile")}</button><button onClick={() => { onOpenApiAccess(); onMenu(); }}><Globe size={14} />{t("card.viewApiEndpoint")}</button><button className="danger" onClick={() => { onMenu(); onRemove(); }}><Trash2 size={14} />{t("card.removeModel")}</button></div>}</div></div>
+    <div className="model-card-top"><ModelFormatBadge format={modelFormat} /><div className="model-title"><div>{renaming ? <input className="model-rename-input" autoFocus value={draftName} placeholder={modelTitle(model)} onChange={(e) => setDraftName(e.target.value)} onBlur={commitRename} onKeyDown={(e) => { if (e.key === "Enter") commitRename(); if (e.key === "Escape") { setRenaming(false); } }} /> : <h3>{modelTitle(model)}</h3>}{isRunning && !isStarting && <span className="live-badge" title={t("card.viewApiEndpoint")} style={{ cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); onOpenApiAccess(); }}><i />LIVE</span>}</div><p title={model.path}>{fileName(model.path)}</p></div><div className="model-menu-wrap" onClick={(event) => event.stopPropagation()}>{isJustImported && <span className="just-imported-badge"><Check size={10} />{t("models.justImported")}</span>}<button className="ghost-icon" onClick={onMenu}><MoreHorizontal size={18} /></button>{menuOpen && <div className="context-menu"><button onClick={() => { onSetDefaultModel(model.id); onMenu(); }}><Star size={14} />{isDefaultModel ? t("card.unsetDefault") : t("card.setDefault")}</button><button onClick={() => { setDraftName(modelTitle(model)); setRenaming(true); onMenu(); }}><PenLine size={14} />{t("card.renameModel")}</button><button onClick={() => { onMenu(); onOpenTagModal(); }}><Tag size={14} />{t("card.customTags")}</button>{isSplitModel && <button onClick={() => { onMenu(); onOpenSplitModal(); }}><Link2 size={14} />{t("card.linkSplitShard")}</button>}<button onClick={() => { onMenu(); if (selected) onEditProfile(model, selected); else onAddProfile(model); }}><Pencil size={14} />{selected ? t("card.editProfile") : t("newProfile")}</button><button onClick={() => { onOpenApiAccess(); onMenu(); }}><Globe size={14} />{t("card.viewApiEndpoint")}</button><button className="danger" onClick={() => { onMenu(); onRemove(); }}><Trash2 size={14} />{t("card.removeModel")}</button></div>}</div></div>
     <div className="model-tags">
       {model.splitInfo && (
-        <span
-          className={cn("split-badge", model.splitInfo.missingParts?.length ? "incomplete" : "complete")}
+        <button
+          type="button"
+          className={cn("split-badge clickable", model.splitInfo.missingParts?.length ? "incomplete" : "complete")}
           title={
             model.splitInfo.missingParts?.length
               ? t("model.splitMissingTooltip", { missing: model.splitInfo.missingParts.join(", "), total: model.splitInfo.total })
               : t("model.splitCompleteTooltip", { count: model.splitInfo.total })
           }
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenSplitModal();
+          }}
         >
           {model.splitInfo.missingParts?.length ? <AlertTriangle size={11} /> : <Layers3 size={11} />}
           {model.splitInfo.missingParts?.length
             ? t("model.splitBadgeMissing", { found: model.splitInfo.found, total: model.splitInfo.total, missingCount: model.splitInfo.total - model.splitInfo.found })
             : t("model.splitBadge", { found: model.splitInfo.found, total: model.splitInfo.total })}
-        </span>
+        </button>
       )}
       <span>{model.parameters}</span>
       <span
@@ -408,7 +436,7 @@ function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunni
   </article>;
 }
 
-function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
+function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onOpenSplitModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
   const { t } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -418,6 +446,7 @@ function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunnin
   const isBasalt = Boolean(model.path?.toLowerCase().endsWith(".basalt") || model.metadataSource === "basalt");
   const isNinfer = !isBasalt && Boolean(model.path?.toLowerCase().endsWith(".ninfer") || model.metadataSource === "ninfer" || model.architecture?.toUpperCase() === "NINFER");
   const modelFormat = isBasalt ? "basalt" : isNinfer ? "ninfer" : "gguf";
+  const isSplitModel = Boolean(model.splitInfo || parseSplitShardName(fileName(model.path)));
   const mmprojPath = selected?.mmprojPath?.trim();
   const hasMmproj = Boolean(mmprojPath);
   const isMmprojRam = Boolean(selected?.noMmprojOffload);
@@ -443,19 +472,24 @@ function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunnin
     <div className="model-row-specs">
       <div className="model-tags">
       {model.splitInfo && (
-        <span
-          className={cn("split-badge", model.splitInfo.missingParts?.length ? "incomplete" : "complete")}
+        <button
+          type="button"
+          className={cn("split-badge clickable", model.splitInfo.missingParts?.length ? "incomplete" : "complete")}
           title={
             model.splitInfo.missingParts?.length
               ? t("model.splitMissingTooltip", { missing: model.splitInfo.missingParts.join(", "), total: model.splitInfo.total })
               : t("model.splitCompleteTooltip", { count: model.splitInfo.total })
           }
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenSplitModal();
+          }}
         >
           {model.splitInfo.missingParts?.length ? <AlertTriangle size={11} /> : <Layers3 size={11} />}
           {model.splitInfo.missingParts?.length
             ? t("model.splitBadgeMissing", { found: model.splitInfo.found, total: model.splitInfo.total, missingCount: model.splitInfo.total - model.splitInfo.found })
             : t("model.splitBadge", { found: model.splitInfo.found, total: model.splitInfo.total })}
-        </span>
+        </button>
       )}
         <span>{model.parameters}</span>
         <span
@@ -509,7 +543,7 @@ function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunnin
       </div>
       <div className="model-menu-wrap">
         <button className="ghost-icon" onClick={onMenu}><MoreHorizontal size={18} /></button>
-        {menuOpen && <div className="context-menu"><button onClick={() => { onSetDefaultModel(model.id); onMenu(); }}><Star size={14} />{isDefaultModel ? t("card.unsetDefault") : t("card.setDefault")}</button><button onClick={() => { setDraftName(modelTitle(model)); setRenaming(true); onMenu(); }}><PenLine size={14} />{t("card.renameModel")}</button><button onClick={() => { onMenu(); onOpenTagModal(); }}><Tag size={14} />{t("card.customTags")} </button><button onClick={() => { onMenu(); if (selected) onEditProfile(model, selected); else onAddProfile(model); }}><Pencil size={14} />{selected ? t("card.editProfile") : t("newProfile")}</button><button onClick={() => { onOpenApiAccess(); onMenu(); }}><Globe size={14} />{t("card.viewApiEndpoint")}</button><button className="danger" onClick={() => { onMenu(); onRemove(); }}><Trash2 size={14} />{t("card.removeModel")}</button></div>}
+        {menuOpen && <div className="context-menu"><button onClick={() => { onSetDefaultModel(model.id); onMenu(); }}><Star size={14} />{isDefaultModel ? t("card.unsetDefault") : t("card.setDefault")}</button><button onClick={() => { setDraftName(modelTitle(model)); setRenaming(true); onMenu(); }}><PenLine size={14} />{t("card.renameModel")}</button><button onClick={() => { onMenu(); onOpenTagModal(); }}><Tag size={14} />{t("card.customTags")} </button>{isSplitModel && <button onClick={() => { onMenu(); onOpenSplitModal(); }}><Link2 size={14} />{t("card.linkSplitShard")}</button>}<button onClick={() => { onMenu(); if (selected) onEditProfile(model, selected); else onAddProfile(model); }}><Pencil size={14} />{selected ? t("card.editProfile") : t("newProfile")}</button><button onClick={() => { onOpenApiAccess(); onMenu(); }}><Globe size={14} />{t("card.viewApiEndpoint")}</button><button className="danger" onClick={() => { onMenu(); onRemove(); }}><Trash2 size={14} />{t("card.removeModel")}</button></div>}
       </div>
     </div>
   </article>;

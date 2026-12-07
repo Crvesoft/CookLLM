@@ -36,48 +36,287 @@ pub(crate) struct PerformanceStats {
     memory_total_mb: Option<f64>,
 }
 
-/// nvidia-smi 路径缓存（None = 本会话未找到，避免每轮重复拉起 cmd 搜索 PATH）。
-static SMI_PATH_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// nvidia-smi 路径缓存（OnceLock 缓存查找结果，包括「未找到」情形，避免无 N 卡机器重复拉起 cmd 搜索 PATH）。
+static SMI_PATH_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// 防止 GPU 查询堆积：上一轮还没返回时直接跳过本轮。
 static GPU_QUERY_BUSY: AtomicBool = AtomicBool::new(false);
 
-fn find_nvidia_smi() -> Option<PathBuf> {
-    let mut cache = SMI_PATH_CACHE.lock().ok()?;
-    if let Some(path) = cache.as_ref() {
-        return Some(path.clone());
+/// Windows 下动态加载驱动自带的 nvml.dll 直采 GPU 指标（微秒级、零子进程，无需额外依赖）。
+/// 加载或初始化失败时静默返回 None，上层自动回退到 nvidia-smi.exe。
+#[cfg(windows)]
+mod nvml {
+    use super::GpuStats;
+    use std::ffi::{c_char, c_void, CStr, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const NVML_SUCCESS: i32 = 0;
+    const NVML_TEMPERATURE_GPU: u32 = 0;
+
+    #[repr(C)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
     }
-    // 1) NVIDIA 驱动把 nvidia-smi 随 System32 安装，优先直取（零额外进程）
-    let found = std::env::var("SystemRoot")
-        .ok()
-        .map(|root| PathBuf::from(root).join(r"system32\nvidia-smi.exe"))
-        .filter(|path| path.exists())
-        // 2) 兜底：PATH 搜索（Windows `where`）
-        .or_else(|| {
-            let mut command = std::process::Command::new("cmd");
-            command.args(["/C", "where", "nvidia-smi"]);
-            // CREATE_NO_WINDOW：GUI 进程拉起控制台程序 cmd 会新建一个可见控制台窗口
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
+
+    #[repr(C)]
+    struct NvmlUtilization {
+        gpu: u32,
+        memory: u32,
+    }
+
+    type FnInit = unsafe extern "C" fn() -> i32;
+    type FnGetHandle = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+    type FnGetMemory = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
+    type FnGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+    type FnGetPower = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+    type FnGetTemp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+    type FnGetStr = unsafe extern "C" fn(*mut c_void, *mut c_char, u32) -> i32;
+    type FnGetComputeCap = unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32;
+
+    pub(super) struct NvmlApi {
+        device0: *mut c_void,
+        get_handle: FnGetHandle,
+        get_memory: FnGetMemory,
+        get_util: Option<FnGetUtil>,
+        get_power: Option<FnGetPower>,
+        get_power_limit: Option<FnGetPower>,
+        get_temp: Option<FnGetTemp>,
+        get_name: Option<FnGetStr>,
+        get_uuid: Option<FnGetStr>,
+        get_compute_cap: Option<FnGetComputeCap>,
+    }
+
+    // NVML API 官方文档保证句柄与查询调用线程安全；DLL 句柄在进程生命周期内常驻不卸载。
+    unsafe impl Send for NvmlApi {}
+    unsafe impl Sync for NvmlApi {}
+
+    unsafe fn load_sym<T>(module: *mut c_void, names: &[&[u8]]) -> Option<T> {
+        for name in names {
+            let ptr = GetProcAddress(module, name.as_ptr());
+            if let Some(func) = ptr {
+                return Some(std::mem::transmute_copy(&func));
             }
-            let output = command.output().ok()?;
-            if !output.status.success() {
+        }
+        None
+    }
+
+    fn load_nvml_dll() -> *mut c_void {
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+        if let Ok(root) = std::env::var("SystemRoot") {
+            candidates.push(PathBuf::from(root).join(r"System32\nvml.dll"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join(r"NVIDIA Corporation\NVSMI\nvml.dll"));
+        }
+        candidates.push(PathBuf::from("nvml.dll"));
+
+        for path in candidates {
+            let wide: Vec<u16> = OsStr::new(&path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if !handle.is_null() {
+                return handle;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    pub(super) fn get() -> Option<&'static NvmlApi> {
+        static INSTANCE: OnceLock<Option<NvmlApi>> = OnceLock::new();
+        INSTANCE
+            .get_or_init(|| unsafe {
+                let module = load_nvml_dll();
+                if module.is_null() {
+                    return None;
+                }
+                let init: FnInit = load_sym(module, &[b"nvmlInit_v2\0", b"nvmlInit\0"])?;
+                if init() != NVML_SUCCESS {
+                    return None;
+                }
+                let get_handle: FnGetHandle = load_sym(
+                    module,
+                    &[b"nvmlDeviceGetHandleByIndex_v2\0", b"nvmlDeviceGetHandleByIndex\0"],
+                )?;
+                let get_memory: FnGetMemory = load_sym(module, &[b"nvmlDeviceGetMemoryInfo\0"])?;
+                let mut device0: *mut c_void = std::ptr::null_mut();
+                if get_handle(0, &mut device0) != NVML_SUCCESS || device0.is_null() {
+                    return None;
+                }
+                Some(NvmlApi {
+                    device0,
+                    get_handle,
+                    get_memory,
+                    get_util: load_sym(module, &[b"nvmlDeviceGetUtilizationRates\0"]),
+                    get_power: load_sym(module, &[b"nvmlDeviceGetPowerUsage\0"]),
+                    get_power_limit: load_sym(
+                        module,
+                        &[
+                            b"nvmlDeviceGetEnforcedPowerLimit\0",
+                            b"nvmlDeviceGetPowerManagementLimit\0",
+                        ],
+                    ),
+                    get_temp: load_sym(module, &[b"nvmlDeviceGetTemperature\0"]),
+                    get_name: load_sym(module, &[b"nvmlDeviceGetName\0"]),
+                    get_uuid: load_sym(module, &[b"nvmlDeviceGetUUID\0"]),
+                    get_compute_cap: load_sym(module, &[b"nvmlDeviceGetCudaComputeCapability\0"]),
+                })
+            })
+            .as_ref()
+    }
+
+    pub(super) fn query_stats() -> Option<GpuStats> {
+        let api = get()?;
+        let (memory_total_mb, memory_used_mb) = query_vram_mb_inner(api)
+            .map(|(total, used, _)| (Some(total), Some(used)))
+            .unwrap_or((None, None));
+        let util_percent = api.get_util.and_then(|f| {
+            let mut u = NvmlUtilization { gpu: 0, memory: 0 };
+            (unsafe { f(api.device0, &mut u) } == NVML_SUCCESS).then_some(u.gpu as f64)
+        });
+        // 功耗保留 1 位小数（与 nvidia-smi 读数粒度一致，减少无意义浮点微抖动）
+        let power_watts = api.get_power.and_then(|f| {
+            let mut mw: u32 = 0;
+            (unsafe { f(api.device0, &mut mw) } == NVML_SUCCESS)
+                .then_some(((mw as f64 / 100.0).round()) / 10.0)
+        });
+        let power_limit_watts = api.get_power_limit.and_then(|f| {
+            let mut mw: u32 = 0;
+            (unsafe { f(api.device0, &mut mw) } == NVML_SUCCESS)
+                .then_some(((mw as f64 / 100.0).round()) / 10.0)
+        });
+        let temperature_c = api.get_temp.and_then(|f| {
+            let mut temp: u32 = 0;
+            (unsafe { f(api.device0, NVML_TEMPERATURE_GPU, &mut temp) } == NVML_SUCCESS)
+                .then_some(temp as f64)
+        });
+        if memory_total_mb.is_none()
+            && memory_used_mb.is_none()
+            && util_percent.is_none()
+            && power_watts.is_none()
+            && temperature_c.is_none()
+        {
+            return None;
+        }
+        Some(GpuStats {
+            memory_used_mb,
+            memory_total_mb,
+            util_percent,
+            power_watts,
+            temperature_c,
+            power_limit_watts,
+        })
+    }
+
+    fn query_vram_mb_inner(api: &NvmlApi) -> Option<(f64, f64, f64)> {
+        let mut mem = NvmlMemory { total: 0, free: 0, used: 0 };
+        if unsafe { (api.get_memory)(api.device0, &mut mem) } != NVML_SUCCESS || mem.total == 0 {
+            return None;
+        }
+        const MIB: f64 = 1024.0 * 1024.0;
+        let total = (mem.total as f64 / MIB).round();
+        let used = (mem.used as f64 / MIB).round();
+        let free = (mem.free as f64 / MIB).round();
+        Some((total, used, free))
+    }
+
+    pub(super) fn query_vram_mb() -> Option<(f64, f64, f64)> {
+        query_vram_mb_inner(get()?)
+    }
+
+    pub(super) fn query_name() -> Option<String> {
+        let api = get()?;
+        let f = api.get_name?;
+        let mut buf = [0u8; 128];
+        if unsafe { f(api.device0, buf.as_mut_ptr() as *mut c_char, buf.len() as u32) } != NVML_SUCCESS {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub(super) fn query_compute_cap_major() -> Option<u32> {
+        let api = get()?;
+        let f = api.get_compute_cap?;
+        let mut major: i32 = 0;
+        let mut minor: i32 = 0;
+        if unsafe { f(api.device0, &mut major, &mut minor) } != NVML_SUCCESS || major <= 0 {
+            return None;
+        }
+        Some(major as u32)
+    }
+
+    pub(super) fn query_uuid(device_index: usize) -> Option<String> {
+        let api = get()?;
+        let f = api.get_uuid?;
+        let device = if device_index == 0 {
+            api.device0
+        } else {
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            if unsafe { (api.get_handle)(device_index as u32, &mut dev) } != NVML_SUCCESS || dev.is_null() {
                 return None;
             }
-            String::from_utf8(output.stdout)
-                .ok()?
-                .lines()
-                .map(|line| line.trim())
-                .find(|line| !line.is_empty())
-                .map(PathBuf::from)
-        });
-    *cache = found.clone();
-    found
+            dev
+        };
+        let mut buf = [0u8; 128];
+        if unsafe { f(device, buf.as_mut_ptr() as *mut c_char, buf.len() as u32) } != NVML_SUCCESS {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        s.starts_with("GPU-").then_some(s)
+    }
+}
+
+fn find_nvidia_smi() -> Option<PathBuf> {
+    SMI_PATH_CACHE
+        .get_or_init(|| {
+            // 1) NVIDIA 驱动把 nvidia-smi 随 System32 安装，优先直取（零额外进程）
+            std::env::var("SystemRoot")
+                .ok()
+                .map(|root| PathBuf::from(root).join(r"system32\nvidia-smi.exe"))
+                .filter(|path| path.exists())
+                // 2) 兜底：PATH 搜索（Windows `where`）
+                .or_else(|| {
+                    let mut command = std::process::Command::new("cmd");
+                    command.args(["/C", "where", "nvidia-smi"]);
+                    // CREATE_NO_WINDOW：GUI 进程拉起控制台程序 cmd 会新建一个可见控制台窗口
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        command.creation_flags(0x08000000);
+                    }
+                    let output = command.output().ok()?;
+                    if !output.status.success() {
+                        return None;
+                    }
+                    String::from_utf8(output.stdout)
+                        .ok()?
+                        .lines()
+                        .map(|line| line.trim())
+                        .find(|line| !line.is_empty())
+                        .map(PathBuf::from)
+                })
+        })
+        .clone()
 }
 
 /// 查询指定序号 NVIDIA GPU 的完整 UUID（格式如 GPU-xxxxxxxx-...），供 PolyStrata CUDA 引擎 --gpu 参数使用。
 pub(crate) fn query_nvidia_gpu_uuid(device_index: usize) -> Option<String> {
+    #[cfg(windows)]
+    if let Some(uuid) = nvml::query_uuid(device_index) {
+        return Some(uuid);
+    }
     let path = find_nvidia_smi()?;
     let mut command = std::process::Command::new(&path);
     command
@@ -102,8 +341,12 @@ pub(crate) fn query_nvidia_gpu_uuid(device_index: usize) -> Option<String> {
     uuids.get(device_index).map(|u| (*u).to_string())
 }
 
-/// 查询一次 GPU 指标（单位 MiB / % / W）；多卡取第一行即 GPU0。无 NVIDIA 驱动时返回 None。
+/// 查询一次 GPU 指标（单位 MiB / % / W）；多卡取第一行即 GPU0。优先走 NVML 直采，无 NVML 时回退 nvidia-smi。
 fn query_gpu_stats() -> Option<GpuStats> {
+    #[cfg(windows)]
+    if let Some(stats) = nvml::query_stats() {
+        return Some(stats);
+    }
     let path = find_nvidia_smi()?;
     let mut command = std::process::Command::new(&path);
     command
@@ -135,6 +378,68 @@ fn query_gpu_stats() -> Option<GpuStats> {
         temperature_c: fields.get(4).and_then(|value| value.parse::<f64>().ok()),
         power_limit_watts: fields.get(5).and_then(|value| value.parse::<f64>().ok()),
     })
+}
+
+/// 本机 NVIDIA 显卡静态属性缓存（型号 / 总显存 / CUDA 计算能力主版本），会话内只查一次。
+#[derive(Debug, Clone)]
+struct NvidiaStaticInfo {
+    name: Option<String>,
+    vram_total_mb: Option<f64>,
+    compute_cap_major: Option<u32>,
+}
+
+fn query_nvidia_static_info() -> Option<&'static NvidiaStaticInfo> {
+    static STATIC_INFO: OnceLock<Option<NvidiaStaticInfo>> = OnceLock::new();
+    STATIC_INFO
+        .get_or_init(|| {
+            #[cfg(windows)]
+            if nvml::get().is_some() {
+                let name = nvml::query_name();
+                let vram_total_mb = nvml::query_vram_mb().map(|(total, _, _)| total);
+                let compute_cap_major = nvml::query_compute_cap_major();
+                return Some(NvidiaStaticInfo {
+                    name,
+                    vram_total_mb,
+                    compute_cap_major,
+                });
+            }
+            let path = find_nvidia_smi()?;
+            let mut command = Command::new(&path);
+            command
+                .args([
+                    "--query-gpu=name,memory.total,compute_cap",
+                    "--format=csv,noheader,nounits",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000);
+            }
+            let output = command.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(output.stdout).ok()?;
+            let line = text.lines().find(|line| !line.trim().is_empty())?;
+            let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+            let name = fields
+                .first()
+                .filter(|s| !s.is_empty())
+                .map(|s| (*s).to_string());
+            let vram_total_mb = fields.get(1).and_then(|v| v.parse::<f64>().ok());
+            let compute_cap_major = fields
+                .get(2)
+                .and_then(|v| v.split('.').next())
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            Some(NvidiaStaticInfo {
+                name,
+                vram_total_mb,
+                compute_cap_major,
+            })
+        })
+        .as_ref()
 }
 
 /// 系统级硬件概览：显卡厂商 / 显存 / 总物理内存，供「适配本机」一键边界计算使用。
@@ -187,6 +492,16 @@ fn parse_nvidia_smi_vram_csv(line: &str) -> Option<(f64, f64, f64)> {
 }
 
 fn query_gpu_vram_status() -> GpuVramStatus {
+    #[cfg(windows)]
+    if let Some((total_mb, used_mb, free_mb)) = nvml::query_vram_mb() {
+        return GpuVramStatus {
+            vendor: "nvidia".into(),
+            supported: true,
+            total_mb: Some(total_mb),
+            used_mb: Some(used_mb),
+            free_mb: Some(free_mb),
+        };
+    }
     let Some(path) = find_nvidia_smi() else {
         return GpuVramStatus {
             vendor: "unknown".into(),
@@ -243,30 +558,33 @@ pub(crate) async fn get_gpu_vram_status() -> Result<GpuVramStatus, String> {
         .map_err(|_| "显存查询任务已中断".into())
 }
 
-/// 探测显卡厂商 / 显存：NVIDIA 通过 nvidia-smi.exe（System32）并顺带读取总显存，
+/// 探测显卡厂商 / 显存：优先走 NVML / 静态缓存，
 /// AMD 通过 atiadlxx.dll（System32）存在性判断，其余视为未知。
 pub(crate) fn get_gpu_info_sync() -> GpuInfo {
-    let (vendor, supported, vram_total_mb) = if find_nvidia_smi().is_some() {
-        (
-            "nvidia".to_string(),
-            true,
-            query_gpu_stats().and_then(|stats| stats.memory_total_mb),
-        )
-    } else if std::env::var("SystemRoot")
-        .ok()
-        .map(|root| PathBuf::from(root).join(r"system32\atiadlxx.dll"))
-        .filter(|p| p.exists())
-        .is_some()
-    {
-        ("amd".to_string(), false, None)
-    } else {
-        ("unknown".to_string(), false, None)
-    };
-    GpuInfo {
-        vendor,
-        supported,
-        vram_total_mb,
-    }
+    static GPU_INFO_CACHE: OnceLock<GpuInfo> = OnceLock::new();
+    GPU_INFO_CACHE
+        .get_or_init(|| {
+            let (vendor, supported, vram_total_mb) = if let Some(static_info) = query_nvidia_static_info() {
+                ("nvidia".to_string(), true, static_info.vram_total_mb)
+            } else if find_nvidia_smi().is_some() {
+                ("nvidia".to_string(), true, None)
+            } else if std::env::var("SystemRoot")
+                .ok()
+                .map(|root| PathBuf::from(root).join(r"system32\atiadlxx.dll"))
+                .filter(|p| p.exists())
+                .is_some()
+            {
+                ("amd".to_string(), false, None)
+            } else {
+                ("unknown".to_string(), false, None)
+            };
+            GpuInfo {
+                vendor,
+                supported,
+                vram_total_mb,
+            }
+        })
+        .clone()
 }
 
 /// 上一轮 GPU 查询仍在运行（驱动卡住）时跳过本轮，避免进程堆积。
@@ -413,49 +731,33 @@ pub(crate) async fn hardware_info() -> HardwareInfo {
 }
 
 fn hardware_info_sync() -> HardwareInfo {
-    #[cfg(windows)]
-    let system_ram_mb = total_system_memory_mb();
-    #[cfg(not(windows))]
-    let system_ram_mb = None;
+    static HARDWARE_CACHE: OnceLock<HardwareInfo> = OnceLock::new();
+    HARDWARE_CACHE
+        .get_or_init(|| {
+            #[cfg(windows)]
+            let system_ram_mb = total_system_memory_mb();
+            #[cfg(not(windows))]
+            let system_ram_mb = None;
 
-    let info = get_gpu_info_sync();
-    #[cfg(windows)]
-    let vram_total_mb = info.supported.then_some(info.vram_total_mb).flatten();
-    #[cfg(not(windows))]
-    let vram_total_mb = None;
-    let gpu_name = if info.supported { query_gpu_name() } else { None };
-    let compute_cap_major = if info.supported { query_compute_cap_major() } else { None };
-    HardwareInfo {
-        vendor: info.vendor,
-        supported: info.supported,
-        vram_total_mb,
-        system_ram_mb,
-        gpu_name,
-        compute_cap_major,
-        cpu_threads: std::thread::available_parallelism().ok().map(|count| count.get() as u32),
-    }
-}
-
-/// 读取 CUDA 计算能力主版本（nvidia-smi 输出如 "12.0"），读取失败或非数字（"N/A"）时返回 None。
-fn query_compute_cap_major() -> Option<u32> {
-    let path = find_nvidia_smi()?;
-    let mut command = Command::new(&path);
-    command
-        .args(["--query-gpu=compute_cap", "--format=csv,noheader,nounits"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    line.split('.').next()?.trim().parse().ok()
+            let info = get_gpu_info_sync();
+            #[cfg(windows)]
+            let vram_total_mb = info.supported.then_some(info.vram_total_mb).flatten();
+            #[cfg(not(windows))]
+            let vram_total_mb = None;
+            let static_nv = if info.supported { query_nvidia_static_info() } else { None };
+            let gpu_name = static_nv.and_then(|s| s.name.clone());
+            let compute_cap_major = static_nv.and_then(|s| s.compute_cap_major);
+            HardwareInfo {
+                vendor: info.vendor,
+                supported: info.supported,
+                vram_total_mb,
+                system_ram_mb,
+                gpu_name,
+                compute_cap_major,
+                cpu_threads: std::thread::available_parallelism().ok().map(|count| count.get() as u32),
+            }
+        })
+        .clone()
 }
 
 /// 从文件名或路径文本中提取 CUDA 完整版本（如 "12.4"、"13.4"、"11.8"、"13.2.86"）
@@ -751,35 +1053,26 @@ fn system32_dll_present(name: &str) -> bool {
     PathBuf::from(root).join("System32").join(name).exists()
 }
 
-/// 查询 NVIDIA GPU 名称（nvidia-smi 首行），查询失败返回 None。
-fn query_gpu_name() -> Option<String> {
-    let path = find_nvidia_smi()?;
-    let mut command = Command::new(&path);
-    command.args(["--query-gpu=name", "--format=csv,noheader,nounits"]).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()?.lines().map(str::trim).find(|line| !line.is_empty()).map(String::from)
-}
-
-/// 探测运行环境并推荐最合适的 llama.cpp 构建后端：cuda > vulkan > cpu。
+/// 探测运行环境并推荐最合适的 llama.cpp 构建后端：cuda > vulkan > cpu（结果会话内缓存）。
 pub(crate) fn detect_hardware_sync() -> HardwareSuggestion {
-    let nvidia_present = find_nvidia_smi().is_some() || system32_dll_present("nvcuda.dll");
-    let vulkan_present = load_library_exists("vulkan-1.dll") || system32_dll_present("vulkan-1.dll");
-    let gpu_name = if nvidia_present { query_gpu_name() } else { None };
-    let recommended_backend = if nvidia_present { "cuda" } else if vulkan_present { "vulkan" } else { "cpu" };
-    HardwareSuggestion {
-        recommended_backend: recommended_backend.into(),
-        gpu_name,
-        cuda_supported: nvidia_present,
-        vulkan_supported: vulkan_present,
-    }
+    static DETECT_CACHE: OnceLock<HardwareSuggestion> = OnceLock::new();
+    DETECT_CACHE
+        .get_or_init(|| {
+            let static_nv = query_nvidia_static_info();
+            let nvidia_present = static_nv.is_some()
+                || find_nvidia_smi().is_some()
+                || system32_dll_present("nvcuda.dll");
+            let vulkan_present = load_library_exists("vulkan-1.dll") || system32_dll_present("vulkan-1.dll");
+            let gpu_name = static_nv.and_then(|s| s.name.clone());
+            let recommended_backend = if nvidia_present { "cuda" } else if vulkan_present { "vulkan" } else { "cpu" };
+            HardwareSuggestion {
+                recommended_backend: recommended_backend.into(),
+                gpu_name,
+                cuda_supported: nvidia_present,
+                vulkan_supported: vulkan_present,
+            }
+        })
+        .clone()
 }
 
 #[tauri::command]

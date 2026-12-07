@@ -52,6 +52,12 @@ export async function readNinferRequestLog(): Promise<unknown[]> {
   return invoke<unknown[]>("read_ninfer_request_log");
 }
 
+/** 经后端回环直连抓取当前托管引擎的监控 JSON（绕开 WebView2 CORS 与系统代理，仅放行 /slots /stats /status /metrics） */
+export async function fetchEngineMetrics(endpoint: "/slots" | "/stats" | "/status" | "/metrics"): Promise<any | null> {
+  if (!isTauri()) return null;
+  return invoke<any | null>("fetch_engine_metrics", { endpoint });
+}
+
 export interface OrphanProcessItem {
   pid: number;
   name: string;
@@ -275,6 +281,56 @@ export function splitInfoFromGroup(group: DetectedSplitGroup): ModelSplitInfo {
 export async function findSplitGroup(path: string): Promise<DetectedSplitGroup | null> {
   if (!isTauri()) return null;
   return invoke<DetectedSplitGroup | null>("find_split_group", { path });
+}
+
+export interface LinkSplitShardResult {
+  mode: "hardlink" | "copy" | "same_file" | "cross_device";
+  targetPath: string;
+  sourceBytes: number;
+  group?: DetectedSplitGroup | null;
+}
+
+export interface SplitShardCandidate {
+  path: string;
+  fileName: string;
+  folderHint: string;
+  sizeBytes: number;
+  kind: "ngram" | "shard";
+  sameDrive: boolean;
+}
+
+/** 手动关联或替换分卷 GGUF 的指定卷（同盘优先零空间硬链接，跨盘可按确认回退复制） */
+export async function linkSplitShard(input: {
+  modelId?: string;
+  primaryPath: string;
+  partIndex: number;
+  sourcePath: string;
+  overwrite?: boolean;
+  allowCopyFallback?: boolean;
+}): Promise<LinkSplitShardResult> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  return invoke<LinkSplitShardResult>("link_split_shard", {
+    modelId: input.modelId ?? null,
+    primaryPath: input.primaryPath,
+    partIndex: input.partIndex,
+    sourcePath: input.sourcePath,
+    overwrite: input.overwrite ?? false,
+    allowCopyFallback: input.allowCopyFallback ?? false,
+  });
+}
+
+/** 扫描本机模型目录，发现可复用的共享 N-gram 表或同序分卷候选文件 */
+export async function findSplitShardCandidates(
+  primaryPath: string,
+  modelsDir: string | undefined,
+  partIndex: number,
+): Promise<SplitShardCandidate[]> {
+  if (!isTauri()) return [];
+  return invoke<SplitShardCandidate[]>("find_split_shard_candidates", {
+    primaryPath,
+    modelsDir: modelsDir?.trim() || null,
+    partIndex,
+  });
 }
 
 export interface LocalIpInfo {

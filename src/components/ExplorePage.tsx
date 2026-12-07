@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { getGpuVramStatus, getHardwareInfo, hfListFiles, hfSearch, hfTrending, msListFiles, msSearch, msTrending, type FormatFilter, type GpuVramStatus, type HardwareInfo } from "../tauri";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, HfFile, HfModel, ModelDownloadProgress } from "../types";
@@ -71,7 +71,7 @@ interface Props {
   onGoSettings: () => void;
 }
 
-export default function ExplorePage(props: Props) {
+const ExplorePage = memo(function ExplorePage(props: Props) {
   const { t } = useI18n();
   const showToast = props.onToast;
   const [view, setView] = useState<"discover" | "tasks">("discover");
@@ -1160,4 +1160,6 @@ export default function ExplorePage(props: Props) {
     />
   )}
   </div>;
-}
+}, (prev, next) => !prev.visible && !next.visible);
+
+export default ExplorePage;

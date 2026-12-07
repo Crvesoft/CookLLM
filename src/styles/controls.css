@@ -515,7 +515,8 @@
   position: absolute;
   top: 36px;
   right: -2px;
-  width: 155px;
+  min-width: 155px;
+  width: max-content;
   z-index: 100;
   padding: 5px;
   border: 1px solid #383838;
@@ -536,6 +537,7 @@
   background: transparent;
   font-size: 13px;
   text-align: left;
+  white-space: nowrap;
 }
 
 .context-menu button:hover {

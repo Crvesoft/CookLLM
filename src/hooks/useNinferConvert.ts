@@ -114,17 +114,83 @@ export function useNinferConvert({
     let u1: (() => void) | undefined;
     let u2: (() => void) | undefined;
     let u3: (() => void) | undefined;
-    void onNinferConverterDownloadProgress((p) => setDownloadProgress(p)).then((fn) => {
+    // 转换日志 100ms 批量 flush、进度 100ms 节流（phase 变更或完成立即提交），避免逐张量刷屏驱动整树重渲染
+    let logBuffer: NinferConvertLogEvent[] = [];
+    let logTimer: number | null = null;
+    let pendingProgress: NinferConvertProgress | null = null;
+    let progressTimer: number | null = null;
+    let lastProgressPhase = "";
+    let pendingDownloadProgress: NinferConverterDownloadProgress | null = null;
+    let downloadProgressTimer: number | null = null;
+
+    const flushLogs = () => {
+      logTimer = null;
+      if (!logBuffer.length) return;
+      const batch = logBuffer;
+      logBuffer = [];
+      setConvertLogs((prev) => {
+        const merged = [...prev, ...batch];
+        return merged.length > 200 ? merged.slice(merged.length - 200) : merged;
+      });
+    };
+
+    const flushProgress = () => {
+      progressTimer = null;
+      if (!pendingProgress) return;
+      const next = pendingProgress;
+      pendingProgress = null;
+      setConvertProgress(next);
+    };
+
+    const flushDownloadProgress = () => {
+      downloadProgressTimer = null;
+      if (!pendingDownloadProgress) return;
+      const next = pendingDownloadProgress;
+      pendingDownloadProgress = null;
+      setDownloadProgress(next);
+    };
+
+    void onNinferConverterDownloadProgress((p) => {
+      if (p.percent >= 100 || p.phase === "done" || p.phase === "extract") {
+        if (downloadProgressTimer !== null) {
+          window.clearTimeout(downloadProgressTimer);
+          downloadProgressTimer = null;
+        }
+        pendingDownloadProgress = null;
+        setDownloadProgress(p);
+        return;
+      }
+      pendingDownloadProgress = p;
+      if (downloadProgressTimer === null) {
+        downloadProgressTimer = window.setTimeout(flushDownloadProgress, 120);
+      }
+    }).then((fn) => {
       u1 = fn;
     });
-    void onNinferConvertProgress((p) => setConvertProgress(p)).then((fn) => {
+    void onNinferConvertProgress((p) => {
+      const immediate = p.percent >= 100 || p.phase !== lastProgressPhase;
+      lastProgressPhase = p.phase;
+      if (immediate) {
+        if (progressTimer !== null) {
+          window.clearTimeout(progressTimer);
+          progressTimer = null;
+        }
+        pendingProgress = null;
+        setConvertProgress(p);
+        return;
+      }
+      pendingProgress = p;
+      if (progressTimer === null) {
+        progressTimer = window.setTimeout(flushProgress, 100);
+      }
+    }).then((fn) => {
       u2 = fn;
     });
     void onNinferConvertLog((entry) => {
-      setConvertLogs((prev) => {
-        const next = prev.length >= 200 ? prev.slice(prev.length - 199) : prev;
-        return [...next, entry];
-      });
+      logBuffer.push(entry);
+      if (logTimer === null) {
+        logTimer = window.setTimeout(flushLogs, 100);
+      }
     }).then((fn) => {
       u3 = fn;
     });
@@ -132,6 +198,9 @@ export function useNinferConvert({
       u1?.();
       u2?.();
       u3?.();
+      if (logTimer !== null) window.clearTimeout(logTimer);
+      if (progressTimer !== null) window.clearTimeout(progressTimer);
+      if (downloadProgressTimer !== null) window.clearTimeout(downloadProgressTimer);
     };
   }, []);
 

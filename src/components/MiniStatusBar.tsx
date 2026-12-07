@@ -1,5 +1,5 @@
 import { Moon, Sun, Thermometer, Zap } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { APP_VERSION } from "../data";
 import { useI18n } from "../i18n";
 import { getAppVersion } from "../tauri";
@@ -86,7 +86,7 @@ interface MiniStatusBarProps {
  * 左下角性能监测卡片：按 DIY 顺序渲染大图 / 中图 / 小图 / 文本，
  * 相邻的小图两两并排、落单时整行显示；功耗与温度固定为底栏文字，不参与配置。
  */
-export default function MiniStatusBar({ status, abnormal, perfStats, perfConfig, theme, updateAvailable, onToggleTheme }: MiniStatusBarProps) {
+const MiniStatusBar = memo(function MiniStatusBar({ status, abnormal, perfStats, perfConfig, theme, updateAvailable, onToggleTheme }: MiniStatusBarProps) {
   const { t } = useI18n();
   const running = status.running;
   const gpu = perfStats?.gpu ?? null;
@@ -283,4 +283,6 @@ export default function MiniStatusBar({ status, abnormal, perfStats, perfConfig,
       </>)}
     </div>
   );
-}
+});
+
+export default MiniStatusBar;

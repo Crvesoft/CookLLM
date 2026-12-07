@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DEMO_CONFIG, DEFAULT_PROFILES, DEFAULT_NINFER_PROFILES, migrateConfig, resolvePerfConfig, resolveSidebarNav, uid } from "./data";
 import { setLocale, useI18n } from "./i18n";
 import { checkOrphanServer, exportConfigBackup, getServerStatus, isTauri, loadConfig, onConfigUpdated, onShortcutOpenEngineHub, onLlamaLog, onServerLifecycle, onTrayViewError, onWebUiState, openExternal, pathsExist, pickConfigBackup, pickDirectory, reportStartupTiming, retryWebUi as requestWebUiRetry, saveConfig, setWindowTheme, showMainWindow, type ConfigBackupEnvelope, type WebUiStatePayload } from "./tauri";
@@ -6,20 +6,8 @@ import { PAGE_LOG_MODE, type AppConfig, type Page, type ServerStatus, type Theme
 import { EMPTY_STATUS, cn, modelTitle, parseTokPerSec, isKeyboardEventMatchingShortcut, DEFAULT_SHORTCUTS } from "./utils";
 import LogDock from "./components/LogDock";
 import { LogsPage, Sidebar, Toast, Topbar } from "./components/Layout";
-import ImportModelModal from "./components/ImportModelModal";
 import ModelsPage from "./components/ModelsPage";
-import ProfilesPage from "./components/ProfilesPage";
 import Playground from "./components/Playground";
-import SettingsPage from "./components/SettingsPage";
-import ExplorePage from "./components/ExplorePage";
-import LabPage from "./components/LabPage";
-import ProfileEditor from "./components/ProfileEditor";
-import AppUpdateDialog from "./components/AppUpdateDialog";
-import OrphanServerModal from "./components/OrphanServerModal";
-import EngineHubModal from "./components/EngineHubModal";
-import EngineModal from "./components/EngineModal";
-import BackupImportModal from "./components/BackupImportModal";
-import ConvertNinferModal from "./components/ConvertNinferModal";
 import ConvertMinimizedBar from "./components/lab/ConvertMinimizedBar";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 import { useDownloads } from "./hooks/useDownloads";
@@ -30,6 +18,20 @@ import { useNinferConvert } from "./hooks/useNinferConvert";
 import { useServiceController } from "./hooks/useServiceController";
 import { useToast } from "./hooks/useToast";
 
+// 二级页面与低频弹窗按需拆分 chunk，缩减首屏 JS 解析与冷启动耗时
+const ImportModelModal = lazy(() => import("./components/ImportModelModal"));
+const ProfilesPage = lazy(() => import("./components/ProfilesPage"));
+const SettingsPage = lazy(() => import("./components/SettingsPage"));
+const ExplorePage = lazy(() => import("./components/ExplorePage"));
+const LabPage = lazy(() => import("./components/LabPage"));
+const ProfileEditor = lazy(() => import("./components/ProfileEditor"));
+const AppUpdateDialog = lazy(() => import("./components/AppUpdateDialog"));
+const OrphanServerModal = lazy(() => import("./components/OrphanServerModal"));
+const EngineHubModal = lazy(() => import("./components/EngineHubModal"));
+const EngineModal = lazy(() => import("./components/EngineModal"));
+const BackupImportModal = lazy(() => import("./components/BackupImportModal"));
+const ConvertNinferModal = lazy(() => import("./components/ConvertNinferModal"));
+
 /**
  * 服务「真正就绪」日志特征：引擎加载完毕并开始监听。
  * llama.cpp 输出 "server is listening on ..."，Ninfer 输出 "listening on http://..."。
@@ -38,6 +40,7 @@ import { useToast } from "./hooks/useToast";
  */
 const READY_LOG_RE = /is listening|listening on/i;
 const LAB_BETA_NOTICE_KEY = "cookllm.lab.betaNoticeSeen";
+const EMPTY_LOGS: import("./types").LlamaLogPayload[] = [];
 
 /** 首帧主题：复用 index.html 启动脚本写入的本地缓存，避免深色配置异步读盘完成前先闪成浅色 */
 function readCachedTheme(): Theme {
@@ -63,6 +66,13 @@ export default function App() {
   const configRef = useRef(config);
   configRef.current = config;
   const [page, setPage] = useState<Page>("models");
+  /** 首次访问后再挂载并保活：消除冷启动时隐藏页面触发多轮探测/网络请求，切走后仍保留筛选与更新进度 */
+  const [exploreMounted, setExploreMounted] = useState(false);
+  const [settingsMounted, setSettingsMounted] = useState(false);
+  useEffect(() => {
+    if (page === "explore") setExploreMounted(true);
+    else if (page === "settings") setSettingsMounted(true);
+  }, [page]);
   const [labBetaNoticeVisible, setLabBetaNoticeVisible] = useState<boolean>(() => {
     try {
       return localStorage.getItem(LAB_BETA_NOTICE_KEY) !== "1";
@@ -86,14 +96,14 @@ export default function App() {
   const [configReady, setConfigReady] = useState(false);
 
   /** 配置写盘唯一入口：先更新界面，再持久化；失败仅记日志，不打断当前交互 */
-  const persist = async (next: AppConfig, message?: string) => {
+  const persist = useCallback(async (next: AppConfig, message?: string) => {
     configRef.current = next;
     setConfig(next);
     /** 语言随本次保存立即生效（值未变时为空操作） */
     setLocale(next.language ?? "zh");
     try { await saveConfig(next); if (message) setToast(message); }
     catch (error) { appendLog(t("log.saveConfigFailed", { error: String(error) }), "stderr"); }
-  };
+  }, [appendLog, setToast, t]);
 
   const { appEngines, activeAppEngine, handleSelectActiveEngine, handleSaveEngine, handleDeleteEngine } = useEngines({ config, persist, setToast, t });
   const {
@@ -101,7 +111,7 @@ export default function App() {
     profileEditing, setProfileEditing, importOpen, setImportOpen, openImport, handleImportModels,
     filteredModels, addModelFromPaths, removeModel, reorderModels, removeMultipleModels,
     saveProfile, createProfiles, deleteProfile, reorderProfiles, deleteMultipleProfiles, duplicateProfile,
-    setDefaultProfile, renameModel, updateModelTags, setDefaultModel,
+    setDefaultProfile, renameModel, updateModelTags, setDefaultModel, linkModelSplitShard,
   } = useModelLibrary({ config, configReady, status, persist, setToast, t });
   const ninferConvert = useNinferConvert({
     config,
@@ -140,7 +150,7 @@ export default function App() {
     handleStart, handleStop, handleClearInferenceStats,
     orphanPids, orphanProcesses, orphanPendingModel, setOrphanPids, setOrphanProcesses,
     handleKillOrphan, handleCloseOrphanModal,
-  } = useServiceController({ config, configReady, pageRef, status, setStatus, selectedProfiles, setMenuModelId, setLogDockOpen, setToast, appendLog, t, persist });
+  } = useServiceController({ config, configReady, page, pageRef, status, setStatus, selectedProfiles, setMenuModelId, setLogDockOpen, setToast, appendLog, t, persist });
 
   /** llama.cpp 运行时管理中心（Alt+Shift+E） */
   const [engineHubOpen, setEngineHubOpen] = useState(false);
@@ -226,7 +236,7 @@ export default function App() {
             // 服务「真正」就绪 = 引擎加载完毕并开始监听（llama.cpp: server is listening / Ninfer: listening on）。
             // 与后端探针广播的 ready 事件互为兜底：任一先到都会收尾过渡动画。
             // 该信号同时驱动「自动收起 Dock」「结束启动旋转动画」「播报已启动」，保证三者同步完成。
-            if (READY_LOG_RE.test(payload.line)) markServiceReady();
+            if (READY_LOG_RE.test(payload.line)) markServiceReady(true);
 
             // 结构化推理指标跟踪（Prefill / Decode / KV Cache 命中）
             const trackerRes = inferenceTrackerRef.current.processLine(payload.line);
@@ -429,30 +439,30 @@ export default function App() {
   // 启用 API Key 时后端会启动本机回环代理，WebUI 与指标请求经代理自动补鉴权头
   const webUiPort = status.webuiPort || port;
   const webUiUrl = `http://${status.webuiPort ? "127.0.0.1" : browserHost}:${webUiPort}`;
-  const openWebUi = async () => {
+  const openWebUi = useCallback(async () => {
     if (!status.running) return;
     await openExternal(webUiUrl);
     setToast(t("toast.webUiOpened"));
-  };
+  }, [status.running, webUiUrl, setToast, t]);
   /** 网络恢复后重新准备会话界面资源；后台线程仍在跑时后端会忽略本次请求 */
-  const retryWebUi = async () => {
+  const retryWebUi = useCallback(async () => {
     try {
       await requestWebUiRetry();
       setWebUiState(null);
     } catch (error) {
       setToast(String(error));
     }
-  };
+  }, [setToast]);
 
-  const exportBackup = async () => {
+  const exportBackup = useCallback(async () => {
     try {
       const path = await exportConfigBackup();
       if (path) setToast(t("toast.backupExported"));
     } catch (error) {
       setToast(t("toast.backupFailed", { error: String(error) }));
     }
-  };
-  const importBackup = async () => {
+  }, [setToast, t]);
+  const importBackup = useCallback(async () => {
     try {
       const envelope = await pickConfigBackup();
       if (!envelope) return;
@@ -464,7 +474,18 @@ export default function App() {
     } catch (error) {
       setToast(t("toast.backupFailed", { error: String(error) }));
     }
-  };
+  }, [setToast, t]);
+  const handleToggleSidebarCollapsed = useCallback(() => setSidebarCollapsed((value) => !value), []);
+  const handleToggleTheme = useCallback(() => {
+    const latest = configRef.current;
+    const currentTheme = latest.theme || readCachedTheme();
+    void persist({ ...latest, theme: currentTheme === "dark" ? "light" : "dark" });
+  }, [persist]);
+  const handleToggleZenMode = useCallback(() => setZenMode((v) => !v), []);
+  const handleToggleLogDock = useCallback(() => setLogDockOpen((value) => !value), []);
+  const handleOpenEngineHub = useCallback(() => setEngineHubOpen(true), []);
+  const handleGoSettings = useCallback(() => setPage("settings"), []);
+  const handleOpenProfiles = useCallback(() => setPage("profiles"), []);
   const startQuick = async () => {
     const id = quickModelId || config.preferredModelId || config.models[0]?.id || "";
     const model = config.models.find((item) => item.id === id) || config.models[0];
@@ -476,7 +497,7 @@ export default function App() {
   const isDockPage = PAGE_LOG_MODE[page] === "dock";
 
   /** 性能卡片 DIY 配置：主开关关闭时整卡退回状态视图，不残留空磁贴与采样节拍 */
-  const perfConfig = resolvePerfConfig(config);
+  const perfConfig = useMemo(() => resolvePerfConfig(config), [config]);
 
   /** 侧边栏「社区探索」下载角标：后台有进行中任务时显示数量 + 环形总进度 */
   const activeTaskList = downloads.filter((item) => item.status === "active");
@@ -487,13 +508,15 @@ export default function App() {
   const exploreProgress = exploreProgressBytes.total > 0 ? Math.min(100, Math.round((exploreProgressBytes.downloaded / exploreProgressBytes.total) * 100)) : 0;
 
   return <div className={cn("app-shell", sidebarCollapsed && "sidebar-collapsed", zenMode && "zen-mode")}>
-    <Sidebar page={page} onPage={setPage} downloadBadge={exploreBadge} badgeProgress={exploreActive > 0 ? exploreProgress : undefined} updateAvailable={appUpdate?.status === "available"} navOrder={sidebarNav.order} hiddenPages={sidebarNav.hidden} status={status} abnormal={serviceAbnormal} perfStats={perfStats} perfConfig={perfConfig} collapsed={sidebarCollapsed} onToggleCollapsed={() => setSidebarCollapsed((value) => !value)} theme={theme} onToggleTheme={() => void persist({ ...config, theme: theme === "dark" ? "light" : "dark" })} />
-    <div className={cn("workspace", isDockPage && "dock-mode")}><Topbar page={page} status={status} abnormal={serviceAbnormal} busy={busy} serviceStarting={serviceStarting} onToggleService={status.running || serviceStarting ? handleStop : startQuick} models={config.models} modelId={quickModelId || config.preferredModelId || config.models[0]?.id || ""} onSelectModel={setQuickModelId} zenMode={zenMode} onToggleZenMode={() => setZenMode((v) => !v)} /><main className="main-content">
-      {page === "models" && <ModelsPage config={config} models={filteredModels} status={status} selectedProfiles={selectedProfiles} busy={busy} serviceStarting={serviceStarting} startingModelId={startingModelId} query={query} onQuery={setQuery} onAddModel={openImport} onSelectProfile={(modelId, profileId) => setSelectedProfiles((previous) => ({ ...previous, [modelId]: profileId }))} onStart={handleStart} onStop={handleStop} onEditProfile={(model, profile) => setProfileEditing({ modelId: model.id, profile })} onAddProfile={(model) => { const isN = model.path.toLowerCase().endsWith(".ninfer"); const baseP = isN ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]; setProfileEditing({ modelId: model.id, profile: { ...baseP, id: uid("profile"), name: t("newProfile") } }); }} onRenameModel={renameModel} onUpdateModelTags={updateModelTags} onSetDefaultModel={setDefaultModel} onOpenProfiles={() => setPage("profiles")} menuModelId={menuModelId} onMenuModel={setMenuModelId} onRemoveModel={removeModel} onReorderModel={reorderModels} onDeleteMultipleModels={removeMultipleModels} justImportedIds={justImportedIds} onToast={setToast} />}
-      <ExplorePage visible={page === "explore"} config={config} onPersist={persist} onToast={setToast} onLog={appendLog} diskUsage={diskUsage} onPickModelsDir={pickModelsDirFlow} onDownload={handleModelDownload} activeDownloads={downloads} progressMap={modelProgress} onPauseTask={handlePauseTask} onResumeTasks={handleResumeTasks} onPauseTasks={handlePauseTasks} onClearDone={handleClearDone} onCancelTask={handleCancelTask} onDeleteTask={handleDeleteTask} onDeleteTasks={deleteTasksImpl} onRetry={handleRetry} onReveal={handleReveal} onGoSettings={() => setPage("settings")} />
-      {page === "profiles" && <ProfilesPage models={config.models} engines={config.engines} activeEngineId={config.activeEngineId} onEdit={(modelId, profile) => setProfileEditing({ modelId, profile })} onDelete={deleteProfile} onDuplicate={duplicateProfile} onSetDefault={setDefaultProfile} onReorderProfile={reorderProfiles} onDeleteProfiles={deleteMultipleProfiles} onCreateProfiles={createProfiles} />}
+    <Sidebar page={page} onPage={setPage} downloadBadge={exploreBadge} badgeProgress={exploreActive > 0 ? exploreProgress : undefined} updateAvailable={appUpdate?.status === "available"} navOrder={sidebarNav.order} hiddenPages={sidebarNav.hidden} status={status} abnormal={serviceAbnormal} perfStats={perfStats} perfConfig={perfConfig} collapsed={sidebarCollapsed} onToggleCollapsed={handleToggleSidebarCollapsed} theme={theme} onToggleTheme={handleToggleTheme} />
+    <div className={cn("workspace", isDockPage && "dock-mode")}><Topbar page={page} status={status} abnormal={serviceAbnormal} busy={busy} serviceStarting={serviceStarting} onToggleService={status.running || serviceStarting ? handleStop : startQuick} models={config.models} modelId={quickModelId || config.preferredModelId || config.models[0]?.id || ""} onSelectModel={setQuickModelId} zenMode={zenMode} onToggleZenMode={handleToggleZenMode} /><main className="main-content">
+      {page === "models" && <ModelsPage config={config} models={filteredModels} status={status} selectedProfiles={selectedProfiles} busy={busy} serviceStarting={serviceStarting} startingModelId={startingModelId} query={query} onQuery={setQuery} onAddModel={openImport} onSelectProfile={(modelId, profileId) => setSelectedProfiles((previous) => ({ ...previous, [modelId]: profileId }))} onStart={handleStart} onStop={handleStop} onEditProfile={(model, profile) => setProfileEditing({ modelId: model.id, profile })} onAddProfile={(model) => { const isN = model.path.toLowerCase().endsWith(".ninfer"); const baseP = isN ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]; setProfileEditing({ modelId: model.id, profile: { ...baseP, id: uid("profile"), name: t("newProfile") } }); }} onRenameModel={renameModel} onUpdateModelTags={updateModelTags} onSetDefaultModel={setDefaultModel} onLinkSplitShard={linkModelSplitShard} onOpenProfiles={handleOpenProfiles} menuModelId={menuModelId} onMenuModel={setMenuModelId} onRemoveModel={removeModel} onReorderModel={reorderModels} onDeleteMultipleModels={removeMultipleModels} justImportedIds={justImportedIds} onToast={setToast} />}
+      <Suspense fallback={null}>
+        {exploreMounted && <ExplorePage visible={page === "explore"} config={config} onPersist={persist} onToast={setToast} onLog={appendLog} diskUsage={diskUsage} onPickModelsDir={pickModelsDirFlow} onDownload={handleModelDownload} activeDownloads={downloads} progressMap={modelProgress} onPauseTask={handlePauseTask} onResumeTasks={handleResumeTasks} onPauseTasks={handlePauseTasks} onClearDone={handleClearDone} onCancelTask={handleCancelTask} onDeleteTask={handleDeleteTask} onDeleteTasks={deleteTasksImpl} onRetry={handleRetry} onReveal={handleReveal} onGoSettings={handleGoSettings} />}
+        {page === "profiles" && <ProfilesPage models={config.models} engines={config.engines} activeEngineId={config.activeEngineId} onEdit={(modelId, profile) => setProfileEditing({ modelId, profile })} onDelete={deleteProfile} onDuplicate={duplicateProfile} onSetDefault={setDefaultProfile} onReorderProfile={reorderProfiles} onDeleteProfiles={deleteMultipleProfiles} onCreateProfiles={createProfiles} />}
+      </Suspense>
       {/* 会话页保持常驻（隐藏而非卸载）：切换菜单不销毁内嵌 WebUI，回来时无需从聊天记录重新进入；WebUI 始终填满 Dock 下全部剩余高度 */}
-      <Playground visible={page === "playground"} status={status} webUiUrl={webUiUrl} webUiState={webUiState} onRetryWebUi={() => void retryWebUi()} modelName={activeModel ? modelTitle(activeModel) : undefined} onOpenWebUi={openWebUi} zenMode={zenMode} onToggleZenMode={() => setZenMode((v) => !v)} theme={theme} />
+      <Playground visible={page === "playground"} status={status} webUiUrl={webUiUrl} webUiState={webUiState} onRetryWebUi={retryWebUi} modelName={activeModel ? modelTitle(activeModel) : undefined} onOpenWebUi={openWebUi} zenMode={zenMode} onToggleZenMode={handleToggleZenMode} theme={theme} />
       {page === "logs" && (
         <LogsPage
           logs={logs}
@@ -508,36 +531,38 @@ export default function App() {
           onClear={clearLogs}
         />
       )}
-      {page === "lab" && config.labEnabled !== false && (
-        <LabPage
-          config={config}
-          betaNoticeVisible={labBetaNoticeVisible}
-          onDismissBetaNotice={dismissLabBetaNotice}
-          converterStatus={ninferConvert.converterStatus}
-          remoteRelease={ninferConvert.remoteRelease}
-          checkingRelease={ninferConvert.checkingRelease}
-          downloadingBundle={ninferConvert.downloadingBundle}
-          downloadProgress={ninferConvert.downloadProgress}
-          bundleError={ninferConvert.bundleError}
-          activeTargetModel={ninferConvert.targetModel}
-          minimized={ninferConvert.minimized}
-          converting={ninferConvert.converting}
-          onRefreshConverterStatus={ninferConvert.refreshStatus}
-          onCheckRelease={ninferConvert.checkRelease}
-          onDownloadBundle={ninferConvert.installBundleFromGithub}
-          onCancelDownload={ninferConvert.cancelBundleDownload}
-          onImportBundleZip={ninferConvert.importBundleZip}
-          onPickBundleDir={ninferConvert.pickBundleDir}
-          onUninstallBundle={ninferConvert.uninstallBundle}
-          onSaveRepo={ninferConvert.saveConverterRepo}
-          onResetRepo={ninferConvert.resetConverterRepo}
-          onOpenConvert={(model) => void ninferConvert.openModal(model)}
-          onExpandConvert={ninferConvert.expandModal}
-          onDeleteHistory={ninferConvert.deleteHistoryItem}
-          onClearHistory={ninferConvert.clearHistory}
-        />
-      )}
-      <SettingsPage visible={page === "settings"} config={config} activeEngine={activeAppEngine} appUpdate={appUpdate} checkingUpdate={appUpdateChecking} onCheckUpdate={checkAppUpdate} onPersist={persist} onLog={appendLog} onOpenEngineHub={() => setEngineHubOpen(true)} onExportBackup={exportBackup} onImportBackup={importBackup} />
+      <Suspense fallback={null}>
+        {page === "lab" && config.labEnabled !== false && (
+          <LabPage
+            config={config}
+            betaNoticeVisible={labBetaNoticeVisible}
+            onDismissBetaNotice={dismissLabBetaNotice}
+            converterStatus={ninferConvert.converterStatus}
+            remoteRelease={ninferConvert.remoteRelease}
+            checkingRelease={ninferConvert.checkingRelease}
+            downloadingBundle={ninferConvert.downloadingBundle}
+            downloadProgress={ninferConvert.downloadProgress}
+            bundleError={ninferConvert.bundleError}
+            activeTargetModel={ninferConvert.targetModel}
+            minimized={ninferConvert.minimized}
+            converting={ninferConvert.converting}
+            onRefreshConverterStatus={ninferConvert.refreshStatus}
+            onCheckRelease={ninferConvert.checkRelease}
+            onDownloadBundle={ninferConvert.installBundleFromGithub}
+            onCancelDownload={ninferConvert.cancelBundleDownload}
+            onImportBundleZip={ninferConvert.importBundleZip}
+            onPickBundleDir={ninferConvert.pickBundleDir}
+            onUninstallBundle={ninferConvert.uninstallBundle}
+            onSaveRepo={ninferConvert.saveConverterRepo}
+            onResetRepo={ninferConvert.resetConverterRepo}
+            onOpenConvert={(model) => void ninferConvert.openModal(model)}
+            onExpandConvert={ninferConvert.expandModal}
+            onDeleteHistory={ninferConvert.deleteHistoryItem}
+            onClearHistory={ninferConvert.clearHistory}
+          />
+        )}
+        {settingsMounted && <SettingsPage visible={page === "settings"} config={config} activeEngine={activeAppEngine} appUpdate={appUpdate} checkingUpdate={appUpdateChecking} onCheckUpdate={checkAppUpdate} onPersist={persist} onLog={appendLog} onOpenEngineHub={handleOpenEngineHub} onExportBackup={exportBackup} onImportBackup={importBackup} />}
+      </Suspense>
     </main>
       {config.labEnabled !== false && ninferConvert.targetModel && ninferConvert.minimized && (
         <ConvertMinimizedBar
@@ -555,125 +580,129 @@ export default function App() {
         <LogDock
           open={logDockOpen}
           height={logDockHeight}
-          logs={logs}
+          logs={logDockOpen ? logs : EMPTY_LOGS}
           status={status}
           modelName={activeModel ? modelTitle(activeModel) : undefined}
           profileName={activeProfile?.name || status.profileName}
           abnormal={serviceAbnormal}
-          tokPerSec={tokSample ? tokSample.rate : null}
-          latestMetrics={latestInference}
-          inferenceHistory={inferenceHistory}
+          tokPerSec={logDockOpen && tokSample ? tokSample.rate : null}
+          latestMetrics={logDockOpen ? latestInference : null}
+          inferenceHistory={logDockOpen ? inferenceHistory : undefined}
           onClearHistory={handleClearInferenceStats}
           activeEngineName={dockEngine?.name}
           activeEngineBackend={dockEngine?.backend}
           activeEngineCudaVersion={dockEngine?.cudaVersion}
-          onOpenEnginePicker={() => setEngineHubOpen(true)}
-          onToggle={() => setLogDockOpen((value) => !value)}
+          onOpenEnginePicker={handleOpenEngineHub}
+          onToggle={handleToggleLogDock}
           onHeightChange={setLogDockHeight}
           onClear={clearLogs}
         />
       )}
     </div>
-    {profileEditing && <ProfileEditor engines={config.engines} activeEngineId={config.activeEngineId} model={config.models.find((m) => m.id === profileEditing.modelId)} profile={profileEditing.profile} defaultProfileId={config.models.find((m) => m.id === profileEditing.modelId)?.defaultProfileId} onClose={() => setProfileEditing(null)} onSave={(profile, isDefault) => saveProfile(profileEditing.modelId, profile, isDefault)} />}
-    {importOpen && <ImportModelModal existingPaths={new Set(config.models.map((model) => model.path.toLowerCase()))} onClose={() => setImportOpen(false)} onImport={handleImportModels} />}
-    <EngineHubModal
-      open={engineHubOpen}
-      onClose={() => setEngineHubOpen(false)}
-      activeEngineId={config.activeEngineId}
-      engines={appEngines}
-      onSelectActiveEngine={handleSelectActiveEngine}
-      onSaveEngine={handleSaveEngine}
-      onDeleteEngine={handleDeleteEngine}
-      onOpenAddModal={() => setEngineAddModalOpen(true)}
-    />
-    {engineAddModalOpen && (
-      <EngineModal
-        onSave={(engine, setAsActive) => {
-          let nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
-          nextEngines.push(engine);
-          const nextActiveId = setAsActive ? engine.id : config.activeEngineId;
-          const nextServerPath = setAsActive ? engine.path : config.serverPath;
-          void persist(
-            {
-              ...config,
-              engines: nextEngines,
-              activeEngineId: nextActiveId,
-              serverPath: nextServerPath,
-            },
-            t("toast.settingsSaved"),
-          );
-          setEngineAddModalOpen(false);
-        }}
-        onClose={() => setEngineAddModalOpen(false)}
-      />
-    )}
+    <Suspense fallback={null}>
+      {profileEditing && <ProfileEditor engines={config.engines} activeEngineId={config.activeEngineId} model={config.models.find((m) => m.id === profileEditing.modelId)} profile={profileEditing.profile} defaultProfileId={config.models.find((m) => m.id === profileEditing.modelId)?.defaultProfileId} onClose={() => setProfileEditing(null)} onSave={(profile, isDefault) => saveProfile(profileEditing.modelId, profile, isDefault)} />}
+      {importOpen && <ImportModelModal existingPaths={new Set(config.models.map((model) => model.path.toLowerCase()))} onClose={() => setImportOpen(false)} onImport={handleImportModels} />}
+      {engineHubOpen && (
+        <EngineHubModal
+          open={engineHubOpen}
+          onClose={() => setEngineHubOpen(false)}
+          activeEngineId={config.activeEngineId}
+          engines={appEngines}
+          onSelectActiveEngine={handleSelectActiveEngine}
+          onSaveEngine={handleSaveEngine}
+          onDeleteEngine={handleDeleteEngine}
+          onOpenAddModal={() => setEngineAddModalOpen(true)}
+        />
+      )}
+      {engineAddModalOpen && (
+        <EngineModal
+          onSave={(engine, setAsActive) => {
+            let nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
+            nextEngines.push(engine);
+            const nextActiveId = setAsActive ? engine.id : config.activeEngineId;
+            const nextServerPath = setAsActive ? engine.path : config.serverPath;
+            void persist(
+              {
+                ...config,
+                engines: nextEngines,
+                activeEngineId: nextActiveId,
+                serverPath: nextServerPath,
+              },
+              t("toast.settingsSaved"),
+            );
+            setEngineAddModalOpen(false);
+          }}
+          onClose={() => setEngineAddModalOpen(false)}
+        />
+      )}
+      {appUpdateDialogOpen && <AppUpdateDialog open={appUpdateDialogOpen} update={appUpdate} onClose={() => setAppUpdateDialogOpen(false)} />}
+      {orphanPids && orphanPids.length > 0 && (
+        <OrphanServerModal
+          pids={orphanPids}
+          processes={orphanProcesses ?? undefined}
+          isStartingService={Boolean(orphanPendingModel)}
+          onKill={handleKillOrphan}
+          onAdoptPath={async (path) => {
+            let nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
+            if (config.activeEngineId) {
+              const idx = nextEngines.findIndex((e) => e.id === config.activeEngineId);
+              if (idx >= 0) nextEngines[idx] = { ...nextEngines[idx], path };
+            }
+            await persist({ ...config, serverPath: path, engines: nextEngines }, t("toast.settingsSaved"));
+            setToast(t("toast.settingsSaved"));
+          }}
+          onClose={handleCloseOrphanModal}
+        />
+      )}
+      {backupImportEnvelope && (
+        <BackupImportModal
+          envelope={backupImportEnvelope}
+          currentConfig={config}
+          onConfirm={async (merged, summaryToast) => {
+            await persist(merged, summaryToast);
+            setBackupImportEnvelope(null);
+          }}
+          onClose={() => setBackupImportEnvelope(null)}
+          checkPathsExist={pathsExist}
+          onPickFolder={pickDirectory}
+        />
+      )}
+      {config.labEnabled !== false && ninferConvert.targetModel && (
+        <ConvertNinferModal
+          model={ninferConvert.targetModel}
+          selectedProfileId={selectedProfiles[ninferConvert.targetModel.id]}
+          minimized={ninferConvert.minimized}
+          converterStatus={ninferConvert.converterStatus}
+          downloadingBundle={ninferConvert.downloadingBundle}
+          inspecting={ninferConvert.inspecting}
+          inspection={ninferConvert.inspection}
+          inspectError={ninferConvert.inspectError}
+          fetchingAux={ninferConvert.fetchingAux}
+          auxFetchResult={ninferConvert.auxFetchResult}
+          auxFetchError={ninferConvert.auxFetchError}
+          searchingAux={ninferConvert.searchingAux}
+          auxSearchResults={ninferConvert.auxSearchResults}
+          auxSearchError={ninferConvert.auxSearchError}
+          auxSearchQueried={ninferConvert.auxSearchQueried}
+          converting={ninferConvert.converting}
+          convertProgress={ninferConvert.convertProgress}
+          convertLogs={ninferConvert.convertLogs}
+          convertError={ninferConvert.convertError}
+          convertResult={ninferConvert.convertResult}
+          onMinimize={ninferConvert.minimizeModal}
+          onGoLabBundle={() => {
+            ninferConvert.minimizeModal();
+            setPage("lab");
+          }}
+          onClose={ninferConvert.closeModal}
+          onSearchAuxRepos={ninferConvert.searchAuxRepos}
+          onClearAuxSearch={ninferConvert.clearAuxSearch}
+          onFetchAux={ninferConvert.fetchAuxConfigs}
+          onStartConvert={ninferConvert.startConversion}
+          onCancelConvert={ninferConvert.cancelConversion}
+        />
+      )}
+    </Suspense>
     {toast && <Toast>{toast}</Toast>}
-    <AppUpdateDialog open={appUpdateDialogOpen} update={appUpdate} onClose={() => setAppUpdateDialogOpen(false)} />
-    {orphanPids && orphanPids.length > 0 && (
-      <OrphanServerModal
-        pids={orphanPids}
-        processes={orphanProcesses ?? undefined}
-        isStartingService={Boolean(orphanPendingModel)}
-        onKill={handleKillOrphan}
-        onAdoptPath={async (path) => {
-          let nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
-          if (config.activeEngineId) {
-            const idx = nextEngines.findIndex((e) => e.id === config.activeEngineId);
-            if (idx >= 0) nextEngines[idx] = { ...nextEngines[idx], path };
-          }
-          await persist({ ...config, serverPath: path, engines: nextEngines }, t("toast.settingsSaved"));
-          setToast(t("toast.settingsSaved"));
-        }}
-        onClose={handleCloseOrphanModal}
-      />
-    )}
-    {backupImportEnvelope && (
-      <BackupImportModal
-        envelope={backupImportEnvelope}
-        currentConfig={config}
-        onConfirm={async (merged, summaryToast) => {
-          await persist(merged, summaryToast);
-          setBackupImportEnvelope(null);
-        }}
-        onClose={() => setBackupImportEnvelope(null)}
-        checkPathsExist={pathsExist}
-        onPickFolder={pickDirectory}
-      />
-    )}
-    {config.labEnabled !== false && ninferConvert.targetModel && (
-      <ConvertNinferModal
-        model={ninferConvert.targetModel}
-        selectedProfileId={selectedProfiles[ninferConvert.targetModel.id]}
-        minimized={ninferConvert.minimized}
-        converterStatus={ninferConvert.converterStatus}
-        downloadingBundle={ninferConvert.downloadingBundle}
-        inspecting={ninferConvert.inspecting}
-        inspection={ninferConvert.inspection}
-        inspectError={ninferConvert.inspectError}
-        fetchingAux={ninferConvert.fetchingAux}
-        auxFetchResult={ninferConvert.auxFetchResult}
-        auxFetchError={ninferConvert.auxFetchError}
-        searchingAux={ninferConvert.searchingAux}
-        auxSearchResults={ninferConvert.auxSearchResults}
-        auxSearchError={ninferConvert.auxSearchError}
-        auxSearchQueried={ninferConvert.auxSearchQueried}
-        converting={ninferConvert.converting}
-        convertProgress={ninferConvert.convertProgress}
-        convertLogs={ninferConvert.convertLogs}
-        convertError={ninferConvert.convertError}
-        convertResult={ninferConvert.convertResult}
-        onMinimize={ninferConvert.minimizeModal}
-        onGoLabBundle={() => {
-          ninferConvert.minimizeModal();
-          setPage("lab");
-        }}
-        onClose={ninferConvert.closeModal}
-        onSearchAuxRepos={ninferConvert.searchAuxRepos}
-        onClearAuxSearch={ninferConvert.clearAuxSearch}
-        onFetchAux={ninferConvert.fetchAuxConfigs}
-        onStartConvert={ninferConvert.startConversion}
-        onCancelConvert={ninferConvert.cancelConversion}
-      />
-    )}
   </div>;
 }

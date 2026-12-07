@@ -48,6 +48,9 @@ struct LogPayload {
 
 pub(crate) struct ManagedProcess {
     pub(crate) child: Child,
+    /// Windows Job Object：自动覆盖整棵后代进程树（含跨跳板 / 重挂孤儿后代，如 python.exe -> basalt.exe / strata-poly.exe）
+    #[cfg(windows)]
+    job: Option<win_proc_tree::ProcessJob>,
     pub(crate) status: ServerStatus,
     /// NInfer --request-log-jsonl 增量 tail 读取游标（None = 未开启结构化请求日志）
     request_log: Option<RequestLogTail>,
@@ -83,10 +86,19 @@ fn emit_server_lifecycle(app: &AppHandle, phase: &str, status: Option<ServerStat
     let _ = app.emit("server-lifecycle", ServerLifecyclePayload { phase: phase.to_string(), status, error });
 }
 
-/// 引擎 HTTP 就绪探测：llama.cpp 系服务在模型/CUDA graph 加载完成前对 /health 返回 503，
-/// 只有真正可服务时才回 200。未实现 /health 的引擎（Ninfer）回退到 OpenAI 兼容的 /v1/models。
+/// 引擎就绪探测结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeVerdict {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+/// 引擎 HTTP 就绪探测（llama.cpp / NInfer / PolyStrata）：
+/// llama.cpp 系服务在模型/CUDA graph 加载完成前对 /health 返回 503，只有真正可服务时才回 200。
+/// 未实现 /health 的引擎（NInfer）回退到 OpenAI 兼容的 /v1/models。
 /// 仅靠 TCP 可连接无法判断就绪（端口在权重加载前就已监听），必须走 HTTP 语义。
-fn http_probe_ready(port: u16) -> bool {
+fn http_probe_ready(port: u16, api_key: Option<&str>) -> bool {
     use std::{
         io::{Read, Write},
         net::{SocketAddr, TcpStream},
@@ -101,8 +113,18 @@ fn http_probe_ready(port: u16) -> bool {
         .ok()?;
         stream.set_write_timeout(Some(Duration::from_millis(800))).ok()?;
         stream.set_read_timeout(Some(Duration::from_millis(800))).ok()?;
+        let auth_header = api_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| format!("Authorization: Bearer {k}\r\n"))
+            .unwrap_or_default();
         stream
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes())
+            .write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
             .ok()?;
         // 读到首行行尾即可判定状态码，避免等待整个响应体
         let mut buf = Vec::with_capacity(128);
@@ -128,6 +150,373 @@ fn http_probe_ready(port: u16) -> bool {
     }
 }
 
+fn basalt_is_pending_status(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "starting"
+            | "loading"
+            | "initializing"
+            | "init"
+            | "warming"
+            | "warmup"
+            | "checking"
+            | "unloading"
+            | "pending"
+            | "switching"
+            | "swapping"
+            | "booting"
+    ) || lower.contains("loading")
+        || lower.starts_with("starting")
+}
+
+fn basalt_is_loaded_status(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "loaded" | "ready" | "ok" | "running" | "healthy" | "idle" | "active"
+    )
+}
+
+fn basalt_is_failed_status(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "crashed" | "exited" | "dead"
+    )
+}
+
+fn basalt_extract_status_str(obj: &serde_json::Value) -> Option<&str> {
+    for key in ["status", "state"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(s) = val.as_str() {
+                return Some(s);
+            }
+            if let Some(s) = val.get("value").and_then(|v| v.as_str()) {
+                return Some(s);
+            }
+            if let Some(s) = val.get("state").and_then(|v| v.as_str()) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn basalt_has_active_load(obj: &serde_json::Value) -> bool {
+    let Some(load) = obj.get("load").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if load.get("active").and_then(|v| v.as_bool()) == Some(true)
+        || load.get("loading").and_then(|v| v.as_bool()) == Some(true)
+        || load.get("done").and_then(|v| v.as_bool()) == Some(false)
+        || load.get("complete").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return true;
+    }
+    if let Some(pct) = load.get("percent").or_else(|| load.get("pct")).and_then(|v| v.as_f64()) {
+        if pct < 99.9 {
+            return true;
+        }
+    }
+    if let (Some(loaded), Some(total)) = (
+        load.get("gib").or_else(|| load.get("loaded_bytes")).and_then(|v| v.as_f64()),
+        load.get("total_gib").or_else(|| load.get("total_bytes")).and_then(|v| v.as_f64()),
+    ) {
+        if total > 0.0 && loaded + 1e-3 < total {
+            return true;
+        }
+    }
+    if let Some(stage) = load.get("stage").or_else(|| load.get("phase")).and_then(|v| v.as_str()) {
+        if !stage.trim().is_empty() && !basalt_is_loaded_status(stage) && !stage.eq_ignore_ascii_case("done") && !stage.eq_ignore_ascii_case("complete") {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct BasaltModelListCheck {
+    total: usize,
+    has_lifecycle_field: bool,
+    has_pending: bool,
+    has_loaded: bool,
+    failed_count: usize,
+    unloaded_count: usize,
+    failed_reason: Option<String>,
+}
+
+fn inspect_basalt_models_value(val: &serde_json::Value) -> BasaltModelListCheck {
+    let mut check = BasaltModelListCheck::default();
+    let entries: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else if let Some(map) = val.as_object() {
+        map.values().collect()
+    } else {
+        return check;
+    };
+
+    for item in entries {
+        if !item.is_object() {
+            continue;
+        }
+        check.total += 1;
+        if basalt_has_active_load(item)
+            || item.get("loading").and_then(|v| v.as_bool()) == Some(true)
+            || item.get("starting").and_then(|v| v.as_bool()) == Some(true)
+        {
+            check.has_lifecycle_field = true;
+            check.has_pending = true;
+            continue;
+        }
+        if let Some(loaded_flag) = item.get("loaded").and_then(|v| v.as_bool()) {
+            check.has_lifecycle_field = true;
+            if loaded_flag {
+                check.has_loaded = true;
+            } else {
+                check.has_pending = true;
+            }
+        }
+        if let Some(status_str) = basalt_extract_status_str(item) {
+            check.has_lifecycle_field = true;
+            if basalt_is_pending_status(status_str) {
+                check.has_pending = true;
+            } else if basalt_is_failed_status(status_str) {
+                check.failed_count += 1;
+                if check.failed_reason.is_none() {
+                    check.failed_reason = item
+                        .get("error")
+                        .or_else(|| item.get("reason"))
+                        .or_else(|| item.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            } else if status_str.trim().eq_ignore_ascii_case("unloaded")
+                || status_str.trim().eq_ignore_ascii_case("parked")
+                || status_str.trim().eq_ignore_ascii_case("sleeping")
+            {
+                check.unloaded_count += 1;
+            } else if basalt_is_loaded_status(status_str) {
+                check.has_loaded = true;
+            }
+        }
+    }
+    check
+}
+
+fn inspect_basalt_container(body: &serde_json::Value) -> Option<ProbeVerdict> {
+    if basalt_has_active_load(body)
+        || body.get("loading").and_then(|v| v.as_bool()) == Some(true)
+        || body.get("starting").and_then(|v| v.as_bool()) == Some(true)
+        || body.get("ready").and_then(|v| v.as_bool()) == Some(false)
+        || body.get("loaded").and_then(|v| v.as_bool()) == Some(false)
+        || body.get("ok").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return Some(ProbeVerdict::Pending);
+    }
+    if let Some(status_str) = basalt_extract_status_str(body) {
+        if basalt_is_pending_status(status_str) {
+            return Some(ProbeVerdict::Pending);
+        }
+        if basalt_is_failed_status(status_str) {
+            let reason = body
+                .get("error")
+                .or_else(|| body.get("message"))
+                .and_then(|v| v.as_str())
+                .map(|s| format!("Basalt 模型加载失败：{s}"))
+                .unwrap_or_else(|| "Basalt 模型加载失败，请查看日志".to_string());
+            return Some(ProbeVerdict::Failed(reason));
+        }
+    }
+    if body
+        .get("vram")
+        .and_then(|v| v.get("pending"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return Some(ProbeVerdict::Pending);
+    }
+    if let Some(engine) = body.get("engine").filter(|v| v.is_object()) {
+        if let Some(verdict) = inspect_basalt_container(engine) {
+            return Some(verdict);
+        }
+    }
+    None
+}
+
+/// 综合评估 Basalt 四个本机状态端点（/health、/v1/status、/v1/models、/slots）。
+/// Basalt 前端 `serve.server` 会先绑定端口并立即返回 HTTP 200，但此时 `basalt.exe` 仍在后台校验并加载权重；
+/// 必须确认所有加载/启动状态均已结束且模型进入 `loaded`（而非仅看 HTTP 200），才判定为真正就绪。
+fn evaluate_basalt_probe(
+    health: Option<(u16, Option<&serde_json::Value>)>,
+    v1_status: Option<(u16, Option<&serde_json::Value>)>,
+    v1_models: Option<(u16, Option<&serde_json::Value>)>,
+    slots: Option<(u16, Option<&serde_json::Value>)>,
+) -> ProbeVerdict {
+    if health.is_none() && v1_status.is_none() && v1_models.is_none() {
+        return ProbeVerdict::Pending;
+    }
+
+    // 任一核心端点返回 503 表示引擎仍在加载/初始化中
+    for resp in [&health, &v1_status, &v1_models, &slots] {
+        if let Some((code, _)) = resp {
+            if *code == 503 {
+                return ProbeVerdict::Pending;
+            }
+        }
+    }
+
+    let mut saw_lifecycle_field = false;
+    let mut saw_explicit_loaded = false;
+    let mut saw_all_unloaded = false;
+
+    if let Some((200, Some(body))) = health {
+        if let Some(verdict) = inspect_basalt_container(body) {
+            return verdict;
+        }
+        if let Some(models_val) = body.get("models") {
+            let m = inspect_basalt_models_value(models_val);
+            if m.has_pending {
+                return ProbeVerdict::Pending;
+            }
+            if m.total > 0 && m.failed_count >= m.total {
+                return ProbeVerdict::Failed(
+                    m.failed_reason
+                        .map(|r| format!("Basalt 模型加载失败：{r}"))
+                        .unwrap_or_else(|| "Basalt 模型加载失败，请查看日志".to_string()),
+                );
+            }
+            saw_lifecycle_field |= m.has_lifecycle_field;
+            saw_explicit_loaded |= m.has_loaded;
+            if m.total > 0 && m.unloaded_count == m.total {
+                saw_all_unloaded = true;
+            }
+        }
+    }
+
+    if let Some((200, Some(body))) = v1_status {
+        if let Some(verdict) = inspect_basalt_container(body) {
+            return verdict;
+        }
+        if let Some(startup) = body.get("startup").and_then(|v| v.as_object()) {
+            if let Some(st) = startup.get("state").or_else(|| startup.get("status")).and_then(|v| v.as_str()) {
+                if basalt_is_pending_status(st) {
+                    return ProbeVerdict::Pending;
+                }
+                if basalt_is_failed_status(st) {
+                    return ProbeVerdict::Failed("Basalt 启动初始化失败，请查看日志".to_string());
+                }
+            }
+            let total = startup.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            let checked = startup.get("checked").and_then(|v| v.as_u64()).unwrap_or(0);
+            let failed = startup.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+            if total > 0 && checked < total {
+                return ProbeVerdict::Pending;
+            }
+            if total > 0 && failed >= total {
+                return ProbeVerdict::Failed("Basalt 模型启动检查失败，请查看日志".to_string());
+            }
+        }
+        if let Some(models_val) = body.get("models") {
+            let m = inspect_basalt_models_value(models_val);
+            if m.has_pending {
+                return ProbeVerdict::Pending;
+            }
+            if m.total > 0 && m.failed_count >= m.total {
+                return ProbeVerdict::Failed(
+                    m.failed_reason
+                        .map(|r| format!("Basalt 模型加载失败：{r}"))
+                        .unwrap_or_else(|| "Basalt 模型加载失败，请查看日志".to_string()),
+                );
+            }
+            saw_lifecycle_field |= m.has_lifecycle_field;
+            saw_explicit_loaded |= m.has_loaded;
+            if m.total > 0 && m.unloaded_count == m.total {
+                saw_all_unloaded = true;
+            }
+        }
+    }
+
+    if let Some((200, Some(body))) = v1_models {
+        if let Some(data_val) = body.get("data") {
+            if data_val.as_array().is_some_and(|arr| arr.is_empty()) {
+                return ProbeVerdict::Pending;
+            }
+            let m = inspect_basalt_models_value(data_val);
+            if m.has_pending {
+                return ProbeVerdict::Pending;
+            }
+            if m.total > 0 && m.failed_count >= m.total {
+                return ProbeVerdict::Failed(
+                    m.failed_reason
+                        .map(|r| format!("Basalt 模型加载失败：{r}"))
+                        .unwrap_or_else(|| "Basalt 模型加载失败，请查看日志".to_string()),
+                );
+            }
+            saw_lifecycle_field |= m.has_lifecycle_field;
+            saw_explicit_loaded |= m.has_loaded;
+            if m.total > 0 && m.unloaded_count == m.total {
+                saw_all_unloaded = true;
+            }
+        }
+    }
+
+    if let Some((200, Some(body))) = slots {
+        if body.is_object() {
+            if let Some(verdict) = inspect_basalt_container(body) {
+                return verdict;
+            }
+        }
+    }
+
+    if saw_explicit_loaded {
+        return ProbeVerdict::Ready;
+    }
+    if saw_lifecycle_field || saw_all_unloaded {
+        // 端点已暴露模型生命周期状态，但尚未看到任一模型进入 loaded（可能仍在 unloaded/过渡阶段）
+        return ProbeVerdict::Pending;
+    }
+
+    // 兼容不含模型状态字段的旧版/自定义 Basalt：要求 /health 200 且无加载中标记，同时 /v1/models 可用
+    let health_ok = matches!(health, Some((200, _)));
+    let models_ok = matches!(v1_models, Some((200, _)));
+    if health_ok && models_ok {
+        ProbeVerdict::Ready
+    } else {
+        ProbeVerdict::Pending
+    }
+}
+
+fn fetch_probe_json(port: u16, path: &str, api_key: Option<&str>) -> Option<(u16, Option<serde_json::Value>)> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let mut req = crate::system::direct_client()
+        .get(&url)
+        .timeout(std::time::Duration::from_millis(800));
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().ok()?;
+    let code = resp.status().as_u16();
+    let json = resp.json::<serde_json::Value>().ok();
+    Some((code, json))
+}
+
+fn probe_basalt_ready(port: u16, api_key: Option<&str>) -> ProbeVerdict {
+    let health = fetch_probe_json(port, "/health", api_key);
+    // 端口尚未监听时直接返回，避免无谓的多次连接超时叠加
+    if health.is_none() {
+        return ProbeVerdict::Pending;
+    }
+    let v1_status = fetch_probe_json(port, "/v1/status", api_key);
+    let v1_models = fetch_probe_json(port, "/v1/models", api_key);
+    let slots = fetch_probe_json(port, "/slots", api_key);
+    evaluate_basalt_probe(
+        health.as_ref().map(|(c, v)| (*c, v.as_ref())),
+        v1_status.as_ref().map(|(c, v)| (*c, v.as_ref())),
+        v1_models.as_ref().map(|(c, v)| (*c, v.as_ref())),
+        slots.as_ref().map(|(c, v)| (*c, v.as_ref())),
+    )
+}
+
 fn stream_reader<R: std::io::Read + Send + 'static>(app: AppHandle, stream: &'static str, reader: R) {
     std::thread::spawn(move || {
         for line in BufReader::with_capacity(65536, reader).lines().map_while(Result::ok) {
@@ -136,34 +525,368 @@ fn stream_reader<R: std::io::Read + Send + 'static>(app: AppHandle, stream: &'st
     });
 }
 
-/// 强制终止托管子进程（llama-server），三处出口共用：退出时 / 停止服务 / 重启服务。
-/// - Windows：taskkill /T /F（与"停止服务"按钮一致，最可靠，连带整棵进程树），
-///   此前退出路径用 in-process Child::kill 无法可靠杀掉 llama-server，导致它留在后台占显存。
-/// - 非 Windows：Child::kill。
-///
-/// 之后带 5 秒超时轮询 wait：确保进程被回收，同时绝不无限阻塞调用线程（退出流程同样安全）。
+#[cfg(windows)]
+mod win_proc_tree {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, JobObjectBasicProcessIdList as JOB_OBJ_BASIC_PID_LIST_CLASS,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicProcessIdList {
+        number_of_assigned_processes: u32,
+        number_of_process_ids_in_list: u32,
+        process_id_list: [usize; 64],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
+        fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct ProcessEntry {
+        pub(super) pid: u32,
+        pub(super) ppid: u32,
+        pub(super) name: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ProcessLiveness {
+        /// 进程存活运行中（GetExitCodeProcess == STILL_ACTIVE）
+        Alive,
+        /// 进程已终止 / 处于退出清理态 / PID 已注销
+        Dead,
+        /// 目标进程存在但权限不足（如管理员提权启动的进程），保守视为存活
+        AccessDenied,
+    }
+
+    /// 绑定到托管子进程的匿名 Job Object（开启 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE）：
+    /// - 主动停止/切换时可通过 TerminateJobObject 原子终止整棵进程树（含跨跳板/重挂后代）；
+    /// - 主进程被安装包强杀（NSIS/MSI 覆盖更新）、任务管理器结束任务或意外崩溃时，
+    ///   Windows 内核在回收主进程句柄瞬间自动终止该 Job 内全部引擎进程，从内核层杜绝残留。
+    pub(super) struct ProcessJob(HANDLE);
+
+    // Windows 内核 HANDLE 属于进程全局句柄表，可安全跨线程传递并在 Drop 时关闭
+    unsafe impl Send for ProcessJob {}
+
+    impl ProcessJob {
+        pub(super) fn create_and_assign(process_handle: *mut c_void) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() || job == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                // 启用 KILL_ON_JOB_CLOSE：无论主进程正常退出还是被安装程序强杀，最后一个 Job 句柄关闭即由内核连带清理全树
+                let mut limit_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&limit_info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if AssignProcessToJobObject(job, process_handle as HANDLE) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub(super) fn query_pids(&self) -> Vec<u32> {
+            unsafe {
+                let mut list: JobObjectBasicProcessIdList = std::mem::zeroed();
+                let mut returned: u32 = 0;
+                let ok = QueryInformationJobObject(
+                    self.0,
+                    JOB_OBJ_BASIC_PID_LIST_CLASS,
+                    (&mut list as *mut JobObjectBasicProcessIdList).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectBasicProcessIdList>() as u32,
+                    &mut returned,
+                );
+                if ok == 0 {
+                    return Vec::new();
+                }
+                let count = (list.number_of_process_ids_in_list as usize).min(list.process_id_list.len());
+                list.process_id_list[..count]
+                    .iter()
+                    .filter_map(|&pid| u32::try_from(pid).ok().filter(|&p| p != 0))
+                    .collect()
+            }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// 单次 Toolhelp32 快照枚举当前进程表（纯 Win32 内存调用 < 1ms，避免拉起慢速外部 tasklist.exe）。
+    pub(super) fn snapshot_processes() -> Vec<ProcessEntry> {
+        let mut list = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return list;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32_process_id != 0 {
+                        let name_len = entry
+                            .sz_exe_file
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.sz_exe_file.len());
+                        let name = String::from_utf16_lossy(&entry.sz_exe_file[..name_len]);
+                        list.push(ProcessEntry {
+                            pid: entry.th32_process_id,
+                            ppid: entry.th32_parent_process_id,
+                            name,
+                        });
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        list
+    }
+
+    pub(super) fn snapshot_pid_set() -> HashSet<u32> {
+        snapshot_processes().into_iter().map(|p| p.pid).collect()
+    }
+
+    /// 基于已有快照展开指定根 PID 集合的整棵后代树（包含根本身）。
+    pub(super) fn collect_tree_pids(procs: &[ProcessEntry], roots: &[u32]) -> HashSet<u32> {
+        let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+        for p in procs {
+            if p.pid != 0 && p.pid != p.ppid {
+                children_by_parent.entry(p.ppid).or_default().push(p.pid);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        for &root in roots {
+            if root != 0 && seen.insert(root) {
+                queue.push_back(root);
+            }
+        }
+        while let Some(parent) = queue.pop_front() {
+            if let Some(kids) = children_by_parent.get(&parent) {
+                for &kid in kids {
+                    if seen.insert(kid) {
+                        queue.push_back(kid);
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    /// 通过 Toolhelp32 快照枚举指定根进程的全部后代 PID（不含根本身）。
+    pub(super) fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+        let procs = snapshot_processes();
+        let mut tree = collect_tree_pids(&procs, &[root_pid]);
+        tree.remove(&root_pid);
+        tree.into_iter().collect()
+    }
+
+    /// 精确判断某 PID 的存活状态（区分存活、已退出/僵尸清理态、提权拒绝访问）。
+    pub(super) fn check_process_liveness(pid: u32) -> ProcessLiveness {
+        unsafe {
+            let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return if GetLastError() == ERROR_ACCESS_DENIED {
+                    ProcessLiveness::AccessDenied
+                } else {
+                    ProcessLiveness::Dead
+                };
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle as *mut c_void);
+            if ok != 0 && exit_code == STILL_ACTIVE {
+                ProcessLiveness::Alive
+            } else {
+                ProcessLiveness::Dead
+            }
+        }
+    }
+}
+
+/// 强制终止托管子进程（llama-server / python + basalt.exe / strata-poly.exe），三处出口共用：退出时 / 停止服务 / 重启服务。
+/// - Windows：通过 Job Object（原子终止整棵树，含重挂后代）+ `taskkill /T /F` 兜底，并轮询等待父进程退出、
+///   全部后代退出且从系统进程表（Toolhelp32）彻底注销，确保重型引擎（如 basalt.exe）完成显存内核释放后再返回，
+///   彻底避免直接切换模型时误报残留进程或双模型显存冲突。
+/// - 非 Windows：Child::kill + try_wait。
 pub(crate) fn kill_managed_child(managed: &mut ManagedProcess) {
+    let root_pid = managed.child.id();
+    #[cfg(windows)]
+    let mut tracked_pids: Vec<u32> = {
+        let mut set = std::collections::HashSet::new();
+        for pid in win_proc_tree::collect_descendant_pids(root_pid) {
+            if pid != root_pid {
+                set.insert(pid);
+            }
+        }
+        if let Some(ref job) = managed.job {
+            for pid in job.query_pids() {
+                if pid != root_pid {
+                    set.insert(pid);
+                }
+            }
+        }
+        set.into_iter().collect()
+    };
+
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW：避免拉起 taskkill 时闪出控制台窗口
-        let _ = Command::new("taskkill")
-            .args(["/PID", &managed.child.id().to_string(), "/T", "/F"])
-            .creation_flags(0x08000000)
-            .output();
+        if let Some(ref job) = managed.job {
+            job.terminate();
+        } else {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW：避免拉起 taskkill 时闪出控制台窗口
+            let _ = Command::new("taskkill")
+                .args(["/PID", &root_pid.to_string(), "/T", "/F"])
+                .creation_flags(0x08000000)
+                .output();
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = managed.child.kill();
     }
-    let deadline = now_ms() + 5000;
+
+    let deadline = now_ms() + 10_000;
+    #[cfg(windows)]
+    let mut fallback_killed = false;
+    #[cfg(windows)]
+    let fallback_at = now_ms() + 300;
+    #[cfg(windows)]
+    let mut all_dead_since: Option<u64> = None;
+
+    let mut root_exited = false;
     loop {
-        match managed.child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if now_ms() >= deadline => break,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(_) => break,
+        if !root_exited {
+            match managed.child.try_wait() {
+                Ok(Some(_)) | Err(_) => root_exited = true,
+                Ok(None) => {}
+            }
         }
+
+        #[cfg(windows)]
+        let descendants_cleared = {
+            if let Some(ref job) = managed.job {
+                for pid in job.query_pids() {
+                    if pid != root_pid && !tracked_pids.contains(&pid) {
+                        tracked_pids.push(pid);
+                    }
+                }
+            }
+            if !root_exited {
+                for pid in win_proc_tree::collect_descendant_pids(root_pid) {
+                    if pid != root_pid && !tracked_pids.contains(&pid) {
+                        tracked_pids.push(pid);
+                    }
+                }
+            }
+
+            let alive: Vec<u32> = tracked_pids
+                .iter()
+                .copied()
+                .filter(|&pid| win_proc_tree::check_process_liveness(pid) == win_proc_tree::ProcessLiveness::Alive)
+                .collect();
+
+            if !alive.is_empty() || (!root_exited && now_ms() >= fallback_at) {
+                all_dead_since = None;
+                // 若父进程已退出或超过 300ms 仍有后代/根进程存活，补发 Job 终止 + taskkill /T /F
+                if !fallback_killed && (root_exited || now_ms() >= fallback_at) {
+                    fallback_killed = true;
+                    if let Some(ref job) = managed.job {
+                        job.terminate();
+                    }
+                    use std::os::windows::process::CommandExt;
+                    if !root_exited {
+                        let _ = Command::new("taskkill")
+                            .args(["/PID", &root_pid.to_string(), "/T", "/F"])
+                            .creation_flags(0x08000000)
+                            .output();
+                    }
+                    for pid in &alive {
+                        let _ = Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .creation_flags(0x08000000)
+                            .output();
+                    }
+                }
+                false
+            } else if tracked_pids.is_empty() {
+                true
+            } else {
+                // 所有后代均已进入终止态（GetExitCodeProcess != STILL_ACTIVE），
+                // 继续等待非根后代从 Toolhelp32 进程表彻底注销（重型 GPU 引擎释放显存内核清理窗口），
+                // 避免紧接其后的模型启动撞上残留或显存未释放；最多额外等 4000ms 防止外部僵尸句柄无限阻塞。
+                let snapshot_pids = win_proc_tree::snapshot_pid_set();
+                let still_in_table = tracked_pids.iter().any(|pid| snapshot_pids.contains(pid));
+                if !still_in_table {
+                    true
+                } else {
+                    let now = now_ms();
+                    let since = *all_dead_since.get_or_insert(now);
+                    now.saturating_sub(since) >= 4000
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let descendants_cleared = true;
+
+        if (root_exited && descendants_cleared) || now_ms() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -242,8 +965,12 @@ fn collect_configured_exe_names(config: Option<&AppConfig>) -> Vec<String> {
     names
 }
 
-/// 探测系统中未被 CookLLM 当前生命周期托管的 server 进程（包括 llama-server 与分支自定义名称，如 llama-kvmem-server.exe）
-fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) -> Vec<OrphanProcessItem> {
+/// 探测系统中未被 CookLLM 当前生命周期托管的 server 进程（包括 llama-server 与分支自定义名称，如 llama-kvmem-server.exe / basalt.exe）
+fn find_orphan_servers(
+    managed_pid: Option<u32>,
+    #[cfg_attr(not(windows), allow(unused_variables))] managed_extra_pids: &[u32],
+    custom_exe_names: &[String],
+) -> Vec<OrphanProcessItem> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -252,44 +979,54 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
         let mut seen_pids = Vec::new();
         let mut has_running_python = false;
 
-        // 单次 tasklist 快照同时覆盖所有托管引擎进程并检查是否存在 python.exe，
-        // 避免逐引擎循环拉起多次 tasklist 并在无 Python 进程时白跑 PowerShell。
-        if let Ok(output) = Command::new("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .creation_flags(0x08000000)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with("INFO:") || line.starts_with("信息:") {
+        // 单次 Toolhelp32 快照（< 1ms，零外部 tasklist.exe 进程开销）同时获取所有进程并排除整棵托管进程树
+        let procs = win_proc_tree::snapshot_processes();
+        let mut managed_roots: Vec<u32> = managed_extra_pids.to_vec();
+        if let Some(mpid) = managed_pid {
+            managed_roots.push(mpid);
+        }
+        let managed_tree = win_proc_tree::collect_tree_pids(&procs, &managed_roots);
+
+        for proc in &procs {
+            if managed_tree.contains(&proc.pid) {
+                continue;
+            }
+            let name_lower = proc.name.to_lowercase();
+            let is_python = name_lower == "python.exe" || name_lower == "python3.exe";
+            if is_python
+                && !has_running_python
+                && win_proc_tree::check_process_liveness(proc.pid) != win_proc_tree::ProcessLiveness::Dead
+            {
+                has_running_python = true;
+            }
+
+            let is_match = name_lower == "llama-server.exe"
+                || (name_lower.starts_with("llama") && name_lower.contains("server"))
+                || custom_exe_names.iter().any(|c| c.eq_ignore_ascii_case(&proc.name));
+
+            if is_match && !seen_pids.contains(&proc.pid) {
+                // 过滤已终止 / 处于内核退出清理态的僵尸进程（如刚被终止释放显存中的 basalt.exe），避免误报
+                let liveness = win_proc_tree::check_process_liveness(proc.pid);
+                if liveness == win_proc_tree::ProcessLiveness::Dead {
                     continue;
                 }
-                let parts: Vec<&str> = line.split(',').collect();
-                if parts.len() >= 2 {
-                    let name = parts[0].trim_matches('"').to_string();
-                    let name_lower = name.to_lowercase();
-                    if name_lower == "python.exe" || name_lower == "python3.exe" {
-                        has_running_python = true;
-                    }
-                    let is_match = name_lower == "llama-server.exe"
-                        || (name_lower.starts_with("llama") && name_lower.contains("server"))
-                        || custom_exe_names.iter().any(|c| c.eq_ignore_ascii_case(&name));
-
-                    if is_match {
-                        if let Ok(pid) = parts[1].trim_matches('"').parse::<u32>() {
-                            if managed_pid != Some(pid) && !seen_pids.contains(&pid) {
-                                seen_pids.push(pid);
-                                let path = get_process_path(pid);
-                                items.push(OrphanProcessItem { pid, name, path });
-                            }
-                        }
-                    }
+                let path = get_process_path(proc.pid);
+                if liveness == win_proc_tree::ProcessLiveness::Alive
+                    && path.is_none()
+                    && win_proc_tree::check_process_liveness(proc.pid) == win_proc_tree::ProcessLiveness::Dead
+                {
+                    continue;
                 }
+                seen_pids.push(proc.pid);
+                items.push(OrphanProcessItem {
+                    pid: proc.pid,
+                    name: proc.name.clone(),
+                    path,
+                });
             }
         }
 
-        // 若配置中包含 PolyStrata 或 Basalt 且当前确实有 python.exe 在运行，合并为单次 PowerShell 查询检测残留前端进程
+        // 若配置中包含 PolyStrata 或 Basalt 且当前确实有非托管存活 python.exe 在运行，合并为单次 PowerShell 查询检测残留前端进程
         let has_polystrata = custom_exe_names.iter().any(|c| {
             let low = c.to_ascii_lowercase();
             low.contains("strata-poly") || low.contains("polystrata")
@@ -314,18 +1051,29 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
                             continue;
                         }
                         if let (Ok(pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
-                            if managed_pid == Some(pid) || managed_pid == Some(ppid) {
+                            if managed_tree.contains(&pid) || managed_tree.contains(&ppid) {
                                 continue;
                             }
-                            if !seen_pids.contains(&pid) {
-                                seen_pids.push(pid);
-                                let path = get_process_path(pid);
-                                items.push(OrphanProcessItem {
-                                    pid,
-                                    name: format!("{} ({})", parts[2], tag),
-                                    path,
-                                });
+                            if seen_pids.contains(&pid) {
+                                continue;
                             }
+                            let liveness = win_proc_tree::check_process_liveness(pid);
+                            if liveness == win_proc_tree::ProcessLiveness::Dead {
+                                continue;
+                            }
+                            let path = get_process_path(pid);
+                            if liveness == win_proc_tree::ProcessLiveness::Alive
+                                && path.is_none()
+                                && win_proc_tree::check_process_liveness(pid) == win_proc_tree::ProcessLiveness::Dead
+                            {
+                                continue;
+                            }
+                            seen_pids.push(pid);
+                            items.push(OrphanProcessItem {
+                                pid,
+                                name: format!("{} ({})", parts[2], tag),
+                                path,
+                            });
                         }
                     }
                 }
@@ -370,29 +1118,40 @@ fn find_orphan_servers(managed_pid: Option<u32>, custom_exe_names: &[String]) ->
     }
 }
 
-/// 检查是否存在后台残留的 server 进程（放到阻塞线程池，避免启动瞬间卡住 WebView2 UI 主线程）
+/// 检查是否存在后台残留的 server 进程（放到阻塞线程池，避免启动瞬间卡住 WebView2 UI 主线程）。
+/// 探测前先等待正在进行的启停生命周期锁释放，避免刚点关闭服务立刻点启动时误扫到尚未退净的旧进程树。
 #[tauri::command]
-pub(crate) async fn check_orphan_server(app: AppHandle, state: State<'_, ProcessState>) -> Result<OrphanServerInfo, String> {
-    let managed_pid = {
-        let mut guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
-        if let Some(managed) = guard.as_mut() {
-            match managed.child.try_wait() {
-                Ok(Some(_)) => {
-                    *guard = None;
-                    None
-                }
-                Ok(None) => Some(managed.child.id()),
-                Err(_) => None,
-            }
-        } else {
-            None
-        }
-    };
-
+pub(crate) async fn check_orphan_server(app: AppHandle) -> Result<OrphanServerInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 与 start/stop 共享生命周期锁（短暂等待后再释放），确保上一轮 kill_managed_child 已彻底回收整棵进程树
+        drop(PROCESS_LIFECYCLE_LOCK.lock());
+
+        let (managed_pid, managed_extra_pids) = {
+            let state = app.state::<ProcessState>();
+            let mut guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
+            if let Some(managed) = guard.as_mut() {
+                match managed.child.try_wait() {
+                    Ok(Some(_)) => {
+                        *guard = None;
+                        (None, Vec::new())
+                    }
+                    Ok(None) => {
+                        #[cfg(windows)]
+                        let extra = managed.job.as_ref().map(|j| j.query_pids()).unwrap_or_default();
+                        #[cfg(not(windows))]
+                        let extra = Vec::new();
+                        (Some(managed.child.id()), extra)
+                    }
+                    Err(_) => (None, Vec::new()),
+                }
+            } else {
+                (None, Vec::new())
+            }
+        };
+
         let config = read_config(&app).ok();
         let custom_exe_names = collect_configured_exe_names(config.as_ref());
-        let processes = find_orphan_servers(managed_pid, &custom_exe_names);
+        let processes = find_orphan_servers(managed_pid, &managed_extra_pids, &custom_exe_names);
         let pids = processes.iter().map(|p| p.pid).collect();
         Ok(OrphanServerInfo {
             has_orphan: !processes.is_empty(),
@@ -407,21 +1166,51 @@ pub(crate) async fn check_orphan_server(app: AppHandle, state: State<'_, Process
 /// 终止指定的（或全部未托管的）后台残留 server 进程（放到阻塞线程池避免阻塞 UI）
 #[tauri::command]
 pub(crate) async fn kill_orphan_server(app: AppHandle, state: State<'_, ProcessState>, pids: Option<Vec<u32>>) -> Result<usize, String> {
-    let managed_pid = {
+    let (managed_pid, managed_extra_pids) = {
         let guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
-        guard.as_ref().map(|m| m.child.id())
+        if let Some(m) = guard.as_ref() {
+            #[cfg(windows)]
+            let extra = m.job.as_ref().map(|j| j.query_pids()).unwrap_or_default();
+            #[cfg(not(windows))]
+            let extra = Vec::new();
+            (Some(m.child.id()), extra)
+        } else {
+            (None, Vec::new())
+        }
     };
 
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let managed_tree = {
+            let procs = win_proc_tree::snapshot_processes();
+            let mut roots = managed_extra_pids.clone();
+            if let Some(mpid) = managed_pid {
+                roots.push(mpid);
+            }
+            win_proc_tree::collect_tree_pids(&procs, &roots)
+        };
+
         let target_pids: Vec<u32> = match pids {
             Some(list) if !list.is_empty() => list
                 .into_iter()
-                .filter(|&pid| Some(pid) != managed_pid)
+                .filter(|&pid| {
+                    #[cfg(windows)]
+                    {
+                        !managed_tree.contains(&pid)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        Some(pid) != managed_pid
+                    }
+                })
                 .collect(),
             _ => {
                 let config = read_config(&app).ok();
                 let custom_exe_names = collect_configured_exe_names(config.as_ref());
-                find_orphan_servers(managed_pid, &custom_exe_names).into_iter().map(|p| p.pid).collect()
+                find_orphan_servers(managed_pid, &managed_extra_pids, &custom_exe_names)
+                    .into_iter()
+                    .map(|p| p.pid)
+                    .collect()
             }
         };
 
@@ -433,11 +1222,40 @@ pub(crate) async fn kill_orphan_server(app: AppHandle, state: State<'_, ProcessS
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            let mut all_targets = target_pids.clone();
+            for &pid in &target_pids {
+                for desc in win_proc_tree::collect_descendant_pids(pid) {
+                    if !all_targets.contains(&desc) {
+                        all_targets.push(desc);
+                    }
+                }
+            }
             for pid in &target_pids {
                 let _ = Command::new("taskkill")
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .creation_flags(0x08000000)
                     .output();
+            }
+            let deadline = now_ms() + 6000;
+            let mut all_dead_since: Option<u64> = None;
+            while now_ms() < deadline {
+                let any_alive = all_targets
+                    .iter()
+                    .any(|&pid| win_proc_tree::check_process_liveness(pid) == win_proc_tree::ProcessLiveness::Alive);
+                if any_alive {
+                    all_dead_since = None;
+                } else {
+                    let snapshot_pids = win_proc_tree::snapshot_pid_set();
+                    if !all_targets.iter().any(|pid| snapshot_pids.contains(pid)) {
+                        break;
+                    }
+                    let now = now_ms();
+                    let since = *all_dead_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= 3000 {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
 
@@ -448,9 +1266,9 @@ pub(crate) async fn kill_orphan_server(app: AppHandle, state: State<'_, ProcessS
                     .args(["-9", &pid.to_string()])
                     .output();
             }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(300));
         Ok(count)
     })
     .await
@@ -482,8 +1300,13 @@ pub(crate) async fn validate_model_ready(
 }
 
 #[tauri::command]
-pub(crate) fn start_server(app: AppHandle, state: State<ProcessState>, model_id: String, profile_id: String) -> Result<ServerStatus, String> {
-    start_server_internal(&app, &state, &model_id, &profile_id)
+pub(crate) async fn start_server(app: AppHandle, model_id: String, profile_id: String) -> Result<ServerStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ProcessState>();
+        start_server_internal(&app, &state, &model_id, &profile_id)
+    })
+    .await
+    .map_err(|error| format!("启动服务任务已中断：{error}"))?
 }
 
 pub(crate) fn start_server_internal(app: &AppHandle, state: &ProcessState, model_id: &str, profile_id: &str) -> Result<ServerStatus, String> {
@@ -542,6 +1365,11 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
 
     emit_log(&app, "system", format!("launch: {} · {} [engine: {}]", plan.model_name, plan.profile_name, plan.engine_name));
     let mut child = command.spawn().map_err(|error| format!("启动失败：{error}"))?;
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        win_proc_tree::ProcessJob::create_and_assign(child.as_raw_handle())
+    };
     let pid = child.id();
     if let Some(stdout) = child.stdout.take() {
         stream_reader(app.clone(), "stdout", stdout);
@@ -572,6 +1400,8 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
         emit_log(app, "stderr", "本机 WebUI 代理启动失败；会话页不可用或需要手动输入密钥");
     }
     let webui_port = webui_proxy.as_ref().map(|proxy| proxy.port);
+    let probe_engine_type = plan.engine_type.clone();
+    let probe_api_key = plan.api_key.clone();
     let status = ServerStatus {
         running: true,
         pid: Some(pid),
@@ -589,7 +1419,15 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
     let port = plan.port;
     {
         let mut guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
-        *guard = Some(ManagedProcess { child, status: status.clone(), request_log: plan.request_log, webui_proxy, webui_ui });
+        *guard = Some(ManagedProcess {
+            child,
+            #[cfg(windows)]
+            job,
+            status: status.clone(),
+            request_log: plan.request_log,
+            webui_proxy,
+            webui_ui,
+        });
     }
     drop(lifecycle);
 
@@ -609,7 +1447,13 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
         use std::time::{Duration, Instant};
 
         let start_time = Instant::now();
-        let timeout = Duration::from_secs(120);
+        // 大体量 .basalt 模型冷加载（40GB+ 权重分配与专家热身）耗时较长，放宽超时至 300s
+        let timeout = if probe_engine_type == "basalt" {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(120)
+        };
+        let mut consecutive_failed = 0u8;
 
         loop {
             // 若代数已变更或托盘状态不再是本轮匹配的 Starting（如用户已主动停止或切换模型），直接静默退出
@@ -667,33 +1511,67 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
             }
 
             // 端口可连接 ≠ 已就绪：必须等 HTTP 接口真正可服务（模型权重 / CUDA graph 加载完成）
-            if http_probe_ready(probe_port) {
-                if TRAY_PULSE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == probe_gen {
-                    if let TrayServerState::Starting { ref model_name, port } = get_tray_state() {
-                        if model_name == &probe_model_name && port == probe_port {
-                            set_tray_state(TrayServerState::Running {
-                                model_name: probe_model_name.clone(),
-                                port: probe_port,
-                            });
-                            update_tray_status(&app_probe, None);
-                            emit_log(&app_probe, "system", format!("服务已就绪 (http://127.0.0.1:{})", probe_port));
-                            // 广播 ready：主界面据此结束启动过渡动画，不依赖各引擎的启动日志文案
-                            emit_server_lifecycle(&app_probe, "ready", None, None);
+            let verdict = if probe_engine_type == "basalt" {
+                probe_basalt_ready(probe_port, probe_api_key.as_deref())
+            } else if http_probe_ready(probe_port, probe_api_key.as_deref()) {
+                ProbeVerdict::Ready
+            } else {
+                ProbeVerdict::Pending
+            };
+
+            match verdict {
+                ProbeVerdict::Ready => {
+                    if TRAY_PULSE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == probe_gen {
+                        if let TrayServerState::Starting { ref model_name, port } = get_tray_state() {
+                            if model_name == &probe_model_name && port == probe_port {
+                                set_tray_state(TrayServerState::Running {
+                                    model_name: probe_model_name.clone(),
+                                    port: probe_port,
+                                });
+                                update_tray_status(&app_probe, None);
+                                emit_log(&app_probe, "system", format!("服务已就绪 (http://127.0.0.1:{})", probe_port));
+                                // 广播 ready：主界面据此结束启动过渡动画，不依赖各引擎的启动日志文案
+                                emit_server_lifecycle(&app_probe, "ready", None, None);
+                            }
                         }
                     }
+                    return;
                 }
-                return;
+                ProbeVerdict::Failed(reason) => {
+                    consecutive_failed = consecutive_failed.saturating_add(1);
+                    if consecutive_failed >= 2 {
+                        if TRAY_PULSE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == probe_gen {
+                            if let TrayServerState::Starting { ref model_name, port } = get_tray_state() {
+                                if model_name == &probe_model_name && port == probe_port {
+                                    set_tray_state(TrayServerState::Failed {
+                                        model_name: probe_model_name,
+                                        error: reason.clone(),
+                                    });
+                                    update_tray_status(&app_probe, None);
+                                    emit_log(&app_probe, "stderr", reason.clone());
+                                    emit_server_lifecycle(&app_probe, "failed", None, Some(reason));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                ProbeVerdict::Pending => {
+                    consecutive_failed = 0;
+                }
             }
 
             if start_time.elapsed() > timeout {
                 if TRAY_PULSE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == probe_gen {
                     if let TrayServerState::Starting { ref model_name, port } = get_tray_state() {
                         if model_name == &probe_model_name && port == probe_port {
+                            let err = "服务启动超时 (接口未就绪)".to_string();
                             set_tray_state(TrayServerState::Failed {
                                 model_name: probe_model_name,
-                                error: "服务启动超时 (接口未就绪)".to_string(),
+                                error: err.clone(),
                             });
                             update_tray_status(&app_probe, None);
+                            emit_server_lifecycle(&app_probe, "failed", None, Some(err));
                         }
                     }
                 }
@@ -708,8 +1586,13 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
 }
 
 #[tauri::command]
-pub(crate) fn stop_server(app: AppHandle, state: State<ProcessState>) -> Result<ServerStatus, String> {
-    stop_server_internal(&app, &state)
+pub(crate) async fn stop_server(app: AppHandle) -> Result<ServerStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ProcessState>();
+        stop_server_internal(&app, &state)
+    })
+    .await
+    .map_err(|error| format!("停止服务任务已中断：{error}"))?
 }
 
 pub(crate) fn stop_server_internal(app: &AppHandle, state: &ProcessState) -> Result<ServerStatus, String> {
@@ -821,4 +1704,306 @@ pub(crate) fn read_ninfer_request_log(state: State<ProcessState>) -> Result<Vec<
     }
     Ok(records)
 }
+
+/// 代理前端拉取当前托管引擎的本机监控端点（仅放行 /slots、/stats、/status、/metrics 白名单）。
+/// 经 Rust 直连 127.0.0.1，彻底绕开 WebView2 跨源 CORS 限制（如 Basalt /slots 未返回 CORS 头）与系统代理干扰。
+#[tauri::command]
+pub(crate) async fn fetch_engine_metrics(
+    state: State<'_, ProcessState>,
+    endpoint: String,
+) -> Result<Option<serde_json::Value>, String> {
+    if !matches!(endpoint.as_str(), "/slots" | "/stats" | "/status" | "/metrics") {
+        return Err("不支持的引擎监控端点".into());
+    }
+    let port = {
+        let guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
+        guard
+            .as_ref()
+            .filter(|managed| managed.status.running)
+            .and_then(|managed| managed.status.webui_port.or(managed.status.port))
+    };
+    let Some(port) = port else {
+        return Ok(None);
+    };
+    let url = format!("http://127.0.0.1:{port}{endpoint}");
+    tauri::async_runtime::spawn_blocking(move || {
+        let response = crate::system::direct_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_millis(1500))
+            .send()
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<serde_json::Value>().ok()
+    })
+    .await
+    .map_err(|error| format!("引擎监控请求已中断：{error}"))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn job_terminates_nested_tree_and_excludes_managed_descendants() {
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .expect("spawn cmd -> ping");
+
+        let root_pid = child.id();
+        let job = win_proc_tree::ProcessJob::create_and_assign(child.as_raw_handle())
+            .expect("assign process to job object");
+
+        // 等待子进程 ping.exe 拉起并进入 Job
+        let deadline = now_ms() + 5000;
+        let mut child_ping_pid = None;
+        while now_ms() < deadline {
+            let pids = job.query_pids();
+            if let Some(&pid) = pids.iter().find(|&&p| p != root_pid) {
+                child_ping_pid = Some(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let ping_pid = child_ping_pid.expect("ping.exe descendant should appear in job");
+
+        // 托管进程运行期间，其后代 ping.exe 不应被误判为残留孤儿
+        let job_pids = job.query_pids();
+        let orphans_while_managed = find_orphan_servers(
+            Some(root_pid),
+            &job_pids,
+            &["PING.EXE".to_string()],
+        );
+        assert!(
+            !orphans_while_managed.iter().any(|p| p.pid == ping_pid),
+            "managed descendant pid {ping_pid} must not be reported as orphan"
+        );
+
+        let mut managed = ManagedProcess {
+            child,
+            job: Some(job),
+            status: ServerStatus::default(),
+            request_log: None,
+            webui_proxy: None,
+            webui_ui: None,
+        };
+        kill_managed_child(&mut managed);
+        drop(managed);
+
+        assert_eq!(
+            win_proc_tree::check_process_liveness(root_pid),
+            win_proc_tree::ProcessLiveness::Dead
+        );
+        assert_eq!(
+            win_proc_tree::check_process_liveness(ping_pid),
+            win_proc_tree::ProcessLiveness::Dead
+        );
+        assert!(
+            !win_proc_tree::snapshot_pid_set().contains(&ping_pid),
+            "descendant pid {ping_pid} should already be cleared from process table"
+        );
+    }
+
+    #[test]
+    fn orphan_detector_ignores_terminated_process_with_open_handle() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .expect("spawn short cmd");
+
+        let dead_pid = child.id();
+        let _ = child.wait();
+        // 故意保持 Child 句柄不释放（模拟内核尚未回收的僵尸 EPROCESS）
+        assert_eq!(
+            win_proc_tree::check_process_liveness(dead_pid),
+            win_proc_tree::ProcessLiveness::Dead
+        );
+        let orphans = find_orphan_servers(None, &[], &["cmd.exe".to_string()]);
+        assert!(
+            !orphans.iter().any(|p| p.pid == dead_pid),
+            "already-terminated pid {dead_pid} must not be reported as orphan"
+        );
+        drop(child);
+    }
+
+    #[test]
+    fn job_kill_on_close_terminates_descendants_without_explicit_kill() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .expect("spawn cmd -> ping");
+
+        let root_pid = child.id();
+        let job = win_proc_tree::ProcessJob::create_and_assign(child.as_raw_handle())
+            .expect("assign process to kill-on-close job object");
+
+        let deadline = now_ms() + 5000;
+        let mut child_ping_pid = None;
+        while now_ms() < deadline {
+            if let Some(&pid) = job.query_pids().iter().find(|&&p| p != root_pid) {
+                child_ping_pid = Some(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let ping_pid = child_ping_pid.expect("ping.exe descendant should appear in job");
+
+        // 不调用 kill_managed_child / terminate，直接关闭 Job 句柄（模拟主进程被安装包强杀后内核自动关闭句柄）
+        drop(job);
+
+        let wait_deadline = now_ms() + 5000;
+        while now_ms() < wait_deadline {
+            let root_dead = win_proc_tree::check_process_liveness(root_pid) == win_proc_tree::ProcessLiveness::Dead;
+            let ping_dead = win_proc_tree::check_process_liveness(ping_pid) == win_proc_tree::ProcessLiveness::Dead;
+            if root_dead && ping_dead {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+
+        let _ = child.wait();
+        assert_eq!(
+            win_proc_tree::check_process_liveness(root_pid),
+            win_proc_tree::ProcessLiveness::Dead,
+            "root process should be terminated by kernel on job handle close"
+        );
+        assert_eq!(
+            win_proc_tree::check_process_liveness(ping_pid),
+            win_proc_tree::ProcessLiveness::Dead,
+            "descendant process should be terminated by kernel on job handle close"
+        );
+    }
+}
+
+#[cfg(test)]
+mod basalt_probe_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn basalt_probe_stays_pending_while_model_starting_or_loading() {
+        let health_loading = json!({ "status": "loading", "load": { "percent": 15.4, "gib": 6.6 } });
+        let status_starting = json!({
+            "startup": { "state": "starting", "total": 1, "checked": 0, "failed": 0 },
+            "models": [{ "id": "Qwen4", "status": "starting" }]
+        });
+        let models_starting = json!({ "data": [{ "id": "Qwen4", "status": "starting" }] });
+        assert_eq!(
+            evaluate_basalt_probe(
+                Some((200, Some(&health_loading))),
+                Some((200, Some(&status_starting))),
+                Some((200, Some(&models_starting))),
+                Some((503, None)),
+            ),
+            ProbeVerdict::Pending
+        );
+
+        // 即使 /health 已返回 200 ok，只要 /v1/status 或 /v1/models 仍显示 loading，就必须继续等待
+        let health_ok = json!({ "status": "ok" });
+        let status_loading = json!({
+            "startup": { "state": "ready", "total": 1, "checked": 1, "failed": 0 },
+            "models": [{ "id": "Qwen4", "status": "loading" }]
+        });
+        let models_loading = json!({ "data": [{ "id": "Qwen4", "status": "loading" }] });
+        assert_eq!(
+            evaluate_basalt_probe(
+                Some((200, Some(&health_ok))),
+                Some((200, Some(&status_loading))),
+                Some((200, Some(&models_loading))),
+                Some((200, Some(&json!([])))),
+            ),
+            ProbeVerdict::Pending
+        );
+
+        // /health 含活跃 load.percent < 100 时也必须等待
+        let health_progress = json!({ "status": "ok", "load": { "percent": 62.0, "gib": 26.7 } });
+        assert_eq!(
+            evaluate_basalt_probe(
+                Some((200, Some(&health_progress))),
+                Some((200, Some(&json!({ "models": [{ "id": "Qwen4", "status": "loaded" }] })))),
+                Some((200, Some(&json!({ "data": [{ "id": "Qwen4", "status": "loaded" }] })))),
+                Some((200, Some(&json!([])))),
+            ),
+            ProbeVerdict::Pending
+        );
+
+        // 模型处于 unloaded 尚未加载完成时继续等待
+        let models_unloaded = json!({ "data": [{ "id": "Qwen4", "status": "unloaded" }] });
+        assert_eq!(
+            evaluate_basalt_probe(
+                Some((200, Some(&health_ok))),
+                None,
+                Some((200, Some(&models_unloaded))),
+                Some((200, Some(&json!([])))),
+            ),
+            ProbeVerdict::Pending
+        );
+    }
+
+    #[test]
+    fn basalt_probe_ready_only_when_model_loaded_and_no_active_load() {
+        let health_ok = json!({ "status": "ok", "load": null });
+        let status_ready = json!({
+            "startup": { "state": "ready", "total": 1, "checked": 1, "failed": 0 },
+            "models": [{ "id": "Qwen4", "status": "loaded" }]
+        });
+        let models_loaded = json!({ "data": [{ "id": "Qwen4", "status": "loaded" }] });
+        assert_eq!(
+            evaluate_basalt_probe(
+                Some((200, Some(&health_ok))),
+                Some((200, Some(&status_ready))),
+                Some((200, Some(&models_loaded))),
+                Some((200, Some(&json!([])))),
+            ),
+            ProbeVerdict::Ready
+        );
+
+        // 兼容不含模型 status 字段的旧版/精简响应
+        let models_plain = json!({ "data": [{ "id": "Qwen4", "object": "model" }] });
+        assert_eq!(
+            evaluate_basalt_probe(
+                Some((200, Some(&health_ok))),
+                Some((404, None)),
+                Some((200, Some(&models_plain))),
+                Some((200, Some(&json!([])))),
+            ),
+            ProbeVerdict::Ready
+        );
+    }
+
+    #[test]
+    fn basalt_probe_reports_failed_when_startup_check_fails() {
+        let health_ok = json!({ "status": "ok" });
+        let status_failed = json!({
+            "startup": { "state": "ready", "total": 1, "checked": 1, "failed": 1 },
+            "models": [{ "id": "Qwen4", "status": "failed", "error": "insufficient VRAM" }]
+        });
+        assert!(matches!(
+            evaluate_basalt_probe(
+                Some((200, Some(&health_ok))),
+                Some((200, Some(&status_failed))),
+                None,
+                None,
+            ),
+            ProbeVerdict::Failed(_)
+        ));
+    }
+}
+
 

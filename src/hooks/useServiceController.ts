@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
-import { checkOrphanServer, findSplitGroup, getPerformanceStats, getServerStatus, isTauri, killOrphanServer, readNinferRequestLog, splitInfoFromGroup, startServer, stopServer, validateModelReady, type OrphanProcessItem, type ServerLifecyclePayload } from "../tauri";
+import { checkOrphanServer, fetchEngineMetrics, findSplitGroup, getPerformanceStats, getServerStatus, isTauri, killOrphanServer, readNinferRequestLog, splitInfoFromGroup, startServer, stopServer, validateModelReady, type OrphanProcessItem, type ServerLifecyclePayload } from "../tauri";
 import type { AppConfig, GpuStats, InferenceMetrics, ModelAsset, Page, PerformanceStats, RealtimeTpsSample, ServerStatus, TokSample } from "../types";
-import { EMPTY_STATUS, InferenceTracker, RealtimeThroughputSampler, detectEngineType, extractLlamaSlotSample, modelTitle, shallowEqualFields } from "../utils";
+import { EMPTY_STATUS, InferenceTracker, RealtimeThroughputSampler, detectEngineType, extractLlamaSlotSample, extractPolystrataMetricsSample, modelTitle, shallowEqualFields } from "../utils";
 import type { AppendLog, Translate } from "./types";
 
 /** 性能快照逐字段比较：未变化时复用旧引用，避免 2s 轮询触发侧栏重渲染 */
@@ -24,6 +24,7 @@ function samePerfStats(a: PerformanceStats | null, b: PerformanceStats | null): 
 interface UseServiceControllerOptions {
   config: AppConfig;
   configReady: boolean;
+  page: Page;
   pageRef: MutableRefObject<Page>;
   status: ServerStatus;
   setStatus: Dispatch<SetStateAction<ServerStatus>>;
@@ -37,7 +38,7 @@ interface UseServiceControllerOptions {
 }
 
 /** 服务控制器：状态/性能轮询、推理指标聚合、启动/停止、异常判定、生命周期同步与孤儿进程处理 */
-export function useServiceController({ config, configReady, pageRef, status, setStatus, selectedProfiles, setMenuModelId, setLogDockOpen, setToast, appendLog, t, persist }: UseServiceControllerOptions) {
+export function useServiceController({ config, configReady, page, pageRef, status, setStatus, selectedProfiles, setMenuModelId, setLogDockOpen, setToast, appendLog, t, persist }: UseServiceControllerOptions) {
   /** 性能监测：总开关 + 六个独立监测项（默认全开，设置页可逐项关闭） */
   const gpuMonitorEnabled = config.gpuMonitorEnabled !== false;
   const vramMonitorEnabled = config.vramMonitorEnabled ?? gpuMonitorEnabled;
@@ -59,9 +60,21 @@ export function useServiceController({ config, configReady, pageRef, status, set
   const inferenceTrackerRef = useRef(new InferenceTracker());
   const [latestInference, setLatestInference] = useState<InferenceMetrics | null>(null);
   const [inferenceHistory, setInferenceHistory] = useState<InferenceMetrics[]>([]);
-  /** 每秒实时吞吐采样：分析页 Decode / Prefill 两张实时曲线共用（120 秒环形缓冲） */
+  /** 每秒实时吞吐采样：分析页 Decode / Prefill 两张实时曲线共用（120 秒环形缓冲）。
+   *  后台只写入 ref 缓冲，仅当位于「日志/分析」页时同步到 React state，消除非分析页每秒一次全树重渲染。 */
   const realtimeSamplerRef = useRef(new RealtimeThroughputSampler());
+  const realtimeBufRef = useRef<RealtimeTpsSample[]>([]);
   const [realtimeSamples, setRealtimeSamples] = useState<RealtimeTpsSample[]>([]);
+  /** 1s 实时采样与 2s 状态轮询共享的最近一次 HTTP 引擎响应，消除同端点重复请求 */
+  const sharedHttpCacheRef = useRef<{
+    port: number;
+    stats?: { at: number; data: unknown };
+    slots?: { at: number; data: unknown };
+    metrics?: { at: number; data: unknown; active: boolean };
+  }>({ port: 0 });
+  /** 上一次写入 localStorage 性能快照的时间戳（15s 节流，避免每 2s 同步落盘） */
+  const lastPerfPersistAtRef = useRef(0);
+  const latestPerfStatsRef = useRef<PerformanceStats | null>(null);
   /** 性能监测快照（2s 轮询；浏览器模式恒为 null；初始从本地缓存读取实现首帧秒显） */
   const [perfStats, setPerfStats] = useState<PerformanceStats | null>(() => {
     try {
@@ -91,6 +104,8 @@ export function useServiceController({ config, configReady, pageRef, status, set
   const startSeqRef = useRef(0);
   /** 启动编排进行中：此间收到的 stopped 广播来自被替换的旧进程，不应结束新启动的过渡动画 */
   const startingNewRef = useRef(false);
+  /** 正在进行中的主动停止 Promise：用户刚点关闭服务立刻点启动其他模型时先等它彻底清理完进程树 */
+  const stopPromiseRef = useRef<Promise<void> | null>(null);
 
   const endServiceStarting = () => {
     if (serviceStartingTimerRef.current) {
@@ -110,15 +125,20 @@ export function useServiceController({ config, configReady, pageRef, status, set
     // 安全兜底：即便就绪日志缺失，也不会让按钮无限旋转（远超大型模型加载耗时）
     serviceStartingTimerRef.current = window.setTimeout(() => endServiceStarting(), 900000);
   };
+  /** 当前启动/运行中的引擎类型：用于区分 Basalt（仅以模型加载完成事件为准，不采信前端端口监听日志） */
+  const activeEngineTypeRef = useRef<string | undefined>(status.engineType);
+  activeEngineTypeRef.current = status.engineType;
   /** 待播报的「已启动」提示：延迟到服务真正就绪（与 Dock 收起同步）后再弹出 */
   const pendingStartedToastRef = useRef<string | null>(null);
   /**
    * 服务真正就绪：同步完成三件事 —— 收起 Dock、结束启动旋转动画、播报「已启动」。
    * 三者必须同步，避免出现「还在转圈却提示已启动」的割裂感。
    */
-  const markServiceReady = () => {
+  const markServiceReady = (fromLog = false) => {
     // 切换旧服务期间可能仍有旧进程的就绪日志，不能据此结束新服务的启动过渡
     if (startingNewRef.current) return;
+    // Basalt 前端会先监听端口再异步加载权重，日志监听行不可作为就绪依据，必须等待后端模型加载完成事件
+    if (fromLog && activeEngineTypeRef.current === "basalt") return;
     if (dockAutoCollapseRef.current) { dockAutoCollapseRef.current = false; setLogDockOpen(false); }
     if (serviceStartingRef.current) endServiceStarting();
     const pending = pendingStartedToastRef.current;
@@ -129,11 +149,32 @@ export function useServiceController({ config, configReady, pageRef, status, set
   const [orphanProcesses, setOrphanProcesses] = useState<OrphanProcessItem[] | null>(null);
   const [orphanPendingModel, setOrphanPendingModel] = useState<ModelAsset | null>(null);
 
-  // 状态与 GPU 轮询：2s 一次；数据未变化时保持旧引用，避免全树重渲染
+  // 切入「日志/分析」页时立即把后台累积的 120s 实时采样缓冲同步上屏，切走时不再驱动状态刷新
+  useEffect(() => {
+    if (page === "logs") {
+      setRealtimeSamples([...realtimeBufRef.current]);
+    }
+  }, [page]);
+
+  // 状态与 GPU 轮询：2s 一次；窗口隐藏/最小化到托盘时自动暂停，恢复可见时立刻刷新一次
   useEffect(() => {
     if (!isTauri() || !configReady) return;
     let active = true;
+    const isWindowVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
+    const persistPerfSnapshot = (stats: PerformanceStats | null, force = false) => {
+      latestPerfStatsRef.current = stats;
+      if (!stats) {
+        lastPerfPersistAtRef.current = 0;
+        try { localStorage.removeItem("cookllm.last_perf_stats"); } catch {}
+        return;
+      }
+      const now = Date.now();
+      if (!force && now - lastPerfPersistAtRef.current < 15_000) return;
+      lastPerfPersistAtRef.current = now;
+      try { localStorage.setItem("cookllm.last_perf_stats", JSON.stringify(stats)); } catch {}
+    };
     const refresh = () => {
+      if (!isWindowVisible()) return;
       // 浅比较后去重：数据未变化时保持旧引用，避免每 2s 的轮询触发全树重渲染
       void getServerStatus().then((st) => {
         if (!active) return;
@@ -146,19 +187,21 @@ export function useServiceController({ config, configReady, pageRef, status, set
           // 服务已停止（含启动失败 / 进程意外退出）：结束启动中的旋转过渡
           if (!st.running && serviceStartingRef.current) endServiceStarting();
         }
-        // 当服务处于运行状态时，同步底层实时指标（针对不同引擎自动自适应）
+        // 当服务处于运行状态时，同步底层实时指标（针对不同引擎自动自适应，优先复用 1s 采样的热缓存）
         if (st.running && st.port) {
-          // 启用 API Key 时经由本机代理访问（代理自动补鉴权头），否则直连引擎端口
-          const apiBase = `http://127.0.0.1:${st.webuiPort || st.port}`;
+          // 经后端回环直连抓取（绕开 WebView2 CORS 限制与系统代理，自动走 webuiPort/port）
+          const targetPort = st.webuiPort || st.port;
+          const now = Date.now();
+          const cache = sharedHttpCacheRef.current;
           const isNinfer = st.engineType === "ninfer" || st.engineType === "ninfer_kvmem";
+          const isPolystrata = st.engineType === "polystrata" || st.engineType === "polystrata_kvmem";
           if (isNinfer) {
+            const cachedStats = cache.port === targetPort && cache.stats && now - cache.stats.at < 1500
+              ? Promise.resolve(cache.stats.data)
+              : fetchEngineMetrics("/stats").catch(() => null);
             void Promise.all([
-              fetch(`${apiBase}/stats`, { signal: AbortSignal.timeout(1000) })
-                .then((r) => (r.ok ? r.json() : null))
-                .catch(() => null),
-              fetch(`${apiBase}/slots`, { signal: AbortSignal.timeout(1000) })
-                .then((r) => (r.ok ? r.json() : null))
-                .catch(() => null),
+              cachedStats,
+              fetchEngineMetrics("/slots").catch(() => null),
               readNinferRequestLog().catch(() => [] as unknown[]),
             ]).then(([statsData, slotsData, jsonlRecords]) => {
               if (!active) return;
@@ -188,11 +231,51 @@ export function useServiceController({ config, configReady, pageRef, status, set
                 }
               }
             }).catch(() => undefined);
+          } else if (isPolystrata) {
+            // PolyStrata 的权威轮次指标来自 [strata] stdout 日志，严禁走 llama.cpp /slots 分支（其 /slots 缺缓存与速率字段且会与 echo_requests 产生竞态）。
+            // 此处仅在确认引擎已空闲且超过宽限窗口（等待 echo_requests 0.2s 落盘打印完成）后，对异常/断开未出汇总行的活跃轮次兜底归档。
+            if (inferenceTrackerRef.current.hasActiveTurn()) {
+              const isCachedFresh = cache.port === targetPort && cache.metrics && now - cache.metrics.at < 2500;
+              const checkIdle = (engineBusy: boolean) => {
+                if (!active || engineBusy) return;
+                const timeoutRes = inferenceTrackerRef.current.checkIdleTimeout(2500);
+                if (timeoutRes.updated && timeoutRes.latest) {
+                  setLatestInference({ ...timeoutRes.latest });
+                  setInferenceHistory(inferenceTrackerRef.current.getHistory());
+                }
+              };
+              if (isCachedFresh) {
+                checkIdle(cache.metrics!.active);
+              } else {
+                void fetchEngineMetrics("/metrics")
+                  .catch(() => null)
+                  .then((metricsData) => {
+                    if (!active) return;
+                    if (metricsData) {
+                      const sample = extractPolystrataMetricsSample(metricsData);
+                      sharedHttpCacheRef.current.port = targetPort;
+                      sharedHttpCacheRef.current.metrics = { at: Date.now(), data: metricsData, active: sample.active };
+                      checkIdle(sample.active);
+                    } else {
+                      void fetchEngineMetrics("/status")
+                        .catch(() => null)
+                        .then((stData) => {
+                          if (!active || !stData) return;
+                          const sample = extractPolystrataMetricsSample(null, stData);
+                          sharedHttpCacheRef.current.port = targetPort;
+                          sharedHttpCacheRef.current.metrics = { at: Date.now(), data: stData, active: sample.active };
+                          checkIdle(sample.active);
+                        });
+                    }
+                  });
+              }
+            }
           } else if (st.engineType !== "basalt") {
-            // llama.cpp 专属直连 /slots 端点（Basalt 轮次由控制台 [server] sN done 权威归档，实时曲线另由 1s /slots 驱动）
-            void fetch(`${apiBase}/slots`, { signal: AbortSignal.timeout(1000) })
-              .then((r) => (r.ok ? r.json() : null))
-              .catch(() => null)
+            // llama.cpp 专属直连 /slots 端点（复用 1s 采样热缓存，避免同端口每秒双请求）
+            const slotsPromise = cache.port === targetPort && cache.slots && now - cache.slots.at < 1500
+              ? Promise.resolve(cache.slots.data)
+              : fetchEngineMetrics("/slots").catch(() => null);
+            void slotsPromise
               .then((data) => {
                 if (!active || !data) return;
                 const slots = Array.isArray(data) ? data : (data.value && Array.isArray(data.value) ? data.value : []);
@@ -246,37 +329,55 @@ export function useServiceController({ config, configReady, pageRef, status, set
         void getPerformanceStats(includeGpu, includeCpu, includeMemory).then((stats) => {
           if (!active || !perfEnabled) return;
           setPerfStats((prev) => (samePerfStats(prev, stats) ? prev : stats));
-          if (stats) {
-            try { localStorage.setItem("cookllm.last_perf_stats", JSON.stringify(stats)); } catch {}
-          } else {
-            try { localStorage.removeItem("cookllm.last_perf_stats"); } catch {}
-          }
+          persistPerfSnapshot(stats);
         }).catch(() => {
           if (active) {
             setPerfStats((prev) => (prev === null ? prev : null));
-            try { localStorage.removeItem("cookllm.last_perf_stats"); } catch {}
+            persistPerfSnapshot(null);
           }
         });
       } else {
         setPerfStats(null);
-        try { localStorage.removeItem("cookllm.last_perf_stats"); } catch {}
+        persistPerfSnapshot(null);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (isWindowVisible()) {
+        refresh();
+      } else if (perfEnabled && latestPerfStatsRef.current) {
+        persistPerfSnapshot(latestPerfStatsRef.current, true);
+      }
+    };
+    const onBeforeUnload = () => {
+      if (perfEnabled && latestPerfStatsRef.current) {
+        persistPerfSnapshot(latestPerfStatsRef.current, true);
       }
     };
     // 挂载立即刷新一次（避免第一帧只显示版本号、2 秒后才出卡片）
     refresh();
     const timer = window.setInterval(refresh, 2000);
-    return () => { active = false; window.clearInterval(timer); };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
   }, [perfEnabled, includeGpu, includeCpu, includeMemory, configReady]);
 
   /**
    * 每秒实时吞吐采样：状态轮询保持 2s，这里单独以 1s 节奏读取引擎计数器差分，
    * 为分析页提供真正的逐秒 Decode / Prefill 曲线（NInfer 与 llama.cpp 家族共用同一采样器）。
+   * 窗口隐藏时暂停采样；非分析页时只写入 ref 环形缓冲，不触发全树 React 重渲染。
    */
   useEffect(() => {
     const port = status.webuiPort || status.port;
     const enabled = isTauri() && status.running && Boolean(port) && !serviceStarting;
     if (!enabled) {
       realtimeSamplerRef.current.reset();
+      realtimeBufRef.current = [];
+      sharedHttpCacheRef.current = { port: 0 };
       setRealtimeSamples((prev) => (prev.length ? [] : prev));
       return;
     }
@@ -284,43 +385,52 @@ export function useServiceController({ config, configReady, pageRef, status, set
     const isPolystrata = status.engineType === "polystrata" || status.engineType === "polystrata_kvmem";
     const sampler = realtimeSamplerRef.current;
     sampler.reset();
+    realtimeBufRef.current = [];
+    sharedHttpCacheRef.current = { port: port! };
     setRealtimeSamples([]);
     let alive = true;
+    const isWindowVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
 
     const push = (sample: RealtimeTpsSample) => {
       if (!alive) return;
-      setRealtimeSamples((prev) => {
-        const next = [...prev, sample];
-        return next.length > 120 ? next.slice(next.length - 120) : next;
-      });
+      const buf = realtimeBufRef.current;
+      buf.push(sample);
+      if (buf.length > 120) buf.splice(0, buf.length - 120);
+      if (pageRef.current === "logs") {
+        setRealtimeSamples([...buf]);
+      }
     };
 
     const tick = () => {
+      if (!isWindowVisible()) return;
       if (isPolystrata) {
-        void fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(1000) })
-          .then((r) => (r.ok ? r.json() : null))
+        void fetchEngineMetrics("/metrics")
           .catch(() => null)
-          .then((st) => {
+          .then(async (metricsData) => {
             if (!alive) return;
-            const busy = Boolean(st?.busy);
-            const generated = typeof st?.generated === "number" ? st.generated : null;
-            const promptTok = typeof st?.prompt_tokens === "number" ? st.prompt_tokens : null;
-            // PolyStrata /status 在 busy 时实时递增 generated；若在 prefill 阶段（generated===0 且 busy）保留活跃态
+            const fallbackStatus = metricsData ? null : await fetchEngineMetrics("/status").catch(() => null);
+            if (!alive) return;
+            const extracted = extractPolystrataMetricsSample(metricsData, fallbackStatus);
+            sharedHttpCacheRef.current.port = port!;
+            sharedHttpCacheRef.current.metrics = {
+              at: Date.now(),
+              data: metricsData ?? fallbackStatus,
+              active: extracted.active,
+            };
             push(sampler.sample({
               now: Date.now(),
-              active: busy,
-              decodeTokens: busy ? generated : null,
-              prefillTokens: busy && (!generated || generated === 0) ? promptTok : null,
+              ...extracted,
             }));
           });
         return;
       }
       if (isNinfer) {
-        void fetch(`http://127.0.0.1:${port}/stats`, { signal: AbortSignal.timeout(1000) })
-          .then((r) => (r.ok ? r.json() : null))
+        void fetchEngineMetrics("/stats")
           .catch(() => null)
           .then((stats) => {
             if (!alive) return;
+            sharedHttpCacheRef.current.port = port!;
+            sharedHttpCacheRef.current.stats = { at: Date.now(), data: stats };
             const counters = stats?.counters;
             const reqs = stats?.requests;
             const processing = Boolean(counters && reqs && (reqs.running > 0 || reqs.prefilling > 0 || reqs.decode_ready > 0));
@@ -333,11 +443,12 @@ export function useServiceController({ config, configReady, pageRef, status, set
           });
         return;
       }
-      void fetch(`http://127.0.0.1:${port}/slots`, { signal: AbortSignal.timeout(1000) })
-        .then((r) => (r.ok ? r.json() : null))
+      void fetchEngineMetrics("/slots")
         .catch(() => null)
         .then((data) => {
           if (!alive) return;
+          sharedHttpCacheRef.current.port = port!;
+          sharedHttpCacheRef.current.slots = { at: Date.now(), data };
           const sample = extractLlamaSlotSample(data);
           push(sampler.sample({
             now: Date.now(),
@@ -350,9 +461,17 @@ export function useServiceController({ config, configReady, pageRef, status, set
         });
     };
 
+    const onVisibilityChange = () => {
+      if (isWindowVisible()) tick();
+    };
     tick();
     const timer = window.setInterval(tick, 1000);
-    return () => { alive = false; window.clearInterval(timer); };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [serviceStarting, status.engineType, status.port, status.webuiPort, status.running]);
 
   /** 检测进程意外退出（运行中 → 停止，且不是主动停止）：标记服务异常并自动展开 Dock 显示 ERROR */
@@ -379,6 +498,7 @@ export function useServiceController({ config, configReady, pageRef, status, set
     if (payload.phase === "starting" && payload.status) {
       const next = payload.status;
       startingNewRef.current = false;
+      activeEngineTypeRef.current = next.engineType;
       // 与 handleStart 对齐：进入启动过渡动画 + 清除异常标记 + 武装就绪后自动收起 Dock + 就绪提示
       lifecycleStartingAtRef.current = Date.now();
       setServiceAbnormal(false);
@@ -431,9 +551,17 @@ export function useServiceController({ config, configReady, pageRef, status, set
     setBusy(true); setStartingModelId(null); endServiceStarting(); pendingStartedToastRef.current = null; appendLog(t("log.stopping"));
     stopIntendedRef.current = true; // 本次退出是主动停止 → 不判为服务异常
     dockAutoCollapseRef.current = false;
-    try { if (isTauri()) setStatus(await stopServer()); else { await new Promise((resolve) => window.setTimeout(resolve, 380)); setStatus(EMPTY_STATUS); appendLog(t("log.stopSuccess")); } setToast(t("toast.stopped")); }
-    catch (error) { appendLog(t("log.stopFailed", { error: String(error) }), "stderr"); }
-    finally { setBusy(false); setTokSample(null); }
+    const stopWork = (async () => {
+      try { if (isTauri()) setStatus(await stopServer()); else { await new Promise((resolve) => window.setTimeout(resolve, 380)); setStatus(EMPTY_STATUS); appendLog(t("log.stopSuccess")); } setToast(t("toast.stopped")); }
+      catch (error) { appendLog(t("log.stopFailed", { error: String(error) }), "stderr"); }
+      finally { setBusy(false); setTokSample(null); }
+    })();
+    stopPromiseRef.current = stopWork;
+    try {
+      await stopWork;
+    } finally {
+      if (stopPromiseRef.current === stopWork) stopPromiseRef.current = null;
+    }
   };
 
   const handleStart = async (model: ModelAsset) => {
@@ -444,6 +572,11 @@ export function useServiceController({ config, configReady, pageRef, status, set
     // 1. 若点击的是当前正在运行或正在启动中的同一个模型 -> 视为停止/暂停
     if ((status.running && status.modelId === model.id) || (startingModelId === model.id)) {
       return handleStop();
+    }
+
+    // 若上一轮主动停止仍在进行，先等待其彻底清理完整棵子进程树再继续，避免撞上尚未退净的旧引擎（如 basalt.exe）
+    if (stopPromiseRef.current) {
+      await stopPromiseRef.current;
     }
 
     // 2. 分卷完整性以磁盘实时状态为准：用户可能在应用运行期间补齐/移走了分卷文件。
@@ -523,6 +656,9 @@ export function useServiceController({ config, configReady, pageRef, status, set
     };
     const effectiveEngine = resolveEffectiveEngine();
     const engineName = effectiveEngine?.name || (profile.engineId ? profile.engineId : isBasaltModel ? "Basalt" : "默认引擎");
+    activeEngineTypeRef.current = isBasaltModel
+      ? "basalt"
+      : (effectiveEngine?.engineType || (effectiveEngine?.path ? detectEngineType(effectiveEngine.path) : undefined));
 
     // 点击即进入启动过渡：切换旧服务与孤儿进程检测都要 await 数百毫秒以上，
     // 先在同一次事件里切到旋转态，避免 IPC 往返期间按钮毫无反馈；序号用于让旧流程在 await 后失效
@@ -628,14 +764,15 @@ export function useServiceController({ config, configReady, pageRef, status, set
   };
 
   /** 清空当前模型会话的推理性能历史与统计 */
-  const handleClearInferenceStats = () => {
+  const handleClearInferenceStats = useCallback(() => {
     inferenceTrackerRef.current.reset();
     realtimeSamplerRef.current.reset();
+    realtimeBufRef.current = [];
     setLatestInference(null);
     setInferenceHistory([]);
     setRealtimeSamples([]);
     setTokSample(null);
-  };
+  }, []);
 
   /** 终止后台残留的 llama-server 进程 */
   const handleKillOrphan = async () => {

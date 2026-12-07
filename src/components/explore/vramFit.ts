@@ -2,7 +2,7 @@ import type { MessageKey } from "../../i18n";
 import type { GpuVramStatus, HardwareInfo } from "../../tauri";
 import type { HfFile } from "../../types";
 
-export type ExploreVramLevel = "fit" | "tight" | "partial" | "exceed";
+export type ExploreVramLevel = "fit" | "tight" | "partial" | "exceed" | "aux";
 
 export interface ExploreVramAssessment {
   level: ExploreVramLevel;
@@ -57,13 +57,24 @@ export function resolveExploreModelSize(
   return { totalBytes: file.sizeBytes * shard.total, splitTotal: shard.total };
 }
 
+/** 识别独立的 N-gram / Engram 共享嵌入表 GGUF（如 Qwen4-35B-A3B-ngram-BF16.gguf / *-engram-Q8_0.gguf） */
+export function isNgramAuxFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (!lower.endsWith(".gguf")) return false;
+  const base = lower.split(/[\\/]/).pop() || lower;
+  if (parseSplitShardName(base)) return false;
+  const stem = base.slice(0, -5);
+  return stem.split(/[-_.\s]+/).some((tok) => tok === "ngram" || tok === "engram");
+}
+
 function isRunnableModelFile(name: string): boolean {
   const lower = name.toLowerCase();
   if (!lower.endsWith(".gguf") && !lower.endsWith(".ninfer") && !lower.endsWith(".basalt")) return false;
   const base = lower.split(/[\\/]/).pop() || lower;
-  // 排除多模态视觉投影文件（mmproj）及独立附属投机草稿权重（mtp-* / dspark-* / dflash-* / draft-*）
+  // 排除多模态视觉投影文件（mmproj）、独立 N-gram/Engram 嵌入表及独立附属投机草稿权重（mtp-* / dspark-* / dflash-* / draft-*）
   // 注意：仅按文件名前缀排除独立草稿文件，不误杀含内置 MTP 的主模型（如 *-MTP-Q4_K_M.gguf）
   if (/(^|[-_./])mmproj/i.test(lower)) return false;
+  if (isNgramAuxFile(base)) return false;
   if (/^(mtp|dspark|dflash\d?|draft)[-_]/i.test(base)) return false;
   return true;
 }
@@ -94,6 +105,16 @@ export function assessExploreFileVram(
   t: TranslateFn,
   modelId?: string | null,
 ): ExploreVramAssessment | null {
+  if (isNgramAuxFile(file.name) && file.sizeBytes && file.sizeBytes > 0) {
+    const sizeGb = (file.sizeBytes / GIB).toFixed(1);
+    return {
+      level: "aux",
+      label: t("explore.vramNgramAux"),
+      title: t("explore.vramTipNgramAux", { size: sizeGb }),
+      totalBytes: file.sizeBytes,
+      splitTotal: null,
+    };
+  }
   if (!isRunnableModelFile(file.name) || !file.sizeBytes || file.sizeBytes <= 0) {
     return null;
   }

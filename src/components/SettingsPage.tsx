@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { UpdateCheckResult } from "../tauri";
 import type { AppConfig, LlamaEngine, LlamaLogPayload } from "../types";
 import AboutCard from "./settings/AboutCard";
@@ -23,19 +24,25 @@ interface Props {
   onImportBackup: () => Promise<void>;
 }
 
-export default function SettingsPage({ visible, config, activeEngine, appUpdate, checkingUpdate, onCheckUpdate, onPersist, onLog, onOpenEngineHub, onExportBackup, onImportBackup }: Props) {
-  return (
-    <div hidden={!visible}>
-      <section className="settings-stack">
-        <PreferencesCard config={config} onPersist={onPersist} onLog={onLog} onExportBackup={onExportBackup} onImportBackup={onImportBackup} />
-        <EngineCard config={config} activeEngine={activeEngine} onPersist={onPersist} onLog={onLog} onOpenEngineHub={onOpenEngineHub} />
-        <SidebarNavCard config={config} onPersist={onPersist} />
-        <PerformanceCard config={config} onPersist={onPersist} />
-        <ShortcutsCard config={config} onPersist={onPersist} />
-        <NetworkCard config={config} onPersist={onPersist} />
-        <HfTokenCard config={config} onPersist={onPersist} />
-        <AboutCard config={config} appUpdate={appUpdate} checkingUpdate={checkingUpdate} onCheckUpdate={onCheckUpdate} onPersist={onPersist} onLog={onLog} />
-      </section>
-    </div>
-  );
-}
+const SettingsPage = memo(
+  function SettingsPage({ visible, config, activeEngine, appUpdate, checkingUpdate, onCheckUpdate, onPersist, onLog, onOpenEngineHub, onExportBackup, onImportBackup }: Props) {
+    return (
+      <div hidden={!visible}>
+        <section className="settings-stack">
+          <PreferencesCard config={config} onPersist={onPersist} onLog={onLog} onExportBackup={onExportBackup} onImportBackup={onImportBackup} />
+          <EngineCard config={config} activeEngine={activeEngine} onPersist={onPersist} onLog={onLog} onOpenEngineHub={onOpenEngineHub} />
+          <SidebarNavCard config={config} onPersist={onPersist} />
+          <PerformanceCard config={config} onPersist={onPersist} />
+          <ShortcutsCard config={config} onPersist={onPersist} />
+          <NetworkCard config={config} onPersist={onPersist} />
+          <HfTokenCard config={config} onPersist={onPersist} />
+          <AboutCard config={config} appUpdate={appUpdate} checkingUpdate={checkingUpdate} onCheckUpdate={onCheckUpdate} onPersist={onPersist} onLog={onLog} />
+        </section>
+      </div>
+    );
+  },
+  // 页面处于隐藏态时跳过来自 App 高频状态（日志/性能轮询等）的无谓重渲染，切回可见时自动按最新 props 刷新
+  (prev, next) => !prev.visible && !next.visible,
+);
+
+export default SettingsPage;

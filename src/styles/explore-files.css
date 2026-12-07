@@ -1491,6 +1491,12 @@
   border-color: #fda4af
 }
 
+[data-theme="light"] .hf-vram-tag.aux {
+  color: #6d28d9;
+  background: #f3e8ff;
+  border-color: #d8b4fe
+}
+
 [data-theme="light"] .hf-files-tray {
   background: #f8fafc;
   border-color: #e2e8f0

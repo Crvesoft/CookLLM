@@ -2149,24 +2149,28 @@ fn pick_folder(app: AppHandle) -> Vec<PickedFile> {
 /// 把前端拖入/选中的路径展开为模型文件列表（支持 .gguf 与 .ninfer）：目录递归收集，文件按后缀过滤，最后按路径去重。
 /// 供“拖拽上传区”使用——拖入的文件/文件夹路径直接来自 Tauri 的 drag-drop 事件。
 #[tauri::command]
-fn expand_paths(paths: Vec<String>) -> Vec<PickedFile> {
-    let mut raw = Vec::new();
-    for path in paths {
-        let p = PathBuf::from(&path);
-        if p.is_dir() {
-            collect_gguf(&p, &mut raw);
-        } else if p.is_file() {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if is_model_file(&name) {
-                let size_bytes = fs::metadata(&p).map(|meta| meta.len()).unwrap_or(0);
-                raw.push(PickedFile { path, size_bytes });
+async fn expand_paths(paths: Vec<String>) -> Vec<PickedFile> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut raw = Vec::new();
+        for path in paths {
+            let p = PathBuf::from(&path);
+            if p.is_dir() {
+                collect_gguf(&p, &mut raw);
+            } else if p.is_file() {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if is_model_file(&name) {
+                    let size_bytes = fs::metadata(&p).map(|meta| meta.len()).unwrap_or(0);
+                    raw.push(PickedFile { path, size_bytes });
+                }
             }
         }
-    }
-    dedup_gguf(raw)
+        dedup_gguf(raw)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn path_dedupe_key(path: &str) -> String {
@@ -2178,17 +2182,10 @@ fn path_dedupe_key(path: &str) -> String {
 }
 
 fn dedup_gguf(items: Vec<PickedFile>) -> Vec<PickedFile> {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(items.len());
     items
         .into_iter()
-        .filter(|item| {
-            let key = path_dedupe_key(&item.path);
-            let fresh = !seen.contains(&key);
-            if fresh {
-                seen.push(key);
-            }
-            fresh
-        })
+        .filter(|item| seen.insert(path_dedupe_key(&item.path)))
         .collect()
 }
 
@@ -2724,8 +2721,11 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             }
         }
         "stop_service" => {
-            let state = app.state::<ProcessState>();
-            let _ = stop_server_internal(app, &state);
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = app_handle.state::<ProcessState>();
+                let _ = stop_server_internal(&app_handle, &state);
+            });
         }
         "open_webui" => {
             let state = app.state::<ProcessState>();
@@ -2769,26 +2769,29 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             app.exit(0);
         }
         s if s.starts_with("start_model:") => {
-            let model_id = &s["start_model:".len()..];
-            if let Ok(config) = read_config(app) {
-                if let Some(model) = config.models.iter().find(|m| m.id == model_id) {
-                    let profile_id = if config.preferred_model_id.as_deref() == Some(model_id) && config.preferred_profile_id.is_some() {
-                        config.preferred_profile_id.clone().unwrap()
-                    } else if let Some(p) = model.profiles.first() {
-                        p.id.clone()
-                    } else if let Some(p) = config.profiles.first() {
-                        p.id.clone()
-                    } else {
-                        String::new()
-                    };
-                    if !profile_id.is_empty() {
-                        let state = app.state::<ProcessState>();
-                        if let Err(err) = start_server_internal(app, &state, model_id, &profile_id) {
-                            emit_log(app, "stderr", &format!("托盘启动服务失败: {}", err));
+            let model_id = s["start_model:".len()..].to_string();
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(config) = read_config(&app_handle) {
+                    if let Some(model) = config.models.iter().find(|m| m.id == model_id) {
+                        let profile_id = if config.preferred_model_id.as_deref() == Some(model_id.as_str()) && config.preferred_profile_id.is_some() {
+                            config.preferred_profile_id.clone().unwrap()
+                        } else if let Some(p) = model.profiles.first() {
+                            p.id.clone()
+                        } else if let Some(p) = config.profiles.first() {
+                            p.id.clone()
+                        } else {
+                            String::new()
+                        };
+                        if !profile_id.is_empty() {
+                            let state = app_handle.state::<ProcessState>();
+                            if let Err(err) = start_server_internal(&app_handle, &state, &model_id, &profile_id) {
+                                emit_log(&app_handle, "stderr", &format!("托盘启动服务失败: {}", err));
+                            }
                         }
                     }
                 }
-            }
+            });
         }
         _ => {}
     }
@@ -2976,31 +2979,39 @@ fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut, event: ShortcutE
         }
 
         if is_start {
-            let state = app.state::<ProcessState>();
-            let is_running = {
-                let guard = state.0.lock().ok();
-                guard.as_ref().map(|g| g.is_some()).unwrap_or(false)
-            };
-            if !is_running {
-                if let Ok(config) = read_config(&app) {
-                    if let Some((model_id, profile_id)) = resolve_default_model_and_profile(&config) {
-                        if let Err(err) = start_server_internal(&app, &state, &model_id, &profile_id) {
-                            emit_log(&app, "stderr", &format!("启动服务失败: {}", err));
+            let app_start = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let state = app_start.state::<ProcessState>();
+                let is_running = {
+                    let guard = state.0.lock().ok();
+                    guard.as_ref().map(|g| g.is_some()).unwrap_or(false)
+                };
+                if !is_running {
+                    if let Ok(config) = read_config(&app_start) {
+                        if let Some((model_id, profile_id)) = resolve_default_model_and_profile(&config) {
+                            if let Err(err) = start_server_internal(&app_start, &state, &model_id, &profile_id) {
+                                emit_log(&app_start, "stderr", &format!("启动服务失败: {}", err));
+                            }
                         }
                     }
                 }
-            }
+            })
+            .await;
         }
 
         if is_stop {
-            let state = app.state::<ProcessState>();
-            let is_running = {
-                let guard = state.0.lock().ok();
-                guard.as_ref().map(|g| g.is_some()).unwrap_or(false)
-            };
-            if is_running {
-                let _ = stop_server_internal(&app, &state);
-            }
+            let app_stop = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let state = app_stop.state::<ProcessState>();
+                let is_running = {
+                    let guard = state.0.lock().ok();
+                    guard.as_ref().map(|g| g.is_some()).unwrap_or(false)
+                };
+                if is_running {
+                    let _ = stop_server_internal(&app_stop, &state);
+                }
+            })
+            .await;
         }
 
         if is_switch_engine {
@@ -3166,7 +3177,7 @@ pub fn run() {
             react_mounted_ms: None,
             reported: false,
         })))
-        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, process::read_ninfer_request_log, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files])
+        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, process::read_ninfer_request_log, process::fetch_engine_metrics, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files, config::link_split_shard, config::find_split_shard_candidates])
         .setup(|app| {
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()
@@ -3216,9 +3227,9 @@ pub fn run() {
                     let _ = window.set_focus();
                 }
             }
-            tauri::RunEvent::ExitRequested { .. } => {
-                // 关闭窗口（X 按钮）退出时，同样用 taskkill /T /F 杀掉 llama-server，
-                // 保证"关软件 = 关服务"，避免它留在后台继续占显存。
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                // 正常退出或 app.exit(0) 时主动回收整棵引擎进程树；若主进程被安装包/任务管理器强杀，
+                // Windows 内核也会通过 Job Object 的 KILL_ON_JOB_CLOSE 标志自动连带终止所有托管引擎。
                 let state = app_handle.state::<ProcessState>();
                 if let Ok(mut guard) = state.0.lock() {
                     if let Some(mut managed) = guard.take() {

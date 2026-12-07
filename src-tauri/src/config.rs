@@ -11,7 +11,10 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::process::ProcessState;
 use crate::system::get_installed_cuda_version;
-use crate::{find_split_group_impl, now_ms, refresh_tray_menu, sync_global_shortcuts};
+use crate::{
+    find_split_group_impl, now_ms, parse_split_filename, refresh_tray_menu, sync_global_shortcuts,
+    verify_gguf_file_complete, DetectedSplitGroup,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -943,7 +946,7 @@ pub(crate) fn collect_registered_model_delete_targets(
 /// 彻底删除已登记模型的磁盘文件（仅允许删除当前配置中已注册的模型主体及其分卷文件，
 /// 运行中的模型会被拦截；未传入或磁盘已缺失的文件自动跳过）。
 #[tauri::command]
-pub(crate) fn delete_registered_model_files(
+pub(crate) async fn delete_registered_model_files(
     app: AppHandle,
     state: State<'_, ProcessState>,
     model_ids: Vec<String>,
@@ -965,29 +968,499 @@ pub(crate) fn delete_registered_model_files(
         }
     }
 
-    let config = read_config(&app)?;
-    let targets = collect_registered_model_delete_targets(&config, &model_ids);
-    let mut deleted_paths = Vec::new();
-    let mut deleted_bytes = 0u64;
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = read_config(&app)?;
+        let targets = collect_registered_model_delete_targets(&config, &model_ids);
+        let mut deleted_paths = Vec::new();
+        let mut deleted_bytes = 0u64;
 
-    for target in targets {
-        if !target.exists() {
-            continue;
+        for target in targets {
+            if !target.exists() {
+                continue;
+            }
+            if !target.is_file() {
+                continue;
+            }
+            let bytes = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+            fs::remove_file(&target)
+                .map_err(|error| format!("删除模型文件失败（{}）：{}", target.display(), error))?;
+            deleted_bytes = deleted_bytes.saturating_add(bytes);
+            deleted_paths.push(target.to_string_lossy().to_string());
         }
-        if !target.is_file() {
-            continue;
-        }
-        let bytes = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-        fs::remove_file(&target)
-            .map_err(|error| format!("删除模型文件失败（{}）：{}", target.display(), error))?;
-        deleted_bytes = deleted_bytes.saturating_add(bytes);
-        deleted_paths.push(target.to_string_lossy().to_string());
+
+        Ok(DeleteModelFilesResult {
+            deleted_paths,
+            deleted_bytes,
+        })
+    })
+    .await
+    .map_err(|error| format!("删除模型文件任务已中断：{error}"))?
+}
+
+/// 根据参考分卷文件名（如 `Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf`）生成指定卷号的目标文件名，
+/// 完整保留前缀、分隔符、零填充位数与后缀大小写。
+pub(crate) fn build_split_part_filename(reference_filename: &str, target_part: u32) -> Option<(String, u32)> {
+    let stem_end = reference_filename.len().checked_sub(5)?;
+    let stem = reference_filename.get(..stem_end)?;
+    let ext = reference_filename.get(stem_end..)?;
+    if !ext.eq_ignore_ascii_case(".gguf") {
+        return None;
     }
 
-    Ok(DeleteModelFilesResult {
-        deleted_paths,
-        deleted_bytes,
+    let bytes = stem.as_bytes();
+    let mut of_pos = None;
+    for i in 0..bytes.len().saturating_sub(3) {
+        if (bytes[i] == b'-' || bytes[i] == b'_')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'f')
+            && (bytes[i + 3] == b'-' || bytes[i + 3] == b'_')
+        {
+            of_pos = Some(i);
+        }
+    }
+    let of_pos = of_pos?;
+    let left = &stem[..of_pos];
+    let right = &stem[of_pos + 4..];
+
+    let total_parts: u32 = right.parse().ok()?;
+    if total_parts <= 1 || total_parts > 9999 {
+        return None;
+    }
+    if target_part < 1 || target_part > total_parts {
+        return None;
+    }
+
+    let last_sep = left.rfind(|c| c == '-' || c == '_' || c == '.')?;
+    let part_str = &left[last_sep + 1..];
+    let current_part: u32 = part_str.parse().ok()?;
+    if current_part < 1 || current_part > total_parts {
+        return None;
+    }
+
+    let prefix_with_sep = &left[..=last_sep];
+    if last_sep == 0 {
+        return None;
+    }
+    let mid_and_right = &stem[of_pos..];
+    let width = part_str.len().max(1);
+    Some((
+        format!("{prefix_with_sep}{target_part:0width$}{mid_and_right}{ext}"),
+        total_parts,
+    ))
+}
+
+/// 识别独立的 N-gram / Engram 共享嵌入表文件（如 `Qwen4-35B-A3B-ngram-BF16.gguf`、`*-engram-Q8_0.gguf`）
+pub(crate) fn is_ngram_aux_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") || parse_split_filename(filename).is_some() {
+        return false;
+    }
+    let stem = &lower[..lower.len().saturating_sub(5)];
+    stem.split(|c: char| c == '-' || c == '_' || c == '.' || c == ' ')
+        .any(|tok| tok == "ngram" || tok == "engram")
+}
+
+fn is_same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::Component;
+        let prefix_of = |p: &Path| -> Option<String> {
+            match p.components().next() {
+                Some(Component::Prefix(pre)) => {
+                    Some(pre.as_os_str().to_string_lossy().to_ascii_lowercase())
+                }
+                _ => None,
+            }
+        };
+        match (prefix_of(a), prefix_of(b)) {
+            (Some(pa), Some(pb)) => pa == pb,
+            _ => true,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if err.raw_os_error() == Some(17) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        if err.raw_os_error() == Some(18) {
+            return true;
+        }
+    }
+    err.kind() == std::io::ErrorKind::CrossesDevices
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkSplitShardResult {
+    /// "hardlink" | "copy" | "same_file" | "cross_device"
+    pub mode: String,
+    pub target_path: String,
+    pub source_bytes: u64,
+    pub group: Option<DetectedSplitGroup>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SplitShardCandidate {
+    pub path: String,
+    pub file_name: String,
+    pub folder_hint: String,
+    pub size_bytes: u64,
+    /// "ngram" | "shard"
+    pub kind: String,
+    pub same_drive: bool,
+}
+
+pub(crate) fn link_split_shard_impl(
+    primary_path: &Path,
+    part_index: u32,
+    source_path: &Path,
+    overwrite: bool,
+    allow_copy_fallback: bool,
+) -> Result<LinkSplitShardResult, String> {
+    let ref_name = primary_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "主模型路径无效".to_string())?;
+    let parent = primary_path
+        .parent()
+        .ok_or_else(|| "无法解析主模型所在目录".to_string())?;
+    let (target_filename, total_parts) = build_split_part_filename(ref_name, part_index)
+        .ok_or_else(|| format!("无法按分卷规范生成第 {part_index} 卷目标文件名（参考：{ref_name}）"))?;
+    if part_index < 1 || part_index > total_parts {
+        return Err(format!("分卷序号超出范围：{part_index} / {total_parts}"));
+    }
+
+    if !source_path.is_file() {
+        return Err(format!("所选文件不存在或不是有效文件：{}", source_path.display()));
+    }
+    let src_ext_ok = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false);
+    if !src_ext_ok {
+        return Err("仅支持关联 .gguf 格式的分卷或 N-gram 嵌入表文件".into());
+    }
+
+    let source_bytes = fs::metadata(source_path)
+        .map_err(|e| format!("无法读取源文件信息：{e}"))?
+        .len();
+    let target_path = parent.join(&target_filename);
+
+    let norm_src = normalize_model_path_key(source_path);
+    let norm_primary = normalize_model_path_key(primary_path);
+    let norm_target = normalize_model_path_key(&target_path);
+    if norm_src == norm_target {
+        let group = find_split_group_impl(primary_path);
+        return Ok(LinkSplitShardResult {
+            mode: "same_file".into(),
+            target_path: target_path.to_string_lossy().to_string(),
+            source_bytes,
+            group,
+        });
+    }
+    if norm_src == norm_primary && norm_primary != norm_target {
+        return Err("不能将当前主分卷自身关联为其他分卷".into());
+    }
+
+    verify_gguf_file_complete(source_path)?;
+
+    if target_path.exists() && !overwrite {
+        return Err(format!("目标分卷文件已存在：{target_filename}，请确认后再替换"));
+    }
+
+    let tmp_name = format!(
+        ".{target_filename}.cookllm-link-{}-{}",
+        std::process::id(),
+        now_ms()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let _ = fs::remove_file(&tmp_path);
+
+    let mode = match fs::hard_link(source_path, &tmp_path) {
+        Ok(()) => "hardlink",
+        Err(err) if is_cross_device_error(&err) => {
+            let _ = fs::remove_file(&tmp_path);
+            if !allow_copy_fallback {
+                return Ok(LinkSplitShardResult {
+                    mode: "cross_device".into(),
+                    target_path: target_path.to_string_lossy().to_string(),
+                    source_bytes,
+                    group: None,
+                });
+            }
+            fs::copy(source_path, &tmp_path)
+                .map_err(|copy_err| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("跨盘复制分卷文件失败：{copy_err}")
+                })?;
+            "copy"
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("创建分卷硬链接失败：{err}"));
+        }
+    };
+
+    if target_path.exists() {
+        if let Err(err) = fs::remove_file(&target_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("替换既有分卷失败（可能被其他程序占用）：{err}"));
+        }
+    }
+    if let Err(err) = fs::rename(&tmp_path, &target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("落盘目标分卷文件名失败：{err}"));
+    }
+
+    let group = find_split_group_impl(primary_path);
+    Ok(LinkSplitShardResult {
+        mode: mode.into(),
+        target_path: target_path.to_string_lossy().to_string(),
+        source_bytes,
+        group,
     })
+}
+
+/// 手动关联或替换分卷 GGUF 的指定分片（同盘优先零空间硬链接，跨盘在用户确认后安全复制）。
+#[tauri::command]
+pub(crate) async fn link_split_shard(
+    state: State<'_, ProcessState>,
+    model_id: Option<String>,
+    primary_path: String,
+    part_index: u32,
+    source_path: String,
+    overwrite: Option<bool>,
+    allow_copy_fallback: Option<bool>,
+) -> Result<LinkSplitShardResult, String> {
+    if let Some(mid) = model_id.as_deref() {
+        if let Ok(guard) = state.0.lock() {
+            if let Some(proc) = guard.as_ref() {
+                if proc.status.model_id.as_deref() == Some(mid) {
+                    return Err("目标模型正在运行中，请先停止服务后再关联或替换分卷".into());
+                }
+            }
+        }
+    }
+
+    let primary = PathBuf::from(primary_path.trim());
+    let source = PathBuf::from(source_path.trim());
+    let overwrite_flag = overwrite.unwrap_or(false);
+    let copy_flag = allow_copy_fallback.unwrap_or(false);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        link_split_shard_impl(&primary, part_index, &source, overwrite_flag, copy_flag)
+    })
+    .await
+    .map_err(|error| format!("关联分卷任务已中断：{error}"))?
+}
+
+fn family_hint_token(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    for token in lower.split(|c: char| c == '-' || c == '_' || c == '.' || c == ' ') {
+        if token.len() >= 3 && token.chars().any(|c| c.is_ascii_alphabetic()) {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn find_split_shard_candidates_impl(
+    primary_path: &Path,
+    models_dir: Option<&Path>,
+    part_index: u32,
+) -> Vec<SplitShardCandidate> {
+    let Some(ref_name) = primary_path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let Some((primary_prefix, _, _)) = parse_split_filename(ref_name) else {
+        return Vec::new();
+    };
+    let primary_parent = primary_path.parent();
+    let target_name_lower = build_split_part_filename(ref_name, part_index)
+        .map(|(n, _)| n.to_ascii_lowercase());
+    let primary_key = normalize_model_path_key(primary_path);
+    let target_key = primary_parent
+        .zip(target_name_lower.as_deref())
+        .map(|(p, n)| normalize_model_path_key(&p.join(n)));
+
+    let mut scan_roots: Vec<(PathBuf, usize)> = Vec::new();
+    if let Some(parent) = primary_parent {
+        scan_roots.push((parent.to_path_buf(), 1));
+        if let Some(grand) = parent.parent() {
+            scan_roots.push((grand.to_path_buf(), 2));
+        }
+    }
+    if let Some(dir) = models_dir {
+        if dir.is_dir() {
+            scan_roots.push((dir.to_path_buf(), 3));
+        }
+    }
+
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<SplitShardCandidate> = Vec::new();
+    let mut scanned_entries = 0usize;
+    const MAX_SCANNED_ENTRIES: usize = 2500;
+
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        visited_dirs: &mut HashSet<String>,
+        seen_files: &mut HashSet<String>,
+        scanned_entries: &mut usize,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if depth > max_depth || *scanned_entries >= MAX_SCANNED_ENTRIES {
+            return;
+        }
+        let dir_key = normalize_model_path_key(dir);
+        if !visited_dirs.insert(dir_key) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *scanned_entries >= MAX_SCANNED_ENTRIES {
+                break;
+            }
+            *scanned_entries += 1;
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with('.') || name.eq_ignore_ascii_case("node_modules") {
+                        continue;
+                    }
+                }
+                walk(&p, depth + 1, max_depth, visited_dirs, seen_files, scanned_entries, out);
+            } else if ft.is_file() {
+                let is_gguf = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("gguf"))
+                    .unwrap_or(false);
+                if is_gguf && seen_files.insert(normalize_model_path_key(&p)) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    for (root, max_depth) in scan_roots {
+        walk(
+            &root,
+            0,
+            max_depth,
+            &mut visited_dirs,
+            &mut seen_files,
+            &mut scanned_entries,
+            &mut files,
+        );
+    }
+
+    let primary_prefix_lower = primary_prefix.to_ascii_lowercase();
+    let family_hint = family_hint_token(&primary_prefix);
+
+    for file in files {
+        let key = normalize_model_path_key(&file);
+        if key == primary_key || target_key.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        let Some(fname) = file.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if lower.contains("mmproj") {
+            continue;
+        }
+        let kind = if is_ngram_aux_filename(fname) {
+            "ngram"
+        } else if let Some((f_prefix, f_part, _)) = parse_split_filename(fname) {
+            if f_part == part_index && f_prefix.to_ascii_lowercase() != primary_prefix_lower {
+                "shard"
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        let size_bytes = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        if size_bytes < 24 {
+            continue;
+        }
+        let folder_hint = file
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let same_drive = is_same_volume(primary_path, &file);
+        candidates.push(SplitShardCandidate {
+            path: file.to_string_lossy().to_string(),
+            file_name: fname.to_string(),
+            folder_hint,
+            size_bytes,
+            kind: kind.into(),
+            same_drive,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        let score = |item: &SplitShardCandidate| -> (u8, u8, u8) {
+            let fam_match = family_hint
+                .as_deref()
+                .map(|tok| item.file_name.to_ascii_lowercase().contains(tok))
+                .unwrap_or(false);
+            (
+                if fam_match { 0 } else { 1 },
+                if item.kind == "ngram" { 0 } else { 1 },
+                if item.same_drive { 0 } else { 1 },
+            )
+        };
+        score(a)
+            .cmp(&score(b))
+            .then_with(|| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase()))
+    });
+    candidates.truncate(30);
+    candidates
+}
+
+/// 扫描本机模型目录，发现可用于手动关联的共享 N-gram 表或同序分卷候选文件。
+#[tauri::command]
+pub(crate) async fn find_split_shard_candidates(
+    primary_path: String,
+    models_dir: Option<String>,
+    part_index: u32,
+) -> Vec<SplitShardCandidate> {
+    let primary = PathBuf::from(primary_path.trim());
+    let dir = models_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        find_split_shard_candidates_impl(&primary, dir.as_deref(), part_index)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1108,5 +1581,85 @@ mod tests {
         assert!(!keys.contains(&normalize_model_path_key(&other)), "non-model extension must be rejected");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_split_part_filename_preserves_format_and_bounds() {
+        assert_eq!(
+            build_split_part_filename("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 2),
+            Some(("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf".into(), 2))
+        );
+        assert_eq!(
+            build_split_part_filename("model_01_of_03.GGUF", 3),
+            Some(("model_03_of_03.GGUF".into(), 3))
+        );
+        assert_eq!(build_split_part_filename("model-00001-of-00002.gguf", 0), None);
+        assert_eq!(build_split_part_filename("model-00001-of-00002.gguf", 3), None);
+        assert_eq!(build_split_part_filename("plain-model.gguf", 2), None);
+    }
+
+    #[test]
+    fn is_ngram_aux_filename_distinguishes_ngram_and_regular_models() {
+        assert!(is_ngram_aux_filename("Qwen4-35B-A3B-ngram-BF16.gguf"));
+        assert!(is_ngram_aux_filename("Qwen4-35B-A3B-engram-Q8_0.gguf"));
+        assert!(is_ngram_aux_filename("ngram.gguf"));
+        assert!(!is_ngram_aux_filename("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"));
+        assert!(!is_ngram_aux_filename("Qwen4-35B-A3B-ngram-00002-of-00002.gguf"));
+        assert!(!is_ngram_aux_filename("mmproj-Qwen4-35B-A3B-BF16.gguf"));
+    }
+
+    fn minimal_valid_gguf_bytes() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        buf.extend_from_slice(&0u64.to_le_bytes()); // kv_count = 0
+        // GGUF 默认按 32 字节对齐数据区起点，最小完整文件至少 32 字节
+        buf.resize(32, 0);
+        buf
+    }
+
+    #[test]
+    fn link_split_shard_creates_hardlink_and_discovers_candidates() {
+        let root = std::env::temp_dir().join(format!("cookllm-link-shard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir_a = root.join("ISTA-DASLab");
+        let dir_b = root.join("Unsloth");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let valid = minimal_valid_gguf_bytes();
+        let part1 = dir_a.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf");
+        let ngram = dir_a.join("Qwen4-35B-A3B-ngram-BF16.gguf");
+        let other_part2 = dir_b.join("Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf");
+        let mmproj = dir_a.join("mmproj-Qwen4-35B-A3B-BF16.gguf");
+        for p in [&part1, &ngram, &other_part2, &mmproj] {
+            fs::write(p, &valid).unwrap();
+        }
+
+        // 候选扫描应识别 ngram 与另一模型的 00002，排除 mmproj 与主分卷自身
+        let cands = find_split_shard_candidates_impl(&part1, Some(&root), 2);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].kind, "ngram");
+        assert_eq!(cands[1].kind, "shard");
+
+        // 关联 ngram 为第 2 卷（硬链接）
+        let res = link_split_shard_impl(&part1, 2, &ngram, false, false).unwrap();
+        assert_eq!(res.mode, "hardlink");
+        let group = res.group.expect("split group expected");
+        assert_eq!(group.found, 2);
+        assert!(group.missing_parts.is_empty());
+
+        // 未允许覆盖时二次替换应报错；允许覆盖时替换为 other_part2
+        assert!(link_split_shard_impl(&part1, 2, &other_part2, false, false).is_err());
+        let replaced = link_split_shard_impl(&part1, 2, &other_part2, true, false).unwrap();
+        assert_eq!(replaced.mode, "hardlink");
+
+        // 删除目标硬链接后，原始共享文件必须完好无损
+        fs::remove_file(&replaced.target_path).unwrap();
+        assert!(other_part2.is_file());
+        assert!(ngram.is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

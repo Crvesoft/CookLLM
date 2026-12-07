@@ -1,11 +1,11 @@
 import { AlertTriangle, Bot, Globe, RefreshCw, Scan } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { ServerStatus } from "../types";
 import { openExternal, writeClipboard, type WebUiStatePayload } from "../tauri";
 import { cn } from "../utils";
 
-export default function Playground({
+const Playground = memo(function Playground({
   visible,
   status,
   webUiUrl,
@@ -121,4 +121,6 @@ export default function Playground({
       </section>
     </div>
   );
-}
+});
+
+export default Playground;

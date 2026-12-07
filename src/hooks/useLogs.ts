@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { INITIAL_LOGS } from "../data";
 import type { LlamaLogPayload } from "../types";
 import { newLog } from "../utils";
@@ -12,22 +12,40 @@ export function useLogs() {
   const logBufferRef = useRef<LlamaLogPayload[]>([]);
   const logTimerRef = useRef<number | null>(null);
 
-  const flushLogs = () => {
+  const flushLogs = useCallback(() => {
     logTimerRef.current = null;
     if (!logBufferRef.current.length) return;
     const batch = logBufferRef.current;
     logBufferRef.current = [];
     setLogs((previous) => [...previous, ...batch].slice(-LOG_LIMIT));
-  };
+  }, []);
 
-  const queueLogs = (entries: LlamaLogPayload[]) => {
+  const queueLogs = useCallback((entries: LlamaLogPayload[]) => {
     logBufferRef.current.push(...entries);
     if (logTimerRef.current === null) logTimerRef.current = window.setTimeout(flushLogs, 100);
-  };
+  }, [flushLogs]);
 
-  const appendLog = (line: string, stream: LlamaLogPayload["stream"] = "system") => queueLogs([newLog(line, stream)]);
+  const appendLog = useCallback((line: string, stream: LlamaLogPayload["stream"] = "system") => {
+    queueLogs([newLog(line, stream)]);
+  }, [queueLogs]);
 
-  const clearLogs = () => setLogs([]);
+  const clearLogs = useCallback(() => {
+    logBufferRef.current = [];
+    if (logTimerRef.current !== null) {
+      window.clearTimeout(logTimerRef.current);
+      logTimerRef.current = null;
+    }
+    setLogs([]);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (logTimerRef.current !== null) {
+        window.clearTimeout(logTimerRef.current);
+        logTimerRef.current = null;
+      }
+    };
+  }, []);
 
   return { logs, appendLog, queueLogs, clearLogs };
 }

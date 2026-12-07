@@ -1,10 +1,21 @@
 import { Activity, ChevronDown, ChevronUp, Copy, Check, SquareTerminal, Zap, Box, SlidersHorizontal } from "lucide-react";
 import type React from "react";
+import { Suspense, lazy, memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import { useEffect, useRef, useState } from "react";
 import type { InferenceMetrics, LlamaLogPayload, ServerStatus } from "../types";
 import { cn, formatEngineBackend, lineKind, timeLabel, copyTextToClipboard, formatLogsPlainText } from "../utils";
-import InferenceInspector from "./InferenceInspector";
+
+const InferenceInspector = lazy(() => import("./InferenceInspector"));
+
+const logMetaCache = new WeakMap<LlamaLogPayload, { kind: ReturnType<typeof lineKind>; time: string }>();
+function getLogMeta(log: LlamaLogPayload) {
+  let meta = logMetaCache.get(log);
+  if (!meta) {
+    meta = { kind: lineKind(log.stream, log.line), time: timeLabel(log.timestamp) };
+    logMetaCache.set(log, meta);
+  }
+  return meta;
+}
 
 interface LogDockProps {
   /** Dock 是否展开；收起时只显示底部状态栏（不遮挡 WebUI，WebUI 获得全部剩余高度） */
@@ -42,10 +53,9 @@ interface LogDockProps {
 
 /**
  * 会话页 Dock 日志：参与页面 flex 布局（非悬浮）。单一容器高度在 34px（收起=状态栏）与展开高度间过渡，
- * 日志面板常驻挂载（只被高度裁剪），因此收展有平滑动画、日志滚动位置也不丢失。
- * 仅负责显示 / 隐藏；Rust 端日志监听与缓冲始终持续，关闭后再打开仍能看到之前的日志。
+ * 收起态跳过内部 1000 行日志 DOM 与分析面板渲染以消除隐藏重绘开销，展开时即时渲染并滚底。
  */
-export default function LogDock({
+const LogDock = memo(function LogDock({
   open,
   height,
   logs,
@@ -215,22 +225,24 @@ export default function LogDock({
           </div>
         </div>
 
-        {tab === "perf" ? (
+        {open && (tab === "perf" ? (
           <div className="dock-perf-pane">
-            <InferenceInspector
-              metrics={latestMetrics ?? null}
-              history={inferenceHistory || []}
-              onClearHistory={onClearHistory}
-              mode="dock"
-              dockHeight={height}
-            />
+            <Suspense fallback={null}>
+              <InferenceInspector
+                metrics={latestMetrics ?? null}
+                history={inferenceHistory || []}
+                onClearHistory={onClearHistory}
+                mode="dock"
+                dockHeight={height}
+              />
+            </Suspense>
           </div>
         ) : (
           <div className="console-lines">
-            {logs.length ? logs.map((log, index) => { const kind = lineKind(log.stream, log.line); return <div className={cn("log-line", kind)} key={`${log.timestamp}-${index}`}><span>{timeLabel(log.timestamp)}</span><em>{kind === "err" ? "ERR" : kind === "warn" ? "WRN" : kind === "system" ? "SYS" : "OUT"}</em><code>{log.line}</code></div>; }) : <div className="console-empty">{t("noLogs")}</div>}
+            {logs.length ? logs.map((log, index) => { const { kind, time } = getLogMeta(log); return <div className={cn("log-line", kind)} key={`${log.timestamp}-${index}`}><span>{time}</span><em>{kind === "err" ? "ERR" : kind === "warn" ? "WRN" : kind === "system" ? "SYS" : "OUT"}</em><code>{log.line}</code></div>; }) : <div className="console-empty">{t("noLogs")}</div>}
             <div ref={endRef} />
           </div>
-        )}
+        ))}
       </div>
       <div className={cn("log-dock-bar", !abnormal && status.running && "running", abnormal && "abnormal")}>
         <div className="log-dock-bar-left">
@@ -296,4 +308,6 @@ export default function LogDock({
       </div>
     </div>
   );
-}
+});
+
+export default LogDock;

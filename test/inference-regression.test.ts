@@ -17,6 +17,7 @@ import {
   InferenceTracker,
   RealtimeThroughputSampler,
   extractLlamaSlotSample,
+  extractPolystrataMetricsSample,
   computeSessionStats,
   liveRoundDecodeTps,
   specAlgorithmLabel,
@@ -541,6 +542,103 @@ check("B35 标题缺省回退", specAlgorithmLabel(undefined), null);
   check("K23 归档 MTP draft", item.mtpDraftTokens, 2840);
   check("K24 归档 MTP 接受率", item.mtpAcceptRatio, 68.7);
   check("K25 归档 specBackend", item.specBackend, "mtp");
+
+  // 6. 边界与新增阶段回归：无 of 初始预热、工具调用、MCP 冒号工具名、首字过渡态、thinking budget、done 行不分裂
+  const tEdge = new InferenceTracker();
+  const initPf = tEdge.processLine("[strata] reading the prompt: 51,200 tokens, 1 s so far");
+  check("K26 初始无 of 行仅提取总 prompt", initPf.latest?.promptTokens, 51200);
+  check("K27 初始无 of 行不算虚假 prefillTps", initPf.latest?.prefillTps, null);
+
+  const zeroSecPf = tEdge.processLine("[strata] reading the prompt: 512 of 51,200 tokens, 0 s so far");
+  check("K28 0s 进度行提取已读 tokens", zeroSecPf.latest?.prefillTokens, 512);
+  check("K29 0s 进度行不写入 0ms ttft", zeroSecPf.latest?.ttftMs, null);
+
+  const firstTokRes = tEdge.processLine("[strata] reading the prompt: 12 of max 4096 tokens, 80.0 tok/s, 2 s");
+  check("K30 首字过渡态提取 decodeTokens", firstTokRes.latest?.decodeTokens, 12);
+  check("K31 首字过渡态提取 decodeTps", firstTokRes.latest?.decodeTps, 80.0);
+
+  const budgetRes = tEdge.processLine("[strata] thinking: 1024 of budget 8192 (max 130694) tokens, 120.5 tok/s, 9 s");
+  check("K32 thinking budget 提取 decodeTokens", budgetRes.latest?.decodeTokens, 1024);
+  check("K33 thinking budget 提取 decodeTps", budgetRes.latest?.decodeTps, 120.5);
+
+  const toolRes = tEdge.processLine("[strata] writing a tool call: read_file: 320 of max 4096 tokens, 125.0 tok/s, 4 s");
+  check("K34 工具调用进度提取 decodeTokens", toolRes.latest?.decodeTokens, 320);
+  check("K35 工具调用进度提取 decodeTps", toolRes.latest?.decodeTps, 125.0);
+
+  const mcpToolRes = tEdge.processLine("[strata] writing a tool call: mcp:fs:search: 410 of max 4096 tokens, 122.5 tok/s, 5 s");
+  check("K36 含冒号 MCP 工具名提取 decodeTokens", mcpToolRes.latest?.decodeTokens, 410);
+  check("K37 含冒号 MCP 工具名提取 decodeTps", mcpToolRes.latest?.decodeTps, 122.5);
+
+  const preDoneRes = tEdge.processLine(
+    "[strata] done: 6120 tokens in 50 s (128.4 tok/s) (stop, cancel=False), expert cache 91.2% hit",
+  );
+  check("K38 done 行不提前归档(避免拆轮)", preDoneRes.isTurnFinished, false);
+  check("K39 done 行刷新最终 decodeTokens", preDoneRes.latest?.decodeTokens, 6120);
+  check("K40 done 行刷新最终 decodeTps", preDoneRes.latest?.decodeTps, 128.4);
+
+  const finalReqRes = tEdge.processLine(
+    "[strata] request prompt 51200 cached 26624 output 6120 prompt_read 2450 ms total 50120 ms prefill 10031.0 tok/s decode 128.4 tok/s, drafts accepted 1950 of 2840",
+  );
+  check("K41 request 行归档为唯一一条记录", finalReqRes.isTurnFinished && tEdge.getHistory().length === 1, true);
+
+  // 7. PolyStrata /metrics 实时采样（长预热 + 首秒不丢 + 尾段补发 + 短请求 + /status 降级）
+  const ps = new RealtimeThroughputSampler();
+  // 空闲建基线
+  ps.sample({
+    now: 1000,
+    ...extractPolystrataMetricsSample({
+      live: { state: "idle", generated: null, prompt_read: null, prompt_tokens: null },
+      totals: { output_tokens: 100, prompt_tokens: 1000, reused: 200 },
+    }),
+  });
+  // 进入 reading（长预热，第 1 秒读了 4000 新 token）
+  const pRead1 = ps.sample({
+    now: 2000,
+    ...extractPolystrataMetricsSample({
+      live: { state: "reading", prompt_tokens: 20000, prompt_read: 5000, reused: 1000, generated: 0, prefill_tok_s_mean: 3800 },
+      totals: { output_tokens: 100, prompt_tokens: 1000, reused: 200 },
+    }),
+  });
+  check("K42 实时 Prefill 曲线在 reading 阶段出值", pRead1.prefillTps, 4000);
+  check("K43 reading 阶段实时 Decode 为 0", pRead1.decodeTps, 0);
+
+  // 进入 generating（首秒就产出 80 tok，且新增 prompt 已全读完）
+  const pGen1 = ps.sample({
+    now: 3000,
+    ...extractPolystrataMetricsSample({
+      live: { state: "generating", prompt_tokens: 20000, prompt_read: null, reused: 1000, generated: 80, prefill_tok_s_mean: 4200 },
+      totals: { output_tokens: 100, prompt_tokens: 1000, reused: 200 },
+    }),
+  });
+  check("K44 首秒生成不丢值", pGen1.decodeTps, 80);
+  check("K45 切入 generating 时采用 prefill_tok_s_mean", pGen1.prefillTps, 4200);
+
+  // 请求结束回到 idle（totals 累加上本轮全部 150 output 和 20000/1000 prompt/reused），尾段补发 70 tok/s
+  const pEnd = ps.sample({
+    now: 4000,
+    ...extractPolystrataMetricsSample({
+      live: { state: "idle", generated: null, prompt_read: null, prompt_tokens: null },
+      totals: { output_tokens: 250, prompt_tokens: 21000, reused: 1200 },
+    }),
+  });
+  check("K46 结束后尾段 Decode 补发", pEnd.decodeTps, 70);
+  check("K47 结束后不再重复报 Prefill", pEnd.prefillTps, 0);
+
+  // <1s 短请求（两次空闲之间完成 60 output + 300 new prompt）
+  const pShort = ps.sample({
+    now: 5000,
+    ...extractPolystrataMetricsSample({
+      live: { state: "idle", generated: null, prompt_read: null, prompt_tokens: null },
+      totals: { output_tokens: 310, prompt_tokens: 21300, reused: 1200 },
+    }),
+  });
+  check("K48 短请求尾段补发 Decode+Prefill", [pShort.decodeTps, pShort.prefillTps], [60, 300]);
+
+  // 旧版 /status 降级（无 /metrics 时保留结束 generated 仍可补发尾段）
+  const psFallback = new RealtimeThroughputSampler();
+  psFallback.sample({ now: 1000, ...extractPolystrataMetricsSample(null, { busy: true, generated: 40 }) });
+  const pFbEnd = psFallback.sample({ now: 2000, ...extractPolystrataMetricsSample(null, { busy: false, generated: 95 }) });
+  check("K49 /status 降级模式支持尾段补发", pFbEnd.decodeTps, 55);
 }
 
 /* ============ L. Basalt 控制台日志解析 ============ */

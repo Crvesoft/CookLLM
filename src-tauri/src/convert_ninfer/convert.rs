@@ -104,12 +104,11 @@ fn terminate_pid_tree(pid: u32) {
 }
 
 #[tauri::command]
-pub(crate) fn cancel_ninfer_convert() -> Result<(), String> {
+pub(crate) async fn cancel_ninfer_convert() -> Result<(), String> {
     CONVERT_CANCEL.store(true, Ordering::Relaxed);
-    if let Ok(guard) = ACTIVE_CONVERT_PID.lock() {
-        if let Some(pid) = *guard {
-            terminate_pid_tree(pid);
-        }
+    let pid = ACTIVE_CONVERT_PID.lock().ok().and_then(|guard| *guard);
+    if let Some(pid) = pid {
+        let _ = tauri::async_runtime::spawn_blocking(move || terminate_pid_tree(pid)).await;
     }
     Ok(())
 }
