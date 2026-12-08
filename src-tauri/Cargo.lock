@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "cookllm"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "flate2",
  "reqwest",

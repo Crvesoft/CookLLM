@@ -2,6 +2,17 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.5.6
+
+#### 🚀 Basalt 预设增强与智能推荐
+
+- **补全高级参数**：预设模板新增 `--ple-io`、`--resident-budget-gib` 与 `--pool-workers`，48GB+ 大内存支持 n-gram 表常驻内存零 SSD 读取。
+- **智能推荐调优**：16GB 卡默认 `900–1050 MiB` 防 WDDM 换页，48GB+ 自动开启 `ple-io ram` 与 `12 GiB` 预算，6–8 核溢出自动预留系统核。
+
+#### 🛠️ 参数语义与默认优化
+
+- **按需透传不误覆写**：`--resident-experts` 默认关闭、`--ple-row-cache` 默认 `0`、留空/`0` 一律省略交由引擎自适应，避免误禁缓存或跨架构报错。
+
 ## v0.5.5
 
 #### 🚀 功能新增与提速

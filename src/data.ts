@@ -3,7 +3,7 @@ import { formatMessage, getLocale } from "./i18n";
 import { DEFAULT_SHORTCUTS } from "./utils";
 
 /** 当前应用版本（与 tauri.conf.json / package.json 保持一致）：浏览器模式回退值，检测更新的比较基线 */
-export const APP_VERSION = "0.5.5";
+export const APP_VERSION = "0.5.6";
 /** 项目信息：GitHub 仓库（owner/repo）与主页地址 */
 export const APP_REPO = "Crvesoft/CookLLM";
 export const PROJECT_URL = `https://github.com/${APP_REPO}`;
@@ -547,12 +547,12 @@ export const DEFAULT_NINFER_PROFILES: Profile[] = [
   },
 ];
 
-/** Basalt 模型导入时的默认预设：对齐 RTX 50 系单卡无损实测最优（256K 原生弹性 KV / int8 / 单并发 / WDDM 900MiB 预留 / 动态视觉） */
+/** Basalt 模型导入时的默认预设：对齐 RTX 50 系单卡无损实测最优（256K 原生弹性 KV / int8 / 单并发 / WDDM 1050MiB 预留 / 动态视觉） */
 export const DEFAULT_BASALT_PROFILES: Profile[] = [
   {
     id: "basalt-256k",
     name: "Basalt · 弹性 256K",
-    description: "RTX 50 系实测推荐：256K 原生弹性 KV（按需借还专家槽位）· int8 KV · WDDM 900MiB 预留 · DFlash 2/MTP 自动投机 · 动态视觉",
+    description: "RTX 50 系实测推荐：256K 原生弹性 KV（按需借还专家槽位）· int8 KV · WDDM 1050MiB 预留 · DFlash 2/MTP 自动投机 · 动态视觉",
     host: "127.0.0.1",
     port: 8080,
     gpuLayers: 99,
@@ -582,12 +582,13 @@ export const DEFAULT_BASALT_PROFILES: Profile[] = [
     extraArgs: "",
     kvDtype: "int8",
     deviceIndex: 0,
-    vramReserveMib: 900,
+    vramReserveMib: 1050,
     basaltDrafter: "auto",
     basaltVision: "dynamic",
-    basaltPleRowCache: 4194304,
+    basaltPleIo: "auto",
+    basaltPleRowCache: 0,
     basaltFitMaxTokens: true,
-    basaltResidentExperts: true,
+    basaltResidentExperts: false,
   },
 ];
 
