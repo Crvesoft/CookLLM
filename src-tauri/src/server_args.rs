@@ -677,10 +677,20 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         let gpu_index = profile.device_index.unwrap_or(0);
         let max_running = profile.parallel.clamp(1, 64);
         let max_context = profile.context_size.max(1024);
-        let vram_reserve = profile.vram_reserve_mib.unwrap_or(900).clamp(256, 8192);
-        let ple_row_cache = profile.basalt_ple_row_cache.unwrap_or(4_194_304);
+        let vram_reserve = profile
+            .vram_reserve_mib
+            .filter(|&v| v > 0)
+            .map(|v| v.clamp(256, 8192));
+        let ple_io = profile
+            .basalt_ple_io
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "direct" | "ram"));
+        let ple_row_cache = profile.basalt_ple_row_cache.filter(|&v| v > 0);
+        let resident_budget_gib = profile.basalt_resident_budget_gib.filter(|&v| v > 0);
+        let pool_workers = profile.basalt_pool_workers.filter(|&v| v > 0);
         let fit_max_tokens = profile.basalt_fit_max_tokens.unwrap_or(true);
-        let resident_experts = profile.basalt_resident_experts.unwrap_or(true);
+        let explicit_resident_experts = profile.basalt_resident_experts == Some(true);
 
         let mut model_entry = serde_json::json!({
             "alias": model_display_name,
@@ -717,13 +727,31 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             }
         }
 
-        // 将可能随架构变化的引擎开关放在顶层 engine 中，Basalt 会自动忽略不适用于当前架构的字段而不报错
+        // 将可能随架构变化的引擎开关放在顶层 engine 中，Basalt 会自动忽略不适用于当前架构的字段而不报错；
+        // 未显式开启或设为 0/auto 的高级参数一律省略，交给引擎内置自适应默认值（避免误传 ple-row-cache=0 禁用缓存）。
         let mut engine_obj = serde_json::json!({
-            "resident-experts": resident_experts,
-            "vram-reserve-mib": vram_reserve,
-            "ple-row-cache": ple_row_cache,
             "expert-profile-save": ep_save_path,
         });
+        if explicit_resident_experts {
+            engine_obj["resident-experts"] = serde_json::json!(true);
+        }
+        if let Some(vr) = vram_reserve {
+            engine_obj["vram-reserve-mib"] = serde_json::json!(vr);
+        }
+        if let Some(mode) = ple_io {
+            engine_obj["ple-io"] = serde_json::json!(mode);
+        }
+        if ple_io != Some("ram") {
+            if let Some(rc) = ple_row_cache {
+                engine_obj["ple-row-cache"] = serde_json::json!(rc);
+            }
+        }
+        if let Some(bg) = resident_budget_gib {
+            engine_obj["resident-budget-gib"] = serde_json::json!(bg);
+        }
+        if let Some(pw) = pool_workers {
+            engine_obj["pool-workers"] = serde_json::json!(pw);
+        }
         if let Some(kv_res) = profile.basalt_kv_resident {
             if kv_res >= 20_480 && kv_res < max_context {
                 engine_obj["kv-resident"] = serde_json::json!(kv_res);

@@ -192,13 +192,19 @@ export interface Profile {
   basaltSpec?: number;
   /** Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu） */
   basaltVision?: "dynamic" | "off" | "cpu";
-  /** Basalt 专属：PLE n-gram 内存行缓存条数（--ple-row-cache N；默认 4194304，0 关闭） */
+  /** Basalt 专属：PLE n-gram 表读取模式（auto 引擎默认 | direct SSD 按需 | ram 整表常驻内存） */
+  basaltPleIo?: "auto" | "direct" | "ram";
+  /** Basalt 专属：内存专家池上限 GiB（--resident-budget-gib N；留空或 0 由引擎自动规划） */
+  basaltResidentBudgetGib?: number;
+  /** Basalt 专属：CPU 专家计算工作线程数（--pool-workers N；留空或 0 由引擎按物理核自动决定） */
+  basaltPoolWorkers?: number;
+  /** Basalt 专属：PLE n-gram 内存行缓存条数（--ple-row-cache N；留空或 0 不传参，交给引擎默认 1048576） */
   basaltPleRowCache?: number;
   /** Basalt 专属：显存常驻 KV Token 数（--kv-resident N；0 = 弹性池，推荐 >= 20480 如 49152 静态锁死长上下文防 WDDM 断流） */
   basaltKvResident?: number;
   /** Basalt 专属：自动收缩超出剩余上下文的 max_tokens 防止报 400（--fit-max-tokens；默认 true） */
   basaltFitMaxTokens?: boolean;
-  /** Basalt 专属：内存锁页常驻专家池避免频繁磁盘缺页（--resident-experts；默认 true） */
+  /** Basalt 专属：显式开启锁页内存专家池（--resident-experts；关闭/缺省时不传参，交给引擎默认策略） */
   basaltResidentExperts?: boolean;
 }
 

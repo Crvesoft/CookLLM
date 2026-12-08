@@ -378,17 +378,30 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   check("Basalt 16G 生成 3 档", tiers16g.length, 3);
   check("Basalt 16G 快速档满血 256K 弹性 KV", tiers16g[0]?.contextSize, 262144);
   check("Basalt 16G 快速档关闭静态 kv-resident（弹性 KV）", tiers16g[0]?.basaltKvResident, undefined);
-  check("Basalt 16G 快速档显存预留 700 MiB", tiers16g[0]?.vramReserveMib, 700);
+  check("Basalt 16G 快速档显存预留 900 MiB", tiers16g[0]?.vramReserveMib, 900);
   check("Basalt 16G 均衡档满血 256K 弹性 KV", tiers16g[1]?.contextSize, 262144);
   check("Basalt 16G 均衡档关闭静态 kv-resident（弹性 KV）", tiers16g[1]?.basaltKvResident, undefined);
   check("Basalt 16G 均衡档 KV 为 int8", tiers16g[1]?.kvDtype, "int8");
-  check("Basalt 16G 均衡档显存预留 900 MiB", tiers16g[1]?.vramReserveMib, 900);
+  check("Basalt 16G 均衡档显存预留 1050 MiB", tiers16g[1]?.vramReserveMib, 1050);
   check("Basalt 16G 质量档满血 256K 弹性 KV", tiers16g[2]?.contextSize, 262144);
   check("Basalt 16G 质量档 KV 为 fp16 无量化", tiers16g[2]?.kvDtype, "fp16");
   check("Basalt 16G 质量档关闭静态 kv-resident（弹性 KV）", tiers16g[2]?.basaltKvResident, undefined);
   check("Basalt 16G 默认开启 fit-max-tokens", tiers16g[1]?.basaltFitMaxTokens, true);
-  check("Basalt 16G 默认开启 resident-experts", tiers16g[1]?.basaltResidentExperts, true);
-  check("Basalt 48G 内存 PLE 缓存 4M", tiers16g[1]?.basaltPleRowCache, 4194304);
+  check("Basalt 16G 默认关闭显式 resident-experts（交给引擎自动管理）", tiers16g[1]?.basaltResidentExperts, false);
+  check("Basalt 默认 PLE 行缓存为 0（不覆写引擎默认）", tiers16g[1]?.basaltPleRowCache, 0);
+  check("Basalt 48G 内存智能推荐 ple-io ram", tiers16g[1]?.basaltPleIo, "ram");
+  check("Basalt 48G 内存 + 16G 显存智能推荐内存专家预算 12 GiB", tiers16g[1]?.basaltResidentBudgetGib, 12);
+  check("Basalt 8C/16T + 16G 显存智能推荐 6 工作线程", tiers16g[1]?.basaltPoolWorkers, 6);
+
+  const tiers16g32ram = estimateBasaltTiers(qwen4Basalt, { vramMb: 16384, cpuThreads: 16, systemRamMb: 32768 });
+  check("Basalt 32G 内存保持 ple-io auto（避免爆内存）", tiers16g32ram[1]?.basaltPleIo, "auto");
+  check("Basalt 32G 内存不限 resident-budget-gib", tiers16g32ram[1]?.basaltResidentBudgetGib, undefined);
+
+  const tiers32g = estimateBasaltTiers(qwen4Basalt, { vramMb: 32768, cpuThreads: 16, systemRamMb: 65536 });
+  check("Basalt 32G 大卡快速档显存预留 700 MiB", tiers32g[0]?.vramReserveMib, 700);
+  check("Basalt 32G 大卡均衡档显存预留 900 MiB", tiers32g[1]?.vramReserveMib, 900);
+  check("Basalt 32G 大卡 + 64G 内存全显存驻留时不限制 budget 与 workers", tiers32g[1]?.basaltResidentBudgetGib, undefined);
+  check("Basalt 32G 大卡全显存驻留时不限制 pool-workers", tiers32g[1]?.basaltPoolWorkers, undefined);
 
   const built = buildAutoProfiles(
     qwen4Basalt,
@@ -403,6 +416,9 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   check("buildAutoProfiles(isBasalt) 生成 3 组预设", built?.profiles.length, 3);
   check("buildAutoProfiles(isBasalt) 绑定 basalt 引擎", built?.profiles[1]?.engineId, basaltEng.id);
   check("buildAutoProfiles(isBasalt) 默认开启 auto drafter", built?.profiles[1]?.basaltDrafter, "auto");
+  check("buildAutoProfiles(isBasalt) 48G 内存写入 basaltPleIo=ram", built?.profiles[1]?.basaltPleIo, "ram");
+  check("buildAutoProfiles(isBasalt) 48G 内存写入 basaltResidentBudgetGib=12", built?.profiles[1]?.basaltResidentBudgetGib, 12);
+  check("buildAutoProfiles(isBasalt) 16T CPU 写入 basaltPoolWorkers=6", built?.profiles[1]?.basaltPoolWorkers, 6);
 
   const appliedBasalt = applyBasaltEstimate(
     base,
@@ -414,6 +430,9 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   );
   check("applyBasaltEstimate 设置 basaltVision dynamic", appliedBasalt.basaltVision, "dynamic");
   check("applyBasaltEstimate 设置 kvDtype int8", appliedBasalt.kvDtype, "int8");
+  check("applyBasaltEstimate 设置 basaltPleIo ram", appliedBasalt.basaltPleIo, "ram");
+  check("applyBasaltEstimate 设置 basaltResidentExperts false", appliedBasalt.basaltResidentExperts, false);
+  check("applyBasaltEstimate 设置 basaltPleRowCache 0", appliedBasalt.basaltPleRowCache, 0);
 }
 
 if (fail > 0) {

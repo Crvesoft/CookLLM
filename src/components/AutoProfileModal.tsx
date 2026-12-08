@@ -577,7 +577,24 @@ export default function AutoProfileModal({
                               <span>{t("autoProfile.specKvResident")}</span>
                               <b>{estimate.basaltKvResident ? estimate.basaltKvResident.toLocaleString() : t("autoProfile.basaltKvFullVram")}</b>
                             </div>
-                            <div className="auto-spec"><span>{t("autoProfile.specReserve")}</span><b>{`${estimate.vramReserveMib} MiB · ${estimate.maxRunning} slots`}</b></div>
+                            <div className="auto-spec">
+                              <span>{t("autoProfile.specPleIo")}</span>
+                              <b>
+                                {estimate.basaltPleIo === "ram"
+                                  ? (estimate.basaltResidentBudgetGib
+                                    ? `${t("autoProfile.basaltPleRam")} · ${estimate.basaltResidentBudgetGib}G`
+                                    : t("autoProfile.basaltPleRam"))
+                                  : t("autoProfile.basaltPleAuto")}
+                              </b>
+                            </div>
+                            <div className="auto-spec">
+                              <span>{t("autoProfile.specReserve")}</span>
+                              <b>
+                                {estimate.basaltPoolWorkers
+                                  ? `${estimate.vramReserveMib} MiB · ${estimate.basaltPoolWorkers}w`
+                                  : `${estimate.vramReserveMib} MiB · ${estimate.maxRunning} slots`}
+                              </b>
+                            </div>
                             <div className="auto-spec"><span>{t("autoProfile.specResident")}</span><b>{`${estimate.residentPct}%`}</b></div>
                             <div className={cn("auto-tier-foot", !estimate.fullyResident && estimate.residentPct < 45 && "tight")}>
                               {estimate.fullyResident

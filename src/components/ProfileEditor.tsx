@@ -608,14 +608,20 @@ export default function ProfileEditor({
                     );
                   })()}
                 </Field>
-                <Field label={t("f.vramReserveMib")} hint="--vram-reserve-mib">
+                <Field label={t("f.vramReserveMib")} hint="--vram-reserve-mib (auto)">
                   <input
                     type="number"
-                    min="256"
+                    min="0"
                     max="8192"
-                    step="64"
-                    value={draft.vramReserveMib ?? 900}
-                    onChange={number("vramReserveMib")}
+                    step="50"
+                    value={draft.vramReserveMib ?? ""}
+                    placeholder="auto (1050)"
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") { update("vramReserveMib", undefined); return; }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) update("vramReserveMib", Math.max(0, Math.trunc(num)));
+                    }}
                   />
                 </Field>
                 <Field label={t("f.basaltKvResident")} hint="--kv-resident (0 = 弹性)">
@@ -633,21 +639,63 @@ export default function ProfileEditor({
                     }}
                   />
                 </Field>
-                <Field label={t("f.basaltResidentExperts")} hint="--resident-experts">
+                <Field label={t("f.basaltPleIo")} hint="--ple-io" tooltip={t("f.basaltPleIoTooltip")}>
+                  <select
+                    value={draft.basaltPleIo ?? "auto"}
+                    onChange={(e) => update("basaltPleIo", e.target.value as Profile["basaltPleIo"])}
+                  >
+                    <option value="auto">{t("f.basaltPleIoAuto")}</option>
+                    <option value="ram">{t("f.basaltPleIoRam")}</option>
+                    <option value="direct">{t("f.basaltPleIoDirect")}</option>
+                  </select>
+                </Field>
+                <Field label={t("f.basaltResidentBudgetGib")} hint="--resident-budget-gib (0 = auto)" tooltip={t("f.basaltResidentBudgetGibTooltip")}>
+                  <input
+                    type="number"
+                    min="0"
+                    max="256"
+                    step="1"
+                    value={draft.basaltResidentBudgetGib ?? ""}
+                    placeholder="auto (48G → 12)"
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") { update("basaltResidentBudgetGib", undefined); return; }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) update("basaltResidentBudgetGib", Math.max(0, Math.trunc(num)));
+                    }}
+                  />
+                </Field>
+                <Field label={t("f.basaltPoolWorkers")} hint="--pool-workers (0 = auto)" tooltip={t("f.basaltPoolWorkersTooltip")}>
+                  <input
+                    type="number"
+                    min="0"
+                    max="128"
+                    step="1"
+                    value={draft.basaltPoolWorkers ?? ""}
+                    placeholder="auto"
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") { update("basaltPoolWorkers", undefined); return; }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) update("basaltPoolWorkers", Math.max(0, Math.trunc(num)));
+                    }}
+                  />
+                </Field>
+                <Field label={t("f.basaltResidentExperts")} hint="--resident-experts" tooltip={t("f.basaltResidentExpertsTooltip")}>
                   <ToggleBox
-                    checked={draft.basaltResidentExperts ?? true}
+                    checked={draft.basaltResidentExperts ?? false}
                     onChange={(next) => update("basaltResidentExperts", next)}
                     activeLabel={t("f.toggleEnabled")}
                     inactiveLabel={t("f.toggleDisabled")}
                   />
                 </Field>
-                <Field label={t("f.basaltPleRowCache")} hint="--ple-row-cache">
+                <Field label={t("f.basaltPleRowCache")} hint="--ple-row-cache (0 = 默认)" tooltip={t("f.basaltPleRowCacheTooltip")}>
                   <input
                     type="number"
                     min="0"
                     step="1048576"
-                    value={draft.basaltPleRowCache ?? 4194304}
-                    placeholder="4194304"
+                    value={draft.basaltPleRowCache ?? 0}
+                    placeholder="0 (引擎默认)"
                     onChange={(e) => {
                       const val = e.target.value.trim();
                       if (val === "") { update("basaltPleRowCache", undefined); return; }
@@ -1745,15 +1793,15 @@ export default function ProfileEditor({
                         parallel: Math.min(64, Math.max(1, Math.trunc(draft.parallel || 1))),
                         deviceIndex: draft.deviceIndex ?? 0,
                         vramReserveMib:
-                          typeof draft.vramReserveMib === "number" && Number.isFinite(draft.vramReserveMib)
+                          typeof draft.vramReserveMib === "number" && Number.isFinite(draft.vramReserveMib) && draft.vramReserveMib > 0
                             ? Math.min(8192, Math.max(256, Math.trunc(draft.vramReserveMib)))
-                            : 900,
+                            : undefined,
                         basaltKvResident:
                           typeof draft.basaltKvResident === "number" && Number.isFinite(draft.basaltKvResident) && draft.basaltKvResident >= 20480
                             ? Math.trunc(draft.basaltKvResident)
                             : undefined,
                         basaltFitMaxTokens: draft.basaltFitMaxTokens ?? true,
-                        basaltResidentExperts: draft.basaltResidentExperts ?? true,
+                        basaltResidentExperts: Boolean(draft.basaltResidentExperts),
                         basaltDrafter: draft.basaltDrafter ?? "auto",
                         basaltSpec:
                           (draft.basaltDrafter ?? "auto") === "off"
@@ -1762,10 +1810,19 @@ export default function ProfileEditor({
                               ? Math.min(64, Math.trunc(draft.basaltSpec))
                               : undefined,
                         basaltVision: draft.basaltVision ?? "dynamic",
+                        basaltPleIo: draft.basaltPleIo ?? "auto",
+                        basaltResidentBudgetGib:
+                          typeof draft.basaltResidentBudgetGib === "number" && Number.isFinite(draft.basaltResidentBudgetGib) && draft.basaltResidentBudgetGib > 0
+                            ? Math.min(256, Math.trunc(draft.basaltResidentBudgetGib))
+                            : undefined,
+                        basaltPoolWorkers:
+                          typeof draft.basaltPoolWorkers === "number" && Number.isFinite(draft.basaltPoolWorkers) && draft.basaltPoolWorkers > 0
+                            ? Math.min(128, Math.trunc(draft.basaltPoolWorkers))
+                            : undefined,
                         basaltPleRowCache:
-                          typeof draft.basaltPleRowCache === "number" && Number.isFinite(draft.basaltPleRowCache)
-                            ? Math.max(0, Math.trunc(draft.basaltPleRowCache))
-                            : 4194304,
+                          typeof draft.basaltPleRowCache === "number" && Number.isFinite(draft.basaltPleRowCache) && draft.basaltPleRowCache > 0
+                            ? Math.trunc(draft.basaltPleRowCache)
+                            : 0,
                         expertProfilePath: draft.expertProfilePath?.trim() || undefined,
                         reasoningEffort: BASALT_REASONING_EFFORTS.includes((draft.reasoningEffort || "auto").toLowerCase())
                           ? (draft.reasoningEffort || "auto").toLowerCase()

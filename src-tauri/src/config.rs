@@ -273,7 +273,16 @@ pub(crate) struct Profile {
     /// Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_vision: Option<String>,
-    /// Basalt 专属：PLE n-gram 内存行缓存条数（--ple-row-cache N；默认 4194304，0 关闭）
+    /// Basalt 专属：PLE n-gram 表读取模式（auto 引擎默认 | direct | ram）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_ple_io: Option<String>,
+    /// Basalt 专属：内存专家池上限 GiB（--resident-budget-gib N；None/0 自动）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_resident_budget_gib: Option<u32>,
+    /// Basalt 专属：CPU 专家计算工作线程数（--pool-workers N；None/0 自动）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_pool_workers: Option<u32>,
+    /// Basalt 专属：PLE n-gram 内存行缓存条数（--ple-row-cache N；None/0 不传参交给引擎默认）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_ple_row_cache: Option<u32>,
     /// Basalt 专属：显存常驻 KV Token 数（--kv-resident N；0 = 弹性 KV 池，推荐 >= 20480 如 49152 静态锁死长上下文防 WDDM 断流）
@@ -282,7 +291,7 @@ pub(crate) struct Profile {
     /// Basalt 专属：自动收缩超出剩余上下文的 max_tokens 防止报 400（--fit-max-tokens；默认 true）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_fit_max_tokens: Option<bool>,
-    /// Basalt 专属：内存锁页常驻专家池避免频繁磁盘缺页（--resident-experts；默认 true）
+    /// Basalt 专属：显式开启锁页内存专家池（--resident-experts；None/false 不传参交给引擎默认）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_resident_experts: Option<bool>,
 }
@@ -613,6 +622,9 @@ impl Default for AppConfig {
                 basalt_drafter: None,
                 basalt_spec: None,
                 basalt_vision: None,
+                basalt_ple_io: None,
+                basalt_resident_budget_gib: None,
+                basalt_pool_workers: None,
                 basalt_ple_row_cache: None,
                 basalt_kv_resident: None,
                 basalt_fit_max_tokens: None,
