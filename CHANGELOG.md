@@ -2,6 +2,22 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.5.7
+
+#### 🚀 模型转换升级
+
+- **Basalt 转换**：GGUF 直转 `.basalt`（Qwen4 / DeepSeek-V4.1 / Hy4-flash / GLM-5 / Inkling 2），支持预检、`--sections-from` 复用参考包、BF16 兼容/Q8 量化及 DFlash 2 / DFly 2 / DSpark 草稿注入。
+- **NInfer 适配 Qwen4**：支持 `qwen4exp` 直转、自动发现嵌入表与独立 MTP、DFlash 2 下载，整合包迁至 `cookllm-converter`。
+
+#### ⚡ 外置 PLE 挂载与智能推荐
+
+- **外置 PLE 挂载**：零硬链接绑定共享嵌入表，自动校验并透传 `--ple`/`--ple-gguf` 切换精度，支持解绑尾卷硬链接。
+- **Basalt 动态 `--ple-io`**：按实测 PLE 表体积、专家溢出与内存自动开关 `ram`（小表提速、大表防 OOM），弹窗展示表体积。
+
+#### 🛠️ 稳定性修复
+
+- **文件弹窗异步化**：模型、目录、引擎与配置导入导出对话框迁入后台线程，消除主线程卡顿。
+
 ## v0.5.6
 
 #### 🚀 Basalt 预设增强与智能推荐

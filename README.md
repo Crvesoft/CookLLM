@@ -7,6 +7,22 @@
 
 ## ✅ 更新日志
 
+### v0.5.7
+
+#### 🚀 模型转换升级
+
+- **Basalt 转换**：GGUF 直转 `.basalt`（Qwen4 / DeepSeek-V4.1 / Hy4-flash / GLM-5 / Inkling 2），支持预检、`--sections-from` 复用参考包、BF16 兼容/Q8 量化及 DFlash 2 / DFly 2 / DSpark 草稿注入。
+- **NInfer 适配 Qwen4**：支持 `qwen4exp` 直转、自动发现嵌入表与独立 MTP、DFlash 2 下载，整合包迁至 `cookllm-converter`。
+
+#### ⚡ 外置 PLE 挂载与智能推荐
+
+- **外置 PLE 挂载**：零硬链接绑定共享嵌入表，自动校验并透传 `--ple`/`--ple-gguf` 切换精度，支持解绑尾卷硬链接。
+- **Basalt 动态 `--ple-io`**：按实测 PLE 表体积、专家溢出与内存自动开关 `ram`（小表提速、大表防 OOM），弹窗展示表体积。
+
+#### 🛠️ 稳定性修复
+
+- **文件弹窗异步化**：模型、目录、引擎与配置导入导出对话框迁入后台线程，消除主线程卡顿。
+
 ### v0.5.6
 
 #### 🚀 Basalt 预设增强与智能推荐
@@ -53,17 +69,6 @@
 
 - **残留进程检测增强**：补全 PolyStrata 前端残留 `python.exe` 孤儿进程扫描与一键进程树清理，避免重启时报端口占用。
 - **更新日志链接修复**：修复更新弹窗中加粗文本内嵌超链接无法点击的问题。
-
-### v0.5.2
-
-#### 🚀 新增 PolyStrata 引擎支持（适配 Qwen4 35B-A3B）
-
-- **原生接入** [PolyStrata](https://github.com/simplexai-labs/PolyStrata)：导入目录自动识别版本与 CUDA / AMD HIP 后端并托管本机 WebUI，开箱支持 **Qwen4 35B-A3B** 等 GGUF MoE 模型。
-- **自动环境与热度托管**：自动挂载 `.venv` / CUDA 动态库、缺失时从 GGUF 导出 Tokenizer，并自动复用或按模型持久化 `--expert-profile`。
-
-#### ⚡ PolyStrata 专属预设
-
-- **专家调度与推测解码**：内置 `--kv`、`--vram-reserve-mib`、`--ram-experts-mib`、`--cache-bias`、`--tail-skip`、`--defer-rank`；支持「关闭 / 内置 MTP / 外置草稿」与 `--window` / `--lookup` 调节，复用 `--mmproj` 视觉配置。
 
 
 ## 📸 界面预览
