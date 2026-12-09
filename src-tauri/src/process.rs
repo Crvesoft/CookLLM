@@ -1285,6 +1285,7 @@ pub(crate) async fn validate_model_ready(
     model_path: String,
     mmproj_path: Option<String>,
     draft_path: Option<String>,
+    ple_path: Option<String>,
 ) -> Result<String, String> {
     let registry = app.try_state::<crate::downloads::DownloadRegistry>().map(|s| s.inner().clone());
     tauri::async_runtime::spawn_blocking(move || {
@@ -1293,6 +1294,7 @@ pub(crate) async fn validate_model_ready(
             &model_path,
             mmproj_path.as_deref(),
             draft_path.as_deref(),
+            ple_path.as_deref(),
         )
     })
     .await

@@ -72,11 +72,17 @@
 }
 
 .convert-body {
-  padding: 18px 22px;
-  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 16px 20px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
+}
+
+.convert-body > * {
+  flex-shrink: 0;
 }
 
 .convert-preflight-strip {
@@ -956,4 +962,347 @@
 [data-theme="light"] .convert-minimized-bar.err .convert-minimized-icon {
   background: #fbe9ef;
   color: #b4234e;
+}
+
+.convert-q8-compat-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--conv-accent-line);
+  background: var(--conv-accent-soft);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.convert-q8-compat-box.checked {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.convert-q8-compat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.convert-q8-compat-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.convert-q8-compat-title input[type="checkbox"] {
+  accent-color: var(--conv-bar);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.convert-q8-compat-box strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.convert-q8-compat-note {
+  margin: 0;
+  padding-left: 22px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* 方案 A：一屏摘要清单风格 */
+.convert-modal-a {
+  width: min(680px, 92vw);
+}
+
+.convert-head-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.convert-head-title-row h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.convert-head-sub {
+  display: block;
+  margin-top: 2px;
+  font: 11.5px "JetBrains Mono", Consolas, monospace;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 440px;
+}
+
+.convert-format-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.convert-format-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1.5px solid var(--line-soft);
+  background: var(--panel-2);
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.convert-format-card:hover:not(:disabled):not(.active) {
+  border-color: var(--line-strong);
+}
+
+.convert-format-card.active {
+  border-color: var(--conv-accent-line);
+  background: var(--conv-accent-soft);
+}
+
+.convert-format-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.convert-format-card-name {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.convert-format-card-name code {
+  font: 500 11px "JetBrains Mono", Consolas, monospace;
+  color: var(--muted);
+}
+
+.convert-format-card-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.convert-pill.warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #f4b454;
+}
+
+/* 附件自动装配清单卡片 */
+.convert-attach-card {
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.convert-attach-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.convert-attach-head h3 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.convert-attach-summary {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.convert-attach-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.convert-attach-list > .convert-attach-row,
+.convert-attach-list > .convert-attach-row-wrap {
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.convert-attach-list > :last-child {
+  border-bottom: 0;
+}
+
+.convert-attach-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.convert-attach-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.convert-attach-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.convert-attach-file {
+  font: 11.5px "JetBrains Mono", Consolas, monospace;
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.convert-attach-file.empty {
+  font-family: inherit;
+  color: var(--muted);
+}
+
+.convert-attach-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.convert-attach-checks {
+  gap: 12px;
+}
+
+.convert-attach-sub {
+  padding: 0 14px 10px;
+}
+
+/* 输出与高级选项折叠卡片 */
+.convert-collapse-card {
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.convert-collapse-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+}
+
+.convert-collapse-head:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.convert-collapse-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.convert-collapse-title h3 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  flex: none;
+}
+
+.convert-collapse-preview {
+  font: 11.5px "JetBrains Mono", Consolas, monospace;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.convert-collapse-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  flex: none;
+}
+
+.convert-collapse-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--line-soft);
+}
+
+[data-theme="light"] .convert-q8-compat-box.checked {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+[data-theme="light"] .convert-pill.warn {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+[data-theme="light"] .convert-format-card:not(.active),
+[data-theme="light"] .convert-attach-card,
+[data-theme="light"] .convert-collapse-card {
+  background: #f8fafc;
+  border-color: #e6eaf2;
+}
+
+[data-theme="light"] .convert-format-card:hover:not(:disabled):not(.active) {
+  border-color: #cbd5e1;
+}
+
+[data-theme="light"] .convert-attach-head,
+[data-theme="light"] .convert-attach-list > .convert-attach-row,
+[data-theme="light"] .convert-attach-list > .convert-attach-row-wrap,
+[data-theme="light"] .convert-collapse-body {
+  border-color: #e6eaf2;
+}
+
+[data-theme="light"] .convert-collapse-head:hover {
+  background: rgba(15, 23, 42, 0.02);
+}
+
+[data-theme="light"] .convert-attach-file {
+  color: #475569;
+}
+
+[data-theme="light"] .convert-attach-file.empty {
+  color: #64748b;
 }

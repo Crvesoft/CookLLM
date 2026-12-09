@@ -201,6 +201,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
                       headDim: meta.headDim,
                       contextLength: meta.contextLength,
                       weightsBytes: meta.weightsBytes,
+                      pleTableBytes: meta.pleTableBytes,
                     }
                   : null,
                 {
@@ -252,7 +253,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
       }
 
       const ext = (path.split(".").pop() || "FILE").toUpperCase();
-      const meta = await inspectGguf(targetPath).catch(() => ({ architecture: "", parameters: "", quantization: "", blockCount: 0, attentionLayerCount: 0, headCount: 0, headCountKv: 0, headDim: 0, contextLength: 0, weightsBytes: 0 }));
+      const meta = await inspectGguf(targetPath).catch(() => ({ architecture: "", parameters: "", quantization: "", blockCount: 0, attentionLayerCount: 0, headCount: 0, headCountKv: 0, headDim: 0, contextLength: 0, weightsBytes: 0, pleTableBytes: 0 }));
       const paramMatch = targetPath.match(/\d+(?:\.\d+)?B/i)?.[0]?.toUpperCase();
       const parameters = meta.parameters || paramMatch || "—";
       // 文件头首个张量常是 Q6_K 输出层，K-quant 文件会被标错，文件名更能代表整体量化
@@ -268,6 +269,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
               headDim: meta.headDim,
               contextLength: meta.contextLength,
               weightsBytes: meta.weightsBytes,
+              pleTableBytes: meta.pleTableBytes,
             }
           : null,
         {

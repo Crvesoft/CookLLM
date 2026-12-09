@@ -26,9 +26,19 @@ pub(crate) async fn pick_ninfer_output_file(
     app: AppHandle,
     default_name: Option<String>,
     default_dir: Option<String>,
+    target_format: Option<String>,
 ) -> Result<String, String> {
+    let is_basalt = target_format
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("basalt"))
+        .unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut builder = app.dialog().file().add_filter("NInfer 模型 (*.ninfer)", &["ninfer"]);
+        let (filter_name, ext) = if is_basalt {
+            ("Basalt 模型 (*.basalt)", "basalt")
+        } else {
+            ("NInfer 模型 (*.ninfer)", "ninfer")
+        };
+        let mut builder = app.dialog().file().add_filter(filter_name, &[ext]);
         if let Some(name) = default_name.as_deref().filter(|s| !s.trim().is_empty()) {
             builder = builder.set_file_name(name.trim());
         }
@@ -45,10 +55,10 @@ pub(crate) async fn pick_ninfer_output_file(
         if out
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| !e.eq_ignore_ascii_case("ninfer"))
+            .map(|e| !e.eq_ignore_ascii_case(ext))
             .unwrap_or(true)
         {
-            out.set_extension("ninfer");
+            out.set_extension(ext);
         }
         Ok(out.to_string_lossy().to_string())
     })
@@ -136,11 +146,76 @@ pub(crate) async fn convert_gguf_to_ninfer(
             "NInfer 转换整合包尚未安装或文件不完整，请先下载安装转换整合包".to_string()
         })?;
 
+        let is_basalt = options
+            .target_format
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("basalt"))
+            .unwrap_or(false);
+
         let inspection = inspect_gguf_for_ninfer_impl(&options.gguf_path)?;
-        if !inspection.compatible {
+        if is_basalt {
+            if !inspection.basalt_compatible {
+                return Err(inspection
+                    .basalt_block_reason
+                    .unwrap_or_else(|| "该 GGUF 模型暂不兼容 Basalt (.basalt) 转换".into()));
+            }
+        } else if !inspection.compatible {
             return Err(inspection
                 .block_reason
                 .unwrap_or_else(|| "该 GGUF 模型暂不兼容 NInfer v3 转换".into()));
+        }
+
+        let basalt_wrapper = layout.root.join("cookllm_convert_basalt.py");
+        let basalt_upstream = layout
+            .root
+            .join("basalt")
+            .join("tools")
+            .join("convert")
+            .join("convert.py");
+        if is_basalt && (!basalt_wrapper.is_file() || !basalt_upstream.is_file()) {
+            return Err(
+                "当前安装的转换整合包版本较旧，尚未包含 Basalt (.basalt) 转换工具。请先在实验室点击「检查更新」升级至 v1.2.0 或更高版本。".into(),
+            );
+        }
+
+        let is_qwen4 = inspection.architecture.eq_ignore_ascii_case("qwen4exp");
+        if !is_basalt
+            && is_qwen4
+            && !layout
+                .root
+                .join("tools")
+                .join("convert")
+                .join("qwen4_exp_gguf.py")
+                .is_file()
+        {
+            return Err(
+                "当前安装的转换整合包版本较旧，尚未包含 Qwen4 / MoE 转换配方。请先在实验室点击「检查更新」升级至 v1.1.0 或更高版本。".into(),
+            );
+        }
+
+        let sections_from = options
+            .sections_from_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let resolved_ngram = options
+            .ngram_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| inspection.detected_ngram_path.clone());
+        if inspection.requires_ngram && (!is_basalt || sections_from.is_none()) {
+            let Some(ref ngram_p) = resolved_ngram else {
+                return Err(
+                    "该模型需要关联 N-gram / Engram 嵌入表文件（如 *-ngram-BF16.gguf 或 *-00002-of-00002.gguf），请先在弹窗中选择后再开始转换".into(),
+                );
+            };
+            if !Path::new(ngram_p).is_file() {
+                return Err(format!("N-gram / Engram 嵌入表文件不存在：{ngram_p}"));
+            }
         }
 
         let source_gguf = inspection
@@ -151,7 +226,11 @@ pub(crate) async fn convert_gguf_to_ninfer(
 
         let out_path = PathBuf::from(options.output_path.trim());
         if options.output_path.trim().is_empty() {
-            return Err("请指定输出的 .ninfer 文件路径".into());
+            return Err(if is_basalt {
+                "请指定输出的 .basalt 文件路径".into()
+            } else {
+                "请指定输出的 .ninfer 文件路径".into()
+            });
         }
         if out_path.exists() {
             return Err(format!("输出文件已存在：{}", out_path.display()));
@@ -162,51 +241,177 @@ pub(crate) async fn convert_gguf_to_ninfer(
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .arg("-u")
-            .arg(&layout.wrapper_py)
-            .arg("--gguf")
-            .arg(&source_gguf)
-            .arg("--out")
-            .arg(&out_path)
-            .arg("--device")
-            .arg("cpu")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        if let Some(name) = options.instance_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("--name").arg(name);
-        }
-        if let Some(aux) = options.aux_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("--aux-dir").arg(aux);
-        }
-        if options.auto_reconstruct {
-            cmd.arg("--auto-reconstruct");
-        }
-        if options.include_mtp && inspection.has_mtp {
-            cmd.arg("--include-mtp");
-        }
-        if let Some(vision) = options.vision_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !Path::new(vision).is_file() {
-                return Err(format!("视觉模型文件不存在：{vision}"));
+        if is_basalt {
+            cmd.arg(&basalt_wrapper)
+                .arg("--gguf")
+                .arg(&source_gguf)
+                .arg("--out")
+                .arg(&out_path);
+            if let Some(name) = options.instance_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.arg("--name").arg(name);
             }
-            cmd.arg("--vision").arg(vision);
-        }
-        if let Some(dflash2) = options.dflash2_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !Path::new(dflash2).exists() {
-                return Err(format!("DFlash2 草稿权重不存在：{dflash2}"));
+            if let Some(ref ngram) = resolved_ngram {
+                if inspection.requires_ngram || options.ngram_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    cmd.arg("--ngram").arg(ngram);
+                }
             }
-            cmd.arg("--dflash2").arg(dflash2);
-        }
-        if let Some(tpl) = options.chat_template_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !Path::new(tpl).is_file() {
-                return Err(format!("对话模板文件不存在：{tpl}"));
+            if let Some(ref sf) = sections_from {
+                if !Path::new(sf).is_file() {
+                    return Err(format!("参考 BASE.basalt 文件不存在：{sf}"));
+                }
+                cmd.arg("--sections-from").arg(sf);
+            } else {
+                if let Some(vision) = options.vision_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !Path::new(vision).is_file() {
+                        return Err(format!("视觉模型文件不存在：{vision}"));
+                    }
+                    cmd.arg("--mmproj").arg(vision);
+                } else {
+                    cmd.arg("--no-vision");
+                }
+                if let Some(dspark) = options.dspark_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !Path::new(dspark).is_file() {
+                        return Err(format!("DSpark 草稿权重文件不存在：{dspark}"));
+                    }
+                    cmd.arg("--dspark").arg(dspark);
+                }
+                if let Some(dflash2) = options.dflash2_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if is_qwen4 {
+                        let supports_dflash2 = fs::read_to_string(&basalt_wrapper)
+                            .map(|s| s.contains("--dflash2"))
+                            .unwrap_or(false);
+                        if !supports_dflash2 {
+                            return Err(
+                                "当前安装的转换整合包版本不支持 Basalt 注入 DFlash 2，请在实验室点击「检查更新」升级至 v1.2.1 或更高版本。".into(),
+                            );
+                        }
+                        let raw_p = Path::new(dflash2);
+                        let dir_p = if raw_p.is_file() {
+                            raw_p.parent().unwrap_or(raw_p)
+                        } else {
+                            raw_p
+                        };
+                        if !dir_p.join("config.json").is_file() || !dir_p.join("model.safetensors").is_file() {
+                            return Err(format!(
+                                "DFlash 2 草稿目录缺少 config.json 或 model.safetensors：{}",
+                                dir_p.display()
+                            ));
+                        }
+                        cmd.arg("--dflash2").arg(dir_p);
+                    }
+                }
+                if let Some(dfly) = options.dfly_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if inspection.architecture.eq_ignore_ascii_case("hy_v4_flash") {
+                        let supports_dfly = fs::read_to_string(&basalt_wrapper)
+                            .map(|s| s.contains("--dfly"))
+                            .unwrap_or(false);
+                        if !supports_dfly {
+                            return Err(
+                                "当前安装的转换整合包版本不支持 Basalt 注入 DFly 2，请在实验室点击「检查更新」升级至 v1.2.1 或更高版本。".into(),
+                            );
+                        }
+                        if !Path::new(dfly).is_file() {
+                            return Err(format!("DFly 2 草稿权重文件不存在：{dfly}"));
+                        }
+                        cmd.arg("--dfly").arg(dfly);
+                    }
+                }
             }
-            cmd.arg("--chat-template").arg(tpl);
-        }
-        if options.proposal {
-            cmd.arg("--proposal");
-        }
-        if let Some(recipe) = options.recipe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("--recipe").arg(recipe);
+            if inspection.basalt_needs_hf_dir {
+                let Some(hf_dir) = options.aux_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err("Hy4-flash 转换为 Basalt 需要提供官方 HF 目录（包含 config.json 与 LICENSE）".into());
+                };
+                if !Path::new(hf_dir).is_dir() {
+                    return Err(format!("HF 配置目录不存在：{hf_dir}"));
+                }
+                cmd.arg("--hf-dir").arg(hf_dir);
+            }
+            if options.compat_bf16 {
+                cmd.arg("--compat-bf16");
+            }
+            if is_qwen4 && !inspection.basalt_bf16_proj_tensors.is_empty() {
+                if !options.quantize_bf16_proj_q8 {
+                    let sample = inspection
+                        .basalt_bf16_proj_tensors
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    return Err(format!(
+                        "该 GGUF 包含 {} 个 Basalt 不原生支持的未量化（BF16/F16）注意力/投影张量（如 {sample}），直接转换会导致 Basalt 启动报错。请勾选「将 BF16 注意力/投影层转为 Q8_0」后重试，或直接使用 PolyStrata / llama.cpp 运行原 GGUF。",
+                        inspection.basalt_bf16_proj_tensors.len()
+                    ));
+                }
+                let supports_q8_compat = fs::read_to_string(&basalt_wrapper)
+                    .map(|s| s.contains("--quantize-bf16-proj-q8"))
+                    .unwrap_or(false);
+                if !supports_q8_compat {
+                    return Err(
+                        "当前安装的转换整合包版本暂不支持「BF16 投影层转 Q8_0」，请先在实验室点击「检查更新」升级转换整合包至 v1.2.2 或更高版本。".into(),
+                    );
+                }
+                cmd.arg("--quantize-bf16-proj-q8");
+            }
+        } else {
+            cmd.arg(&layout.wrapper_py)
+                .arg("--gguf")
+                .arg(&source_gguf)
+                .arg("--out")
+                .arg(&out_path)
+                .arg("--device")
+                .arg("cpu");
+
+            if let Some(name) = options.instance_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.arg("--name").arg(name);
+            }
+            if let Some(aux) = options.aux_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.arg("--aux-dir").arg(aux);
+            }
+            if options.auto_reconstruct {
+                cmd.arg("--auto-reconstruct");
+            }
+            if options.include_mtp && inspection.has_mtp {
+                cmd.arg("--include-mtp");
+            }
+            if let Some(ref ngram) = resolved_ngram {
+                if inspection.requires_ngram || options.ngram_path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    cmd.arg("--ngram").arg(ngram);
+                }
+            }
+            if let Some(mtp) = options.mtp_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !Path::new(mtp).is_file() {
+                    return Err(format!("独立 MTP 权重文件不存在：{mtp}"));
+                }
+                cmd.arg("--mtp").arg(mtp);
+            }
+            if let Some(vision) = options.vision_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !Path::new(vision).is_file() {
+                    return Err(format!("视觉模型文件不存在：{vision}"));
+                }
+                cmd.arg("--vision").arg(vision);
+            }
+            if let Some(dflash2) = options.dflash2_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !Path::new(dflash2).exists() {
+                    return Err(format!("DFlash2 草稿权重不存在：{dflash2}"));
+                }
+                cmd.arg("--dflash2").arg(dflash2);
+            }
+            if let Some(tpl) = options.chat_template_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !Path::new(tpl).is_file() {
+                    return Err(format!("对话模板文件不存在：{tpl}"));
+                }
+                cmd.arg("--chat-template").arg(tpl);
+            }
+            if options.proposal {
+                cmd.arg("--proposal");
+            }
+            if let Some(recipe) = options.recipe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.arg("--recipe").arg(recipe);
+            }
         }
 
         #[cfg(windows)]
@@ -293,7 +498,8 @@ pub(crate) async fn convert_gguf_to_ninfer(
         }
 
         if !out_path.is_file() {
-            return Err("转换进程已退出，但未找到生成的 .ninfer 文件".into());
+            let ext_label = if is_basalt { ".basalt" } else { ".ninfer" };
+            return Err(format!("转换进程已退出，但未找到生成的 {ext_label} 文件"));
         }
 
         let mut parts = vec![out_path.to_string_lossy().to_string()];

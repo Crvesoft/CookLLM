@@ -1973,20 +1973,24 @@ pub(crate) fn get_models_dir(app: AppHandle) -> Result<DiskUsage, String> {
 
 /// 选择模型存储目录：校验可写（写入探针文件），不直接持久化（由前端保存配置）。
 #[tauri::command]
-pub(crate) fn pick_models_dir(app: AppHandle) -> Result<String, String> {
-    let Some(file_path) = app.dialog().file().blocking_pick_folder() else {
-        return Ok(String::new());
-    };
-    let Some(folder) = file_path.as_path() else {
-        return Ok(String::new());
-    };
-    let probe = folder.join(".cookllm_write_test");
-    let writable = fs::write(&probe, b"ok").is_ok();
-    if !writable {
-        return Err("所选目录不可写，请更换目录".into());
-    }
-    let _ = fs::remove_file(&probe);
-    Ok(folder.to_string_lossy().to_string())
+pub(crate) async fn pick_models_dir(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file_path) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(String::new());
+        };
+        let Some(folder) = file_path.as_path() else {
+            return Ok(String::new());
+        };
+        let probe = folder.join(".cookllm_write_test");
+        let writable = fs::write(&probe, b"ok").is_ok();
+        if !writable {
+            return Err("所选目录不可写，请更换目录".into());
+        }
+        let _ = fs::remove_file(&probe);
+        Ok(folder.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("选择模型目录中断：{e}"))?
 }
 
 /// 模型存储根目录：优先用户配置的自定义目录，其次应用数据目录下的 models（首次访问自动创建）。

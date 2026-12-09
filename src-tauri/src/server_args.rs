@@ -349,6 +349,34 @@ fn collect_polystrata_lib_dirs(terminal_dir: &std::path::Path, worker_dir: &std:
     dirs
 }
 
+/// 探测引擎可执行文件是否支持指定 CLI 参数（仅在启用外置 PLE 时调用一次，避免旧版引擎因不识别参数崩溃报错）
+fn binary_supports_cli_flag(exe_path: &std::path::Path, work_dir: Option<&std::path::Path>, flag: &str) -> bool {
+    let mut probe = Command::new(exe_path);
+    probe.arg("--help");
+    if let Some(dir) = work_dir {
+        probe.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        probe.creation_flags(0x08000000);
+    }
+    let Ok(out) = probe.output() else {
+        return true;
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    // 仅当 --help 确实输出了标准参数帮助（含 --model 或 usage）时才做精确判定，避免缺 DLL 等环境异常误杀
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("--model") && !lower.contains("usage") {
+        return true;
+    }
+    text.contains(flag)
+}
+
 /// 校验路径是否为纯 ASCII（KVMem PolyStrata 官方明确要求运行包与模型路径不含中文字符）
 fn ensure_ascii_path(label: &str, path: &str) -> Result<(), String> {
     if !path.is_ascii() {
@@ -366,6 +394,7 @@ pub(crate) fn validate_launch_model_files(
     model_path: &str,
     mmproj_path: Option<&str>,
     draft_path: Option<&str>,
+    ple_path: Option<&str>,
 ) -> Result<String, String> {
     let trimmed = model_path.trim();
     if trimmed.is_empty() {
@@ -379,14 +408,22 @@ pub(crate) fn validate_launch_model_files(
         return Err("模型或分卷尚未下载完整（存在未完成的 .part 缓存文件），请先在下载任务中继续完成或清理后再启动".into());
     }
 
+    let ple_trimmed = ple_path.map(str::trim).filter(|p| !p.is_empty());
+
     let resolved_model_path = if trimmed.to_ascii_lowercase().ends_with(".gguf") {
         if let Some(group) = crate::find_split_group_impl(model_p) {
             if !group.missing_parts.is_empty() {
-                let missing = group.missing_parts.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-                return Err(format!(
-                    "分卷不完整：共 {} 卷，已找到 {} 卷，缺失第 {} 卷，请补齐后再启动",
-                    group.total, group.found, missing
-                ));
+                // 当已配置外置 PLE / N-gram 表（--ple / --ple-gguf）且仅缺最后一卷时，允许由外置表直接补齐启动
+                let covered_by_ple = ple_trimmed.is_some()
+                    && group.missing_parts.len() == 1
+                    && group.missing_parts[0] == group.total;
+                if !covered_by_ple {
+                    let missing = group.missing_parts.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+                    return Err(format!(
+                        "分卷不完整：共 {} 卷，已找到 {} 卷，缺失第 {} 卷，请补齐或通过「关联分卷」指定外置 N-gram 表后再启动",
+                        group.total, group.found, missing
+                    ));
+                }
             }
             for part in &group.parts {
                 let part_p = std::path::Path::new(part);
@@ -451,6 +488,21 @@ pub(crate) fn validate_launch_model_files(
         }
         if draft.to_ascii_lowercase().ends_with(".gguf") {
             crate::verify_gguf_file_complete(dp)?;
+        }
+    }
+
+    if let Some(ple) = ple_trimmed {
+        let pp = std::path::Path::new(ple);
+        if registry.map(|r| r.is_downloading_path(pp)).unwrap_or(false)
+            || crate::downloads::has_incomplete_part_for_path(pp)
+        {
+            return Err("外置 PLE / N-gram 嵌入表仍在下载中或尚未完成，请等待下载完成后再启动".into());
+        }
+        if !pp.exists() {
+            return Err(format!("外置 PLE / N-gram 嵌入表文件不存在：{}", ple));
+        }
+        if ple.to_ascii_lowercase().ends_with(".gguf") {
+            crate::verify_gguf_file_complete(pp)?;
         }
     }
 
@@ -554,6 +606,8 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         None
     };
 
+    let ple_path = model.ple_path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+
     // 启动前校验：分卷完整、无活跃下载与 .part 残片、GGUF 张量边界未截断（在杀掉旧进程之前返回明确错误）
     let registry = app.try_state::<crate::downloads::DownloadRegistry>();
     let model_path = validate_launch_model_files(
@@ -561,6 +615,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         &model.path,
         mmproj_path,
         required_draft_path,
+        ple_path,
     )?;
 
     // 解析 extra_args 用于防冲突去重检测与后续参数拼接
@@ -1379,6 +1434,19 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 final_worker_args.push("512".into());
             }
         }
+        if let Some(ple) = ple_path {
+            if !has_worker_arg("--ple-gguf") && !has_worker_arg("--shard") {
+                if !binary_supports_cli_flag(worker_path, Some(worker_dir), "--ple-gguf") {
+                    return Err(
+                        "当前 PolyStrata 引擎版本暂不支持外置 PLE 参数（--ple-gguf）。请升级支持该参数的引擎版本，或在「关联分卷」中切换为「硬链接补全分卷」模式。"
+                            .into(),
+                    );
+                }
+                ensure_ascii_path("外置 PLE / N-gram 表路径", ple)?;
+                final_worker_args.push("--ple-gguf".into());
+                final_worker_args.push(ple.to_string());
+            }
+        }
         if !final_worker_args.is_empty() {
             cmd.arg("--").args(&final_worker_args);
         }
@@ -1484,6 +1552,18 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             "--max-context".into(),
             profile.context_size.to_string(),
         ];
+        if let Some(ple) = ple_path {
+            if !has_extra_arg("--ple-gguf") && !has_extra_arg("--shard") {
+                if !binary_supports_cli_flag(worker_path, Some(worker_dir), "--ple-gguf") {
+                    return Err(
+                        "当前 PolyStrata 引擎版本暂不支持外置 PLE 参数（--ple-gguf）。请升级支持该参数的引擎版本，或在「关联分卷」中切换为「硬链接补全分卷」模式。"
+                            .into(),
+                    );
+                }
+                worker_args.push("--ple-gguf".into());
+                worker_args.push(ple.to_string());
+            }
+        }
         // BasinKV 自带 FP16 显存热窗 + 量化主机层，与 --kv 互斥，开启时必须省略 --kv
         if !is_basinkv && !has_extra_arg("--kv") {
             let raw_kv = profile
@@ -2156,6 +2236,18 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         // llama.cpp 分支参数拼接（100% 保持原有逻辑）
         command
             .arg("-m").arg(&model_path);
+        if let Some(ple) = ple_path {
+            if !has_extra_arg("--ple") && !has_extra_arg("--shard") {
+                let exe_p = std::path::Path::new(&chosen_path);
+                if !binary_supports_cli_flag(exe_p, exe_p.parent(), "--ple") {
+                    return Err(
+                        "当前 llama.cpp 引擎版本暂不支持外置 PLE 参数（--ple）。请升级至最新 llama.cpp，或在「关联分卷」中改用「硬链接补全分卷」模式。"
+                            .into(),
+                    );
+                }
+                command.arg("--ple").arg(ple);
+            }
+        }
         // 对外 API 模型名（--alias）：重命名优先；用户 extra_args 显式传 -a/--alias 时不覆盖
         if !has_extra_arg("--alias") && !has_extra_arg("-a") {
             command.arg("--alias").arg(&model_display_name);

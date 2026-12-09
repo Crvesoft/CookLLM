@@ -49,6 +49,9 @@ pub(crate) struct ModelAsset {
     /// 架构/参数量/量化来源（gguf / ninfer / filename）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata_source: Option<String>,
+    /// 外置 PLE / N-gram 嵌入表 GGUF 路径（llama.cpp 传 --ple，PolyStrata 传 --ple-gguf，零硬链接切换）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ple_path: Option<String>,
     /// 分卷 GGUF 信息（单文件时缺省为 None）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) split_info: Option<ModelSplitInfo>,
@@ -767,64 +770,92 @@ pub(crate) struct ConfigBackupEnvelope {
 
 /// 导出当前配置。去掉 Hugging Face Token 及绑定用户名、预设 API Key，避免令牌与隐私信息外泄。
 #[tauri::command]
-pub(crate) fn export_config_backup(app: AppHandle) -> Result<String, String> {
-    let mut config = read_config(&app)?;
-    config.hf_token = None;
-    config.hf_token_user = None;
-    for model in &mut config.models {
-        for profile in &mut model.profiles {
+pub(crate) async fn export_config_backup(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut config = read_config(&app)?;
+        config.hf_token = None;
+        config.hf_token_user = None;
+        for model in &mut config.models {
+            for profile in &mut model.profiles {
+                profile.api_key = None;
+            }
+        }
+        for profile in &mut config.profiles {
             profile.api_key = None;
         }
-    }
-    for profile in &mut config.profiles {
-        profile.api_key = None;
-    }
-    let backup = ConfigBackupEnvelope {
-        kind: "cookllm-config".into(),
-        version: 2,
-        exported_at: Some(now_ms()),
-        config,
-    };
-    let contents = serde_json::to_vec_pretty(&backup).map_err(|error| error.to_string())?;
-    let file_name = format!("CookLLM-config-{}.json", backup.exported_at.unwrap_or(0));
-    let Some(target) = app.dialog().file().set_file_name(&file_name).add_filter("CookLLM 配置", &["json"]).blocking_save_file() else {
-        return Ok(String::new());
-    };
-    let Some(path) = target.as_path() else {
-        return Err("无法写入所选路径".into());
-    };
-    fs::write(path, contents).map_err(|error| error.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+        let backup = ConfigBackupEnvelope {
+            kind: "cookllm-config".into(),
+            version: 2,
+            exported_at: Some(now_ms()),
+            config,
+        };
+        let contents = serde_json::to_vec_pretty(&backup).map_err(|error| error.to_string())?;
+        let file_name = format!("CookLLM-config-{}.json", backup.exported_at.unwrap_or(0));
+        let Some(target) = app
+            .dialog()
+            .file()
+            .set_file_name(&file_name)
+            .add_filter("CookLLM 配置", &["json"])
+            .blocking_save_file()
+        else {
+            return Ok(String::new());
+        };
+        let Some(path) = target.as_path() else {
+            return Err("无法写入所选路径".into());
+        };
+        fs::write(path, contents).map_err(|error| error.to_string())?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("导出配置任务中断：{e}"))?
 }
 
 /// 读取一份备份。返回包含信封元数据和配置内容的 Envelope。
 #[tauri::command]
-pub(crate) fn pick_config_backup(app: AppHandle) -> Result<Option<ConfigBackupEnvelope>, String> {
-    let Some(file_path) = app.dialog().file().add_filter("CookLLM 配置", &["json"]).blocking_pick_file() else {
-        return Ok(None);
-    };
-    let Some(path) = file_path.as_path() else {
-        return Err("无法读取所选文件".into());
-    };
-    let contents = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let value: serde_json::Value = serde_json::from_str(&contents).map_err(|error| format!("配置文件不是有效 JSON：{}", error))?;
-    let (kind, version, exported_at, config_value) = if value.get("kind").and_then(|item| item.as_str()) == Some("cookllm-config") {
-        let v = value.get("version").and_then(|item| item.as_u64()).unwrap_or(1) as u32;
-        let at = value.get("exported_at").or_else(|| value.get("exportedAt")).and_then(|item| item.as_u64());
-        let cfg = value.get("config").cloned().ok_or_else(|| "配置备份缺少 config 字段".to_string())?;
-        ("cookllm-config".to_string(), v, at, cfg)
-    } else if value.get("models").is_some() || value.get("serverPath").is_some() {
-        ("cookllm-config".to_string(), 1, None, value)
-    } else {
-        return Err("这不是 CookLLM 配置备份".into());
-    };
-    let config: AppConfig = serde_json::from_value(config_value).map_err(|error| format!("配置备份无法识别：{}", error))?;
-    Ok(Some(ConfigBackupEnvelope {
-        kind,
-        version,
-        exported_at,
-        config,
-    }))
+pub(crate) async fn pick_config_backup(app: AppHandle) -> Result<Option<ConfigBackupEnvelope>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file_path) = app
+            .dialog()
+            .file()
+            .add_filter("CookLLM 配置", &["json"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let Some(path) = file_path.as_path() else {
+            return Err("无法读取所选文件".into());
+        };
+        let contents = fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&contents).map_err(|error| format!("配置文件不是有效 JSON：{}", error))?;
+        let (kind, version, exported_at, config_value) =
+            if value.get("kind").and_then(|item| item.as_str()) == Some("cookllm-config") {
+                let v = value.get("version").and_then(|item| item.as_u64()).unwrap_or(1) as u32;
+                let at = value
+                    .get("exported_at")
+                    .or_else(|| value.get("exportedAt"))
+                    .and_then(|item| item.as_u64());
+                let cfg = value
+                    .get("config")
+                    .cloned()
+                    .ok_or_else(|| "配置备份缺少 config 字段".to_string())?;
+                ("cookllm-config".to_string(), v, at, cfg)
+            } else if value.get("models").is_some() || value.get("serverPath").is_some() {
+                ("cookllm-config".to_string(), 1, None, value)
+            } else {
+                return Err("这不是 CookLLM 配置备份".into());
+            };
+        let config: AppConfig =
+            serde_json::from_value(config_value).map_err(|error| format!("配置备份无法识别：{}", error))?;
+        Ok(Some(ConfigBackupEnvelope {
+            kind,
+            version,
+            exported_at,
+            config,
+        }))
+    })
+    .await
+    .map_err(|e| format!("读取配置备份中断：{e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1246,6 +1277,193 @@ pub(crate) fn link_split_shard_impl(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreparePleMountResult {
+    /// 若挂载外置 PLE 前自动移除了同目录中的冗余硬链接尾卷，此处返回被移除的文件名
+    pub(crate) removed_hardlink: Option<String>,
+    /// 目录中是否存在非硬链接的独立尾卷文件（未自动删除以免误删唯一副本）
+    pub(crate) has_standalone_trailing_shard: bool,
+    /// 清理后的最新分卷快照
+    pub(crate) group: Option<DetectedSplitGroup>,
+}
+
+/// 查询文件的硬链接引用计数（NTFS 下 nNumberOfLinks >= 2 表示仍有其他路径指向同一数据块，可安全解链）
+fn file_hardlink_count(path: &Path) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = fs::File::open(path).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok != 0 {
+            Some(info.nNumberOfLinks)
+        } else {
+            None
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|m| m.nlink() as u32)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(crate) fn prepare_ple_mount_impl(
+    primary_path: &Path,
+    ple_path: &Path,
+) -> Result<PreparePleMountResult, String> {
+    if !ple_path.is_file() {
+        return Err(format!("所选 PLE / N-gram 文件不存在：{}", ple_path.display()));
+    }
+    let ext_ok = ple_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("仅支持挂载 .gguf 格式的 PLE / N-gram 嵌入表文件".into());
+    }
+    verify_gguf_file_complete(ple_path)?;
+
+    let mut removed_hardlink: Option<String> = None;
+    let mut has_standalone_trailing_shard = false;
+
+    if let (Some(ref_name), Some(parent)) = (
+        primary_path.file_name().and_then(|n| n.to_str()),
+        primary_path.parent(),
+    ) {
+        if let Some((_, _, total)) = parse_split_filename(ref_name) {
+            if total >= 2 {
+                if let Some((trailing_name, _)) = build_split_part_filename(ref_name, total) {
+                    let trailing_path = parent.join(&trailing_name);
+                    if trailing_path.is_file()
+                        && normalize_model_path_key(&trailing_path) != normalize_model_path_key(ple_path)
+                    {
+                        if file_hardlink_count(&trailing_path).unwrap_or(1) >= 2 {
+                            fs::remove_file(&trailing_path).map_err(|err| {
+                                format!("移除旧硬链接分卷 {trailing_name} 失败（可能被其他程序占用）：{err}")
+                            })?;
+                            removed_hardlink = Some(trailing_name);
+                        } else {
+                            has_standalone_trailing_shard = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let group = find_split_group_impl(primary_path);
+    Ok(PreparePleMountResult {
+        removed_hardlink,
+        has_standalone_trailing_shard,
+        group,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnlinkSplitShardResult {
+    pub(crate) removed_file: String,
+    pub(crate) group: Option<DetectedSplitGroup>,
+}
+
+pub(crate) fn unlink_split_shard_impl(
+    primary_path: &Path,
+    part_index: u32,
+) -> Result<UnlinkSplitShardResult, String> {
+    if part_index <= 1 {
+        return Err("第 1 卷为主模型文件，不能通过清除硬链接移除".into());
+    }
+    let ref_name = primary_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "主模型路径无效".to_string())?;
+    let parent = primary_path
+        .parent()
+        .ok_or_else(|| "无法解析主模型所在目录".to_string())?;
+    let (target_filename, total_parts) = build_split_part_filename(ref_name, part_index)
+        .ok_or_else(|| format!("无法按分卷规范定位第 {part_index} 卷目标文件名（参考：{ref_name}）"))?;
+    if part_index > total_parts {
+        return Err(format!("分卷序号超出范围：{part_index} / {total_parts}"));
+    }
+    let target_path = parent.join(&target_filename);
+    if !target_path.is_file() {
+        return Err(format!("第 {part_index} 卷文件不存在：{target_filename}"));
+    }
+    // 安全防线：仅允许移除真正的硬链接入口（引用计数 >= 2），绝不误删磁盘上的唯一独立文件
+    if file_hardlink_count(&target_path).unwrap_or(1) < 2 {
+        return Err(format!(
+            "第 {part_index} 卷（{target_filename}）是独立文件而非硬链接，为避免误删唯一数据已拦截"
+        ));
+    }
+    fs::remove_file(&target_path).map_err(|err| {
+        format!("清除第 {part_index} 卷硬链接失败（可能被其他程序占用）：{err}")
+    })?;
+    let group = find_split_group_impl(primary_path);
+    Ok(UnlinkSplitShardResult {
+        removed_file: target_filename,
+        group,
+    })
+}
+
+/// 清除通过硬链接创建的分卷入口（仅解链 nNumberOfLinks >= 2 的硬链接，保留原始共享文件）
+#[tauri::command]
+pub(crate) async fn unlink_split_shard(
+    state: State<'_, ProcessState>,
+    model_id: Option<String>,
+    primary_path: String,
+    part_index: u32,
+) -> Result<UnlinkSplitShardResult, String> {
+    if let Some(mid) = model_id.as_deref() {
+        if let Ok(guard) = state.0.lock() {
+            if let Some(proc) = guard.as_ref() {
+                if proc.status.model_id.as_deref() == Some(mid) {
+                    return Err("目标模型正在运行中，请先停止服务后再清除硬链接分卷".into());
+                }
+            }
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        unlink_split_shard_impl(Path::new(&primary_path), part_index)
+    })
+    .await
+    .map_err(|e| format!("清除硬链接分卷任务异常中断：{e}"))?
+}
+
+/// 挂载外置 PLE 前校验 GGUF 完整性，并与旧硬链接尾卷实现「二选一」互斥（安全解链硬链接尾卷，保留原始共享文件）
+#[tauri::command]
+pub(crate) async fn prepare_ple_mount(
+    state: State<'_, ProcessState>,
+    model_id: Option<String>,
+    primary_path: String,
+    ple_path: String,
+) -> Result<PreparePleMountResult, String> {
+    if let Some(mid) = model_id.as_deref() {
+        if let Ok(guard) = state.0.lock() {
+            if let Some(proc) = guard.as_ref() {
+                if proc.status.model_id.as_deref() == Some(mid) {
+                    return Err("目标模型正在运行中，请先停止服务后再修改外置 PLE 挂载".into());
+                }
+            }
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        prepare_ple_mount_impl(Path::new(&primary_path), Path::new(&ple_path))
+    })
+    .await
+    .map_err(|e| format!("外置 PLE 挂载预处理任务异常中断：{e}"))?
+}
+
 /// 手动关联或替换分卷 GGUF 的指定分片（同盘优先零空间硬链接，跨盘在用户确认后安全复制）。
 #[tauri::command]
 pub(crate) async fn link_split_shard(
@@ -1297,9 +1515,15 @@ pub(crate) fn find_split_shard_candidates_impl(
     let Some(ref_name) = primary_path.file_name().and_then(|n| n.to_str()) else {
         return Vec::new();
     };
-    let Some((primary_prefix, _, _)) = parse_split_filename(ref_name) else {
-        return Vec::new();
-    };
+    let primary_prefix = parse_split_filename(ref_name)
+        .map(|(p, _, _)| p)
+        .unwrap_or_else(|| {
+            ref_name
+                .strip_suffix(".gguf")
+                .or_else(|| ref_name.strip_suffix(".GGUF"))
+                .unwrap_or(ref_name)
+                .to_string()
+        });
     let primary_parent = primary_path.parent();
     let target_name_lower = build_split_part_filename(ref_name, part_index)
         .map(|(n, _)| n.to_ascii_lowercase());
@@ -1495,6 +1719,7 @@ mod tests {
             accent: "violet".into(),
             tags: Vec::new(),
             metadata_source: None,
+            ple_path: None,
             split_info: if parts.is_empty() {
                 None
             } else {
@@ -1671,6 +1896,58 @@ mod tests {
         fs::remove_file(&replaced.target_path).unwrap();
         assert!(other_part2.is_file());
         assert!(ngram.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_ple_mount_unlinks_hardlinked_trailing_shard_and_keeps_standalone() {
+        let root = std::env::temp_dir().join(format!("cookllm-ple-excl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("Qwen4");
+        let ngram_dir = model_dir.join("ngram");
+        fs::create_dir_all(&ngram_dir).unwrap();
+
+        let valid = minimal_valid_gguf_bytes();
+        let part1 = model_dir.join("Qwen4-IQ3_S-00001-of-00002.gguf");
+        let ngram_bf16 = ngram_dir.join("Qwen4-ngram-BF16.gguf");
+        let ngram_q8 = ngram_dir.join("Qwen4-ngram-Q8_0.gguf");
+        fs::write(&part1, &valid).unwrap();
+        fs::write(&ngram_bf16, &valid).unwrap();
+        fs::write(&ngram_q8, &valid).unwrap();
+
+        // 先通过硬链接关联第 2 卷
+        let linked = link_split_shard_impl(&part1, 2, &ngram_bf16, false, false).unwrap();
+        assert_eq!(linked.mode, "hardlink");
+        let part2 = model_dir.join("Qwen4-IQ3_S-00002-of-00002.gguf");
+        assert!(part2.is_file());
+
+        // 切换为参数挂载 PLE：应自动解链硬链接第 2 卷，且原 ngram 文件保持完好
+        let prep = prepare_ple_mount_impl(&part1, &ngram_q8).unwrap();
+        assert_eq!(prep.removed_hardlink.as_deref(), Some("Qwen4-IQ3_S-00002-of-00002.gguf"));
+        assert!(!prep.has_standalone_trailing_shard);
+        assert!(!part2.exists());
+        assert!(ngram_bf16.is_file());
+        assert!(ngram_q8.is_file());
+
+        // 若第 2 卷为独立文件（非硬链接），不应自动删除
+        fs::write(&part2, &valid).unwrap();
+        let prep_standalone = prepare_ple_mount_impl(&part1, &ngram_q8).unwrap();
+        assert!(prep_standalone.removed_hardlink.is_none());
+        assert!(prep_standalone.has_standalone_trailing_shard);
+        assert!(part2.is_file());
+
+        // 手动清除硬链接接口：独立文件应被安全拦截；第 1 卷应被拦截；真正硬链接应成功清除且保留原文件
+        assert!(unlink_split_shard_impl(&part1, 1).is_err());
+        assert!(unlink_split_shard_impl(&part1, 2).is_err());
+        assert!(part2.is_file());
+
+        let relinked = link_split_shard_impl(&part1, 2, &ngram_bf16, true, false).unwrap();
+        assert_eq!(relinked.mode, "hardlink");
+        let unlinked = unlink_split_shard_impl(&part1, 2).unwrap();
+        assert_eq!(unlinked.removed_file, "Qwen4-IQ3_S-00002-of-00002.gguf");
+        assert!(!part2.exists());
+        assert!(ngram_bf16.is_file());
 
         let _ = fs::remove_dir_all(&root);
     }

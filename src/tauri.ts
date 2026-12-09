@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { APP_REPO, APP_VERSION, DEFAULT_NINFER_CONVERTER_REPO, PROJECT_URL } from "./data";
 import { isNewerVersion } from "./utils";
-import type { AppConfig, DiskUsage, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, PerformanceStats, ProxyMode, ServerStatus } from "./types";
+import type { AppConfig, ConvertTargetFormat, DiskUsage, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, PerformanceStats, ProxyMode, ServerStatus } from "./types";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -29,12 +29,14 @@ export async function validateModelReady(
   modelPath: string,
   mmprojPath?: string,
   draftPath?: string,
+  plePath?: string,
 ): Promise<string> {
   if (!isTauri()) return modelPath;
   return invoke<string>("validate_model_ready", {
     modelPath,
     mmprojPath: mmprojPath?.trim() || null,
     draftPath: draftPath?.trim() || null,
+    plePath: plePath?.trim() || null,
   });
 }
 
@@ -231,6 +233,8 @@ export interface GgufMeta {
   contextLength: number;
   /** 模型文件字节数，供显存估算 */
   weightsBytes: number;
+  /** Basalt 专属：PLE / Engram 嵌入表实际字节数（0 表示无表或非 .basalt） */
+  pleTableBytes?: number;
 }
 
 /** 读取 GGUF 文件头。浏览器模式或读取失败时返回空字段，调用方继续用文件名兜底。 */
@@ -250,6 +254,7 @@ const EMPTY_GGUF_META: GgufMeta = {
   headDim: 0,
   contextLength: 0,
   weightsBytes: 0,
+  pleTableBytes: 0,
 };
 
 export async function inspectGguf(path: string): Promise<GgufMeta> {
@@ -316,6 +321,47 @@ export async function linkSplitShard(input: {
     sourcePath: input.sourcePath,
     overwrite: input.overwrite ?? false,
     allowCopyFallback: input.allowCopyFallback ?? false,
+  });
+}
+
+export interface PreparePleMountResult {
+  removedHardlink?: string | null;
+  hasStandaloneTrailingShard: boolean;
+  group?: DetectedSplitGroup | null;
+}
+
+export interface UnlinkSplitShardResult {
+  removedFile: string;
+  group?: DetectedSplitGroup | null;
+}
+
+/** 清除通过硬链接创建的分卷入口（仅允许解链真正硬链接，保留原始共享文件） */
+export async function unlinkSplitShard(input: {
+  modelId?: string;
+  primaryPath: string;
+  partIndex: number;
+}): Promise<UnlinkSplitShardResult> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  return invoke<UnlinkSplitShardResult>("unlink_split_shard", {
+    modelId: input.modelId ?? null,
+    primaryPath: input.primaryPath,
+    partIndex: input.partIndex,
+  });
+}
+
+/** 挂载外置 PLE 前校验 GGUF 完整性，并与旧硬链接尾卷二选一互斥（安全解链硬链接尾卷） */
+export async function preparePleMount(input: {
+  modelId?: string;
+  primaryPath: string;
+  plePath: string;
+}): Promise<PreparePleMountResult> {
+  if (!isTauri()) {
+    return { removedHardlink: null, hasStandaloneTrailingShard: false, group: null };
+  }
+  return invoke<PreparePleMountResult>("prepare_ple_mount", {
+    modelId: input.modelId ?? null,
+    primaryPath: input.primaryPath,
+    plePath: input.plePath,
   });
 }
 
@@ -764,6 +810,7 @@ export async function getNinferConverterStatus(): Promise<NinferConverterStatus>
       ready: false,
       installDir: "",
       repo: DEFAULT_NINFER_CONVERTER_REPO,
+      supportsQwen4: false,
       issues: ["仅 Tauri 桌面端可用"],
     };
   }
@@ -818,6 +865,10 @@ export async function inspectGgufForNinfer(path: string): Promise<NinferConvertI
       compatible: false,
       blockReason: "仅 Tauri 桌面端可用",
       warnings: [],
+      basaltCompatible: false,
+      basaltBlockReason: "仅 Tauri 桌面端可用",
+      basaltWarnings: [],
+      basaltNeedsHfDir: false,
       architecture: "",
       parameters: "",
       hiddenSize: 0,
@@ -832,6 +883,9 @@ export async function inspectGgufForNinfer(path: string): Promise<NinferConvertI
       hasMtp: false,
       hasChatTemplate: false,
       hasTokenizerKv: false,
+      isMoe: false,
+      expertCount: 0,
+      requiresNgram: false,
       unsupportedTensors: [],
       tensorCount: 0,
     };
@@ -844,11 +898,29 @@ export async function fetchHfAuxConfigs(repo: string, source: "hf" | "ms" = "hf"
   return invoke<NinferAuxConfigFetchResult>("fetch_hf_aux_configs", { repo, source });
 }
 
-export async function pickNinferOutputFile(defaultName?: string, defaultDir?: string): Promise<string> {
+export async function downloadDflash2Drafter(
+  repo: string,
+  source: "hf" | "ms" = "hf",
+): Promise<NinferAuxConfigFetchResult> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  return invoke<NinferAuxConfigFetchResult>("download_dflash2_drafter", { repo, source });
+}
+
+export async function cancelDflash2Download(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cancel_dflash2_download");
+}
+
+export async function pickNinferOutputFile(
+  defaultName?: string,
+  defaultDir?: string,
+  targetFormat?: ConvertTargetFormat,
+): Promise<string> {
   if (!isTauri()) return "";
   return invoke<string>("pick_ninfer_output_file", {
     defaultName: defaultName ?? null,
     defaultDir: defaultDir ?? null,
+    targetFormat: targetFormat ?? null,
   });
 }
 
@@ -878,6 +950,13 @@ export async function onNinferConverterDownloadProgress(
 ): Promise<UnlistenFn | undefined> {
   if (!isTauri()) return undefined;
   return listen<NinferConverterDownloadProgress>("ninfer-converter-download-progress", (e) => handler(e.payload));
+}
+
+export async function onDflash2DownloadProgress(
+  handler: (payload: NinferConverterDownloadProgress) => void,
+): Promise<UnlistenFn | undefined> {
+  if (!isTauri()) return undefined;
+  return listen<NinferConverterDownloadProgress>("dflash2-download-progress", (e) => handler(e.payload));
 }
 
 export async function onNinferConvertProgress(

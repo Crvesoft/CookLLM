@@ -456,97 +456,109 @@ pub(crate) fn collect_server_candidates(root: &Path, dir: &Path, depth: usize, o
 
 /// 选择本机 llama.cpp 构建或安装目录，智能定位或返回多个候选程序。
 #[tauri::command]
-pub(crate) fn pick_server_dir(app: AppHandle) -> Result<PickServerResult, String> {
-    let Some(file_path) = app.dialog().file().blocking_pick_folder() else {
-        return Ok(PickServerResult {
-            status: "cancelled".into(),
-            candidates: Vec::new(),
-            selected_path: None,
-        });
-    };
-    let Some(folder) = file_path.as_path() else {
-        return Ok(PickServerResult {
-            status: "cancelled".into(),
-            candidates: Vec::new(),
-            selected_path: None,
-        });
-    };
+pub(crate) async fn pick_server_dir(app: AppHandle) -> Result<PickServerResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file_path) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(PickServerResult {
+                status: "cancelled".into(),
+                candidates: Vec::new(),
+                selected_path: None,
+            });
+        };
+        let Some(folder) = file_path.as_path() else {
+            return Ok(PickServerResult {
+                status: "cancelled".into(),
+                candidates: Vec::new(),
+                selected_path: None,
+            });
+        };
 
-    let mut candidates = Vec::new();
-    collect_server_candidates(folder, folder, 0, &mut candidates);
+        let mut candidates = Vec::new();
+        collect_server_candidates(folder, folder, 0, &mut candidates);
 
-    if candidates.is_empty() {
-        return Ok(PickServerResult {
-            status: "none".into(),
-            candidates: Vec::new(),
-            selected_path: None,
-        });
-    }
-
-    // 排序策略：
-    // 1. 官方标准名 llama-server.exe / llama-server 绝对优先；
-    // 2. 相对路径浅优先（根目录下的优先于深层子目录 / 副本）；
-    // 3. 字典序
-    candidates.sort_by(|a, b| {
-        let is_std_a = a.name.eq_ignore_ascii_case("llama-server.exe") || a.name == "llama-server";
-        let is_std_b = b.name.eq_ignore_ascii_case("llama-server.exe") || b.name == "llama-server";
-        if is_std_a != is_std_b {
-            return if is_std_a { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+        if candidates.is_empty() {
+            return Ok(PickServerResult {
+                status: "none".into(),
+                candidates: Vec::new(),
+                selected_path: None,
+            });
         }
-        let depth_a = a.rel_path.split(['/', '\\']).count();
-        let depth_b = b.rel_path.split(['/', '\\']).count();
-        depth_a.cmp(&depth_b).then_with(|| a.name.cmp(&b.name))
-    });
 
-    // 统计有多少种【不同名称】的 Server 程序
-    let distinct_names: std::collections::HashSet<_> = candidates
-        .iter()
-        .map(|c| c.name.to_lowercase())
-        .collect();
-
-    // 若所有候选文件的程序名称相同（例如只有原版 llama-server.exe，或工程根目录与 build/ 产物重名）：
-    // 自动选取最优的一个（最浅层/标准名），零弹窗直接应用！
-    if distinct_names.len() <= 1 {
-        let path = candidates[0].path.clone();
-        Ok(PickServerResult {
-            status: "selected".into(),
-            candidates,
-            selected_path: Some(path),
-        })
-    } else {
-        // 确实存在多种不同名称的分支程序（如 llama-server.exe 与 llama-kvmem-server.exe 并存）：
-        // 此时按程序名去重，仅为每种分支保留最优的一条候选供用户点选
-        let mut seen = std::collections::HashSet::new();
-        let mut unique_candidates = Vec::new();
-        for c in candidates {
-            if seen.insert(c.name.to_lowercase()) {
-                unique_candidates.push(c);
+        // 排序策略：
+        // 1. 官方标准名 llama-server.exe / llama-server 绝对优先；
+        // 2. 相对路径浅优先（根目录下的优先于深层子目录 / 副本）；
+        // 3. 字典序
+        candidates.sort_by(|a, b| {
+            let is_std_a = a.name.eq_ignore_ascii_case("llama-server.exe") || a.name == "llama-server";
+            let is_std_b = b.name.eq_ignore_ascii_case("llama-server.exe") || b.name == "llama-server";
+            if is_std_a != is_std_b {
+                return if is_std_a {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
             }
+            let depth_a = a.rel_path.split(['/', '\\']).count();
+            let depth_b = b.rel_path.split(['/', '\\']).count();
+            depth_a.cmp(&depth_b).then_with(|| a.name.cmp(&b.name))
+        });
+
+        // 统计有多少种【不同名称】的 Server 程序
+        let distinct_names: std::collections::HashSet<_> = candidates
+            .iter()
+            .map(|c| c.name.to_lowercase())
+            .collect();
+
+        // 若所有候选文件的程序名称相同（例如只有原版 llama-server.exe，或工程根目录与 build/ 产物重名）：
+        // 自动选取最优的一个（最浅层/标准名），零弹窗直接应用！
+        if distinct_names.len() <= 1 {
+            let path = candidates[0].path.clone();
+            Ok(PickServerResult {
+                status: "selected".into(),
+                candidates,
+                selected_path: Some(path),
+            })
+        } else {
+            // 确实存在多种不同名称的分支程序（如 llama-server.exe 与 llama-kvmem-server.exe 并存）：
+            // 此时按程序名去重，仅为每种分支保留最优的一条候选供用户点选
+            let mut seen = std::collections::HashSet::new();
+            let mut unique_candidates = Vec::new();
+            for c in candidates {
+                if seen.insert(c.name.to_lowercase()) {
+                    unique_candidates.push(c);
+                }
+            }
+            Ok(PickServerResult {
+                status: "multiple".into(),
+                candidates: unique_candidates,
+                selected_path: None,
+            })
         }
-        Ok(PickServerResult {
-            status: "multiple".into(),
-            candidates: unique_candidates,
-            selected_path: None,
-        })
-    }
+    })
+    .await
+    .map_err(|e| format!("选择引擎目录中断：{e}"))?
 }
 
 /// 直接选择具体的 server 可执行文件（如 llama-server.exe、llama-kvmem-server.exe 等）。
 /// 用户取消时返回空串。
 #[tauri::command]
-pub(crate) fn pick_server_file(app: AppHandle) -> Result<String, String> {
-    let mut builder = app.dialog().file();
-    #[cfg(windows)]
-    {
-        builder = builder.add_filter("可执行程序 (*.exe)", &["exe"]);
-    }
-    let Some(file_path) = builder.blocking_pick_file() else {
-        return Ok(String::new());
-    };
-    let Some(path) = file_path.as_path() else {
-        return Ok(String::new());
-    };
-    Ok(path.to_string_lossy().to_string())
+pub(crate) async fn pick_server_file(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file();
+        #[cfg(windows)]
+        {
+            builder = builder.add_filter("可执行程序 (*.exe)", &["exe"]);
+        }
+        let Some(file_path) = builder.blocking_pick_file() else {
+            return Ok(String::new());
+        };
+        let Some(path) = file_path.as_path() else {
+            return Ok(String::new());
+        };
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("选择引擎文件中断：{e}"))?
 }
 
 /* ==================== 阶段三：llama.cpp 获取、解压与原子覆盖 ==================== */

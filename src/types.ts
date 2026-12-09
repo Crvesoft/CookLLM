@@ -47,6 +47,8 @@ export interface ModelAsset {
   metadataSource?: "gguf" | "ninfer" | "basalt" | "filename";
   /** 分卷 GGUF 信息（单文件时为 undefined） */
   splitInfo?: ModelSplitInfo;
+  /** 外置 PLE / N-gram 共享嵌入表路径（非空时启动 llama.cpp 传递 --ple，PolyStrata 传递 --ple-gguf；零硬链接可一键切换精度） */
+  plePath?: string;
 }
 
 export interface ModelSplitInfo {
@@ -548,6 +550,7 @@ export interface ActiveDownload {
 export type LabFeatureId = "convert";
 export type ConvertSubView = "models" | "history";
 export type AuxMode = "fetch" | "auto" | "local";
+export type ConvertTargetFormat = "ninfer" | "basalt";
 
 export interface NinferConverterStatus {
   installed: boolean;
@@ -556,7 +559,10 @@ export interface NinferConverterStatus {
   repo: string;
   localVersion?: string | null;
   upstreamCommit?: string | null;
+  basaltCommit?: string | null;
   pythonPath?: string | null;
+  supportsQwen4?: boolean;
+  supportsBasalt?: boolean;
   issues: string[];
 }
 
@@ -585,6 +591,11 @@ export interface NinferConvertInspection {
   compatible: boolean;
   blockReason?: string | null;
   warnings: string[];
+  basaltCompatible?: boolean;
+  basaltBlockReason?: string | null;
+  basaltWarnings?: string[];
+  basaltNeedsHfDir?: boolean;
+  basaltBf16ProjTensors?: string[];
   architecture: string;
   parameters: string;
   hiddenSize: number;
@@ -599,7 +610,14 @@ export interface NinferConvertInspection {
   hasMtp: boolean;
   hasChatTemplate: boolean;
   hasTokenizerKv: boolean;
+  isMoe?: boolean;
+  expertCount?: number;
+  requiresNgram?: boolean;
+  detectedNgramPath?: string | null;
+  recommendedRecipe?: string | null;
   recommendedHfRepo?: string | null;
+  recommendedDflash2Repo?: string | null;
+  detectedDflash2Path?: string | null;
   splitInfo?: {
     prefix: string;
     total: number;
@@ -628,11 +646,19 @@ export interface NinferConvertOptions {
   auxDir?: string;
   autoReconstruct: boolean;
   includeMtp: boolean;
+  ngramPath?: string;
+  mtpPath?: string;
   visionPath?: string;
   dflash2Path?: string;
   chatTemplatePath?: string;
   proposal: boolean;
   recipe?: string;
+  targetFormat?: ConvertTargetFormat;
+  sectionsFromPath?: string;
+  compatBf16?: boolean;
+  quantizeBf16ProjQ8?: boolean;
+  dsparkPath?: string;
+  dflyPath?: string;
 }
 
 export interface NinferConvertProgress {
@@ -664,6 +690,7 @@ export interface NinferConvertHistoryItem {
   includeMtp?: boolean;
   visionPath?: string;
   recipe?: string;
+  targetFormat?: ConvertTargetFormat;
   error?: string;
   durationSec?: number;
   createdAt: number;

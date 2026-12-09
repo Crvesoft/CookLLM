@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
+use crate::config::AppConfig;
 use crate::now_ms;
 
 use super::{
@@ -8,12 +9,12 @@ use super::{
         resolve_custom_install_dir,
     },
     convert::parse_tensor_progress_line,
-    exe_install_dir,
+    effective_converter_repo, exe_install_dir,
     inspect::{
         extract_model_repo_from_url, inspect_gguf_for_ninfer_impl, recommend_qwen_aux_repo,
         GgufScalar, ParsedGgufHeader,
     },
-    normalize_github_repo,
+    normalize_github_repo, DEFAULT_CONVERTER_REPO,
 };
 
 fn write_test_gguf(
@@ -108,10 +109,19 @@ fn install_extracted_bundle_and_custom_dir_resolution_work() {
         "\u{feff}{\"version\":\"v1.0.1\",\"upstreamCommit\":\"5fe3107abcdef\"}",
     )
     .unwrap();
-    let st = build_converter_status(&target, "Crvesoft/cookllm-ninfer-converter".into());
+    let st = build_converter_status(&target, DEFAULT_CONVERTER_REPO.into());
     assert!(st.ready);
+    assert!(!st.supports_basalt);
     assert_eq!(st.local_version.as_deref(), Some("v1.0.1"));
     assert_eq!(normalize_version_str("v1.0.1"), normalize_version_str("1.0.1"));
+
+    // Adding basalt converter files sets supports_basalt = true
+    let basalt_conv = target.join("basalt").join("tools").join("convert");
+    fs::create_dir_all(&basalt_conv).unwrap();
+    fs::write(target.join("cookllm_convert_basalt.py"), b"# stub").unwrap();
+    fs::write(basalt_conv.join("convert.py"), b"# stub").unwrap();
+    let st2 = build_converter_status(&target, DEFAULT_CONVERTER_REPO.into());
+    assert!(st2.supports_basalt);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -160,8 +170,8 @@ fn recommend_qwen_aux_repo_detects_38_and_swift() {
 #[test]
 fn normalize_github_repo_accepts_slug_and_url() {
     assert_eq!(
-        normalize_github_repo("Crvesoft/cookllm-ninfer-converter").unwrap(),
-        "Crvesoft/cookllm-ninfer-converter"
+        normalize_github_repo("Crvesoft/cookllm-converter").unwrap(),
+        "Crvesoft/cookllm-converter"
     );
     assert_eq!(
         normalize_github_repo("https://github.com/Crvesoft/my-conv.git/").unwrap(),
@@ -169,6 +179,13 @@ fn normalize_github_repo_accepts_slug_and_url() {
     );
     assert!(normalize_github_repo("invalid").is_err());
     assert!(normalize_github_repo("a/b/c").is_err());
+
+    // Legacy default repo auto-migrates to Crvesoft/cookllm-converter
+    let mut cfg = AppConfig::default();
+    cfg.ninfer_converter_repo = Some("Crvesoft/cookllm-ninfer-converter".into());
+    assert_eq!(effective_converter_repo(&cfg), "Crvesoft/cookllm-converter");
+    cfg.ninfer_converter_repo = Some("custom/my-converter".into());
+    assert_eq!(effective_converter_repo(&cfg), "custom/my-converter");
 }
 
 #[test]
@@ -198,6 +215,7 @@ fn inspect_gguf_for_ninfer_accepts_valid_qwen35_dense() {
     let res = inspect_gguf_for_ninfer_impl(&p.to_string_lossy()).unwrap();
     let _ = fs::remove_file(&p);
     assert!(res.compatible, "unexpected block: {:?}", res.block_reason);
+    assert!(!res.basalt_compatible);
     assert_eq!(res.block_count, 32);
     assert!(res.has_mtp);
     assert!(res.has_tokenizer_kv);
@@ -227,7 +245,7 @@ fn inspect_gguf_for_ninfer_rejects_moe_and_unsupported_arch() {
 
 #[test]
 fn inspect_gguf_for_ninfer_rejects_unsupported_quant_type() {
-    let p = std::env::temp_dir().join("cookllm-test-q4_0.gguf");
+    let p = std::env::temp_dir().join("cookllm-test-q4_1.gguf");
     write_test_gguf(
         &p,
         "qwen35",
@@ -244,12 +262,121 @@ fn inspect_gguf_for_ninfer_rejects_unsupported_quant_type() {
             ("qwen35.ssm.conv_kernel", 4),
             ("qwen35.full_attention_interval", 4),
         ],
-        &[("token_embd.weight", &[248320, 5120], 2)], // Q4_0 unsupported
+        &[("token_embd.weight", &[248320, 5120], 3)], // Q4_1 unsupported
     );
     let res = inspect_gguf_for_ninfer_impl(&p.to_string_lossy()).unwrap();
     let _ = fs::remove_file(&p);
     assert!(!res.compatible);
     assert_eq!(res.unsupported_tensors.len(), 1);
+}
+
+#[test]
+fn inspect_gguf_for_ninfer_accepts_qwen4exp_moe_and_detects_ngram() {
+    let root = std::env::temp_dir().join(format!("cookllm-test-qwen4-moe-{}", now_ms()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let shard1 = root.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf");
+    let ngram = root.join("Qwen4-35B-A3B-ngram-BF16.gguf");
+
+    write_test_gguf(
+        &shard1,
+        "qwen4exp",
+        &[
+            ("qwen4exp.embedding_length", 2048),
+            ("qwen4exp.expert_feed_forward_length", 512),
+            ("qwen4exp.block_count", 41), // 40 text layers + 1 MTP layer
+            ("qwen4exp.nextn_predict_layers", 1),
+            ("qwen4exp.attention.head_count", 16),
+            ("qwen4exp.attention.head_count_kv", 2),
+            ("qwen4exp.attention.key_length", 256),
+            ("qwen4exp.ssm.group_count", 16),
+            ("qwen4exp.ssm.time_step_rank", 32),
+            ("qwen4exp.ssm.state_size", 128),
+            ("qwen4exp.ssm.conv_kernel", 4),
+            ("qwen4exp.full_attention_interval", 4),
+            ("qwen4exp.expert_count", 256),
+            ("qwen4exp.ple.ngram_size", 3),
+        ],
+        &[
+            ("token_embd.weight", &[248320, 2048], 8),          // Q8_0
+            ("blk.2.ple.conv1d.weight", &[4, 2048], 30),        // BF16
+            ("blk.40.nextn.eh_proj.weight", &[2048, 4096], 21), // IQ3_S
+        ],
+    );
+    write_test_gguf(
+        &ngram,
+        "qwen4exp",
+        &[],
+        &[("per_layer_token_embd.weight", &[10000384, 128], 30)],
+    );
+
+    // 仅缺少第 2 卷（N-gram 表）时应放行，并自动发现同目录独立的 ngram-BF16.gguf
+    let res = inspect_gguf_for_ninfer_impl(&shard1.to_string_lossy()).unwrap();
+    assert!(res.compatible, "unexpected block: {:?}", res.block_reason);
+    assert!(res.basalt_compatible, "unexpected basalt block: {:?}", res.basalt_block_reason);
+    assert!(res.is_moe);
+    assert_eq!(res.expert_count, 256);
+    assert_eq!(res.block_count, 40);
+    assert!(res.has_mtp);
+    assert!(res.requires_ngram);
+    assert_eq!(res.recommended_recipe.as_deref(), Some("qwen4_gguf"));
+    assert_eq!(res.recommended_hf_repo.as_deref(), Some("Qwen/Qwen4-35B-A3B"));
+    assert_eq!(
+        res.recommended_dflash2_repo.as_deref(),
+        Some("RadixArk/Qwen4-35B-A3B-Dflash2")
+    );
+    assert_eq!(
+        res.detected_ngram_path.as_deref(),
+        Some(ngram.to_string_lossy().as_ref())
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inspect_gguf_recognizes_basalt_only_architectures() {
+    let p_ds = std::env::temp_dir().join("cookllm-test-deepseek41.gguf");
+    write_test_gguf(
+        &p_ds,
+        "deepseek41",
+        &[
+            ("deepseek41.embedding_length", 2048),
+            ("deepseek41.block_count", 40),
+            ("deepseek41.expert_count", 384),
+            ("deepseek41.ple.ngram_size", 3),
+        ],
+        &[
+            ("token_embd.weight", &[129280, 2048], 8),
+            ("per_layer_token_embd.weight", &[1000000, 256], 20),
+        ],
+    );
+    let res_ds = inspect_gguf_for_ninfer_impl(&p_ds.to_string_lossy()).unwrap();
+    let _ = fs::remove_file(&p_ds);
+    assert!(!res_ds.compatible);
+    assert!(res_ds.basalt_compatible, "unexpected basalt block: {:?}", res_ds.basalt_block_reason);
+    assert!(res_ds.is_moe);
+    assert_eq!(res_ds.expert_count, 384);
+    assert!(res_ds.requires_ngram);
+    assert!(!res_ds.basalt_needs_hf_dir);
+
+    let p_hy = std::env::temp_dir().join("cookllm-test-hy4flash.gguf");
+    write_test_gguf(
+        &p_hy,
+        "hy_v4_flash",
+        &[
+            ("hy_v4_flash.embedding_length", 2048),
+            ("hy_v4_flash.block_count", 42),
+            ("hy_v4_flash.nextn_predict_layers", 1),
+        ],
+        &[("token_embd.weight", &[128000, 2048], 8)],
+    );
+    let res_hy = inspect_gguf_for_ninfer_impl(&p_hy.to_string_lossy()).unwrap();
+    let _ = fs::remove_file(&p_hy);
+    assert!(!res_hy.compatible);
+    assert!(res_hy.basalt_compatible);
+    assert!(res_hy.basalt_needs_hf_dir);
+    assert_eq!(res_hy.recommended_hf_repo.as_deref(), Some("tencent/Hy4-flash"));
 }
 
 #[test]

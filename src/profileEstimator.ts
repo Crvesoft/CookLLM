@@ -11,6 +11,8 @@ export interface GgufCapacity {
   headDim: number;
   contextLength: number;
   weightsBytes: number;
+  /** Basalt 专属：PLE / Engram n-gram 嵌入表实际字节数（0 表示无表，undefined 表示未知） */
+  pleTableBytes?: number;
 }
 
 export interface EstimatorHardware {

@@ -121,6 +121,7 @@ export default function AutoProfileModal({
           headDim: nextMeta.headDim,
           contextLength: nextMeta.contextLength,
           weightsBytes: nextMeta.weightsBytes,
+          pleTableBytes: nextMeta.pleTableBytes,
         });
       }
       setHardware(nextHardware);
@@ -581,10 +582,12 @@ export default function AutoProfileModal({
                               <span>{t("autoProfile.specPleIo")}</span>
                               <b>
                                 {estimate.basaltPleIo === "ram"
-                                  ? (estimate.basaltResidentBudgetGib
-                                    ? `${t("autoProfile.basaltPleRam")} · ${estimate.basaltResidentBudgetGib}G`
+                                  ? (estimate.pleTableMb > 0
+                                    ? `${t("autoProfile.basaltPleRam")} · ${gb(estimate.pleTableMb)}G`
                                     : t("autoProfile.basaltPleRam"))
-                                  : t("autoProfile.basaltPleAuto")}
+                                  : (estimate.pleTableMb > 0
+                                    ? `${t("autoProfile.basaltPleAuto")} · ${gb(estimate.pleTableMb)}G`
+                                    : t("autoProfile.basaltPleAuto"))}
                               </b>
                             </div>
                             <div className="auto-spec">

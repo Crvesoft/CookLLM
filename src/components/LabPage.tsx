@@ -357,7 +357,12 @@ export default function LabPage({
                                     onClick={() => setConvertSubView("history")}
                                   >
                                     <Check size={11} />
-                                    {prevExists ? t("lab.convertedChip") : t("lab.convertedPastChip")}
+                                    {prevExists
+                                      ? (prevSuccess.targetFormat === "basalt" ||
+                                          prevSuccess.outputPath.trim().toLowerCase().endsWith(".basalt"))
+                                        ? t("lab.convertedBasaltChip")
+                                        : t("lab.convertedChip")
+                                      : t("lab.convertedPastChip")}
                                   </button>
                                 )}
                                 {hasBoundVision && (

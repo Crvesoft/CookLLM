@@ -524,6 +524,7 @@ export function useNinferConvert({
             { path: result.outputPath, sizeBytes: result.sizeBytes, name: customInstanceName },
           ]);
         }
+        const resolvedFormat = options.targetFormat ?? "ninfer";
         await appendHistory({
           id: uid("conv"),
           sourcePath: options.ggufPath,
@@ -531,13 +532,14 @@ export function useNinferConvert({
           outputPath: result.outputPath,
           sizeBytes: result.sizeBytes,
           status: "success",
-          includeMtp: options.includeMtp,
+          includeMtp: resolvedFormat === "ninfer" ? options.includeMtp : false,
           visionPath: options.visionPath,
-          recipe: options.recipe || "auto",
+          recipe: resolvedFormat === "basalt" ? "basalt" : (options.recipe || "auto"),
+          targetFormat: resolvedFormat,
           durationSec: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
           createdAt: Date.now(),
         });
-        setToast(t("convert.successToast"));
+        setToast(resolvedFormat === "basalt" ? t("convert.successToastBasalt") : t("convert.successToast"));
         return result;
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : String(err);
@@ -545,15 +547,17 @@ export function useNinferConvert({
         const cleanMsg = isCancelled ? t("convert.cancelledError") : rawMsg;
         setConvertError(cleanMsg);
         if (!isCancelled) {
+          const resolvedFormat = options.targetFormat ?? "ninfer";
           await appendHistory({
             id: uid("conv"),
             sourcePath: options.ggufPath,
             sourceName,
             outputPath: options.outputPath,
             status: "failed",
-            includeMtp: options.includeMtp,
+            includeMtp: resolvedFormat === "ninfer" ? options.includeMtp : false,
             visionPath: options.visionPath,
-            recipe: options.recipe || "auto",
+            recipe: resolvedFormat === "basalt" ? "basalt" : (options.recipe || "auto"),
+            targetFormat: resolvedFormat,
             error: cleanMsg,
             durationSec: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
             createdAt: Date.now(),

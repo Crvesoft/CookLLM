@@ -73,6 +73,9 @@ export default function LabHistoryPanel({
         <div className="lab-history-list">
           {history.map((item) => {
             const isOk = item.status === "success";
+            const isBasaltItem =
+              item.targetFormat === "basalt" ||
+              item.outputPath.trim().toLowerCase().endsWith(".basalt");
             const outputExists = Boolean(
               isOk && existingOutputs.has(normalizePathKey(item.outputPath)),
             );
@@ -84,6 +87,9 @@ export default function LabHistoryPanel({
                     <span className={cn("convert-pill", isOk ? "ok" : "err")}>
                       {isOk ? <Check size={11} /> : <AlertTriangle size={11} />}
                       {isOk ? t("lab.historySuccess") : t("lab.historyFailed")}
+                    </span>
+                    <span className="convert-pill neutral">
+                      {isBasaltItem ? "Basalt" : "NInfer"}
                     </span>
                     <strong>{item.sourceName || fileName(item.sourcePath)}</strong>
                     {item.includeMtp && <span className="convert-pill neutral">MTP</span>}

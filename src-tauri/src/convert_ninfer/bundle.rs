@@ -35,6 +35,8 @@ struct BundleManifest {
     version: Option<String>,
     #[serde(default)]
     upstream_commit: Option<String>,
+    #[serde(default)]
+    basalt_commit: Option<String>,
 }
 
 fn is_windows_lock_or_perm_err(err: &std::io::Error) -> bool {
@@ -159,12 +161,29 @@ pub(super) fn build_converter_status(dir: &Path, repo: String) -> NinferConverte
             repo,
             local_version: None,
             upstream_commit: None,
+            basalt_commit: None,
             python_path: None,
-            issues: vec!["尚未安装 NInfer 转换整合包".into()],
+            supports_qwen4: false,
+            supports_basalt: false,
+            issues: vec!["尚未安装模型转换整合包".into()],
         };
     }
 
     if let Some(layout) = find_bundle_root_at(dir) {
+        let supports_qwen4 = layout
+            .root
+            .join("tools")
+            .join("convert")
+            .join("qwen4_exp_gguf.py")
+            .is_file();
+        let supports_basalt = layout.root.join("cookllm_convert_basalt.py").is_file()
+            && layout
+                .root
+                .join("basalt")
+                .join("tools")
+                .join("convert")
+                .join("convert.py")
+                .is_file();
         let manifest = read_bundle_manifest(&layout.root);
         let manifest_ver = manifest
             .as_ref()
@@ -182,8 +201,11 @@ pub(super) fn build_converter_status(dir: &Path, repo: String) -> NinferConverte
             install_dir: layout.root.to_string_lossy().to_string(),
             repo,
             local_version: manifest_ver.or(version_txt),
-            upstream_commit: manifest.and_then(|m| m.upstream_commit),
+            upstream_commit: manifest.as_ref().and_then(|m| m.upstream_commit.clone()),
+            basalt_commit: manifest.and_then(|m| m.basalt_commit),
             python_path: Some(layout.python_exe.to_string_lossy().to_string()),
+            supports_qwen4,
+            supports_basalt,
             issues: Vec::new(),
         };
     }
@@ -206,7 +228,10 @@ pub(super) fn build_converter_status(dir: &Path, repo: String) -> NinferConverte
         repo,
         local_version: None,
         upstream_commit: None,
+        basalt_commit: None,
         python_path: None,
+        supports_qwen4: false,
+        supports_basalt: false,
         issues,
     }
 }
@@ -266,7 +291,9 @@ fn parse_converter_asset(
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.strip_prefix("sha256:"))
                 .map(str::to_string);
-            let rank = if lower.contains("cookllm-ninfer-converter") && lower.contains("win") {
+            let rank = if (lower.contains("cookllm-converter") || lower.contains("cookllm-ninfer-converter"))
+                && lower.contains("win")
+            {
                 0
             } else if lower.contains("converter") && lower.contains("win") {
                 1
@@ -393,6 +420,9 @@ fn stream_download_converter_once(
     dest: &Path,
     app: &AppHandle,
 ) -> Result<u64, String> {
+    if cancel.cancelled() {
+        return Err("下载已取消".into());
+    }
     emit_conv_dl_progress(app, "download", 0, 0, 0, 0, "正在连接下载转换整合包...");
     let mut response = client
         .get(url)
@@ -680,7 +710,7 @@ pub(crate) async fn download_ninfer_converter(
         }
         save_config(app.clone(), config)?;
 
-        emit_conv_dl_progress(&app, "done", 100, 0, 0, 0, "NInfer 转换整合包已就绪");
+        emit_conv_dl_progress(&app, "done", 100, 0, 0, 0, "模型转换整合包已就绪");
         Ok(build_converter_status(&target_dir, target_repo))
     })
     .await
@@ -703,7 +733,7 @@ pub(crate) async fn import_ninfer_converter_zip(app: AppHandle) -> Result<Option
         app_for_pick
             .dialog()
             .file()
-            .add_filter("NInfer 转换整合包 (*.zip)", &["zip"])
+            .add_filter("CookLLM 转换整合包 (*.zip)", &["zip"])
             .blocking_pick_file()
             .and_then(|picked| picked.as_path().map(Path::to_path_buf))
     })

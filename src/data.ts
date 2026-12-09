@@ -7,8 +7,9 @@ export const APP_VERSION = "0.5.6";
 /** 项目信息：GitHub 仓库（owner/repo）与主页地址 */
 export const APP_REPO = "Crvesoft/CookLLM";
 export const PROJECT_URL = `https://github.com/${APP_REPO}`;
-/** NInfer 转换整合包默认官方发布仓库（可在实验室恢复默认） */
-export const DEFAULT_NINFER_CONVERTER_REPO = "Crvesoft/cookllm-ninfer-converter";
+/** 模型转换整合包默认官方发布仓库（NInfer + Basalt 统一包，可在实验室恢复默认） */
+export const DEFAULT_NINFER_CONVERTER_REPO = "Crvesoft/cookllm-converter";
+const LEGACY_NINFER_CONVERTER_REPO = "crvesoft/cookllm-ninfer-converter";
 
 /* ------------------------------------------------------------------ */
 /* 左侧导航栏配置：默认顺序、允许隐藏项与兼容解析                       */
@@ -705,6 +706,11 @@ export function migrateConfig(config: AppConfig): AppConfig {
     shortcuts.switchEngine = "Alt+Shift+E";
   }
 
+  const migratedConverterRepo =
+    config.ninferConverterRepo?.trim().toLowerCase() === LEGACY_NINFER_CONVERTER_REPO
+      ? undefined
+      : config.ninferConverterRepo;
+
   return {
     ...config,
     models,
@@ -712,6 +718,7 @@ export function migrateConfig(config: AppConfig): AppConfig {
     activeEngineId,
     shortcuts,
     labEnabled: typeof config.labEnabled === "boolean" ? config.labEnabled : true,
+    ninferConverterRepo: migratedConverterRepo,
     ninferConvertHistory: Array.isArray(config.ninferConvertHistory) ? config.ninferConvertHistory : undefined,
   };
 }

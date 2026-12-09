@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
 import { parseSplitShardName } from "../components/explore/vramFit";
-import { deleteRegisteredModelFiles, findSplitGroup, getHardwareInfo, inspectGguf, linkSplitShard, splitInfoFromGroup } from "../tauri";
-import type { LinkSplitShardResult, PickedFile } from "../tauri";
+import { deleteRegisteredModelFiles, findSplitGroup, getHardwareInfo, inspectGguf, linkSplitShard, preparePleMount, splitInfoFromGroup, unlinkSplitShard } from "../tauri";
+import type { LinkSplitShardResult, PickedFile, UnlinkSplitShardResult } from "../tauri";
 import type { AppConfig, ModelAsset, Profile, ServerStatus } from "../types";
 import { ACCENTS, fileName, modelTitle, parseQuantization } from "../utils";
 import type { PersistConfig, Translate } from "./types";
@@ -180,6 +180,7 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
         headDim: 0,
         contextLength: 0,
         weightsBytes: 0,
+        pleTableBytes: 0,
       }));
 
       // 文件头首个张量常是 Q6_K 输出层，K-quant 文件会被标错，文件名更能代表整体量化
@@ -194,6 +195,7 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
               headDim: meta.headDim,
               contextLength: meta.contextLength,
               weightsBytes: meta.weightsBytes,
+              pleTableBytes: meta.pleTableBytes,
             }
           : null,
         {
@@ -473,6 +475,8 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
         path: group.primaryPath,
         sizeBytes: group.totalBytes > 0 ? group.totalBytes : target.sizeBytes,
         splitInfo: splitInfoFromGroup(group),
+        // 硬链接模式与外置 PLE 参数挂载二选一互斥：硬链接关联分卷后自动清除外置 PLE
+        plePath: undefined,
       };
       if (!updated.splitInfo?.missingParts && target.metadataSource === "filename") {
         const meta = await inspectGguf(group.primaryPath).catch(() => null);
@@ -501,6 +505,91 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
     return result;
   };
 
+  /** 清除指定分卷的硬链接入口（仅允许移除真正的硬链接，保留原共享文件），同步更新分卷快照 */
+  const unlinkModelSplitShard = async (
+    modelId: string,
+    partIndex: number,
+  ): Promise<UnlinkSplitShardResult> => {
+    const currentConfig = configRef.current;
+    const target = currentConfig.models.find((item) => item.id === modelId);
+    if (!target) {
+      throw new Error(t("splitModal.modelNotFound"));
+    }
+    if (status.running && status.modelId === modelId) {
+      throw new Error(t("splitModal.stopFirst"));
+    }
+    const result = await unlinkSplitShard({
+      modelId,
+      primaryPath: target.path,
+      partIndex,
+    });
+    const group = result.group ?? (await findSplitGroup(target.path).catch(() => null));
+    const updated: ModelAsset = {
+      ...target,
+      path: group?.primaryPath ?? target.path,
+      sizeBytes: group && group.totalBytes > 0 ? group.totalBytes : target.sizeBytes,
+      splitInfo: group ? splitInfoFromGroup(group) : undefined,
+    };
+    const latest = configRef.current;
+    await persist(
+      { ...latest, models: latest.models.map((item) => (item.id === modelId ? updated : item)) },
+      t("toast.splitShardUnlinked", { part: partIndex }),
+    );
+    return result;
+  };
+
+  /** 挂载、切换或清除外置 PLE / N-gram 共享嵌入表（与硬链接补全分卷二选一互斥） */
+  const setModelPlePath = async (modelId: string, plePath: string | null): Promise<void> => {
+    const currentConfig = configRef.current;
+    const target = currentConfig.models.find((item) => item.id === modelId);
+    if (!target) {
+      throw new Error(t("splitModal.modelNotFound"));
+    }
+    if (status.running && status.modelId === modelId) {
+      throw new Error(t("splitModal.stopFirst"));
+    }
+    const normalized = plePath?.trim() || undefined;
+    let updated: ModelAsset = {
+      ...target,
+      plePath: normalized,
+    };
+    let toastMsg: string;
+    if (normalized) {
+      const prep = await preparePleMount({
+        modelId,
+        primaryPath: target.path,
+        plePath: normalized,
+      });
+      if (prep.group) {
+        updated = {
+          ...updated,
+          path: prep.group.primaryPath,
+          sizeBytes: prep.group.totalBytes > 0 ? prep.group.totalBytes : updated.sizeBytes,
+          splitInfo: splitInfoFromGroup(prep.group),
+        };
+      }
+      toastMsg = prep.removedHardlink
+        ? t("toast.pleMountedAndUnlinked", { file: fileName(normalized) })
+        : t("toast.pleMounted", { file: fileName(normalized) });
+    } else {
+      const group = await findSplitGroup(target.path).catch(() => null);
+      if (group) {
+        updated = {
+          ...updated,
+          path: group.primaryPath,
+          sizeBytes: group.totalBytes > 0 ? group.totalBytes : updated.sizeBytes,
+          splitInfo: splitInfoFromGroup(group),
+        };
+      }
+      toastMsg = t("toast.pleCleared");
+    }
+    const latest = configRef.current;
+    await persist(
+      { ...latest, models: latest.models.map((item) => (item.id === modelId ? updated : item)) },
+      toastMsg,
+    );
+  };
+
   return {
     query, setQuery,
     menuModelId, setMenuModelId,
@@ -510,6 +599,6 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
     filteredModels,
     addModelFromPaths, removeModel, reorderModels, removeMultipleModels,
     upsertProfile, saveProfile, createProfiles, deleteProfile, reorderProfiles, deleteMultipleProfiles,
-    duplicateProfile, setDefaultProfile, renameModel, updateModelTags, setDefaultModel, linkModelSplitShard,
+    duplicateProfile, setDefaultProfile, renameModel, updateModelTags, setDefaultModel, linkModelSplitShard, unlinkModelSplitShard, setModelPlePath,
   };
 }

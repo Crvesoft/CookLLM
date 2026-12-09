@@ -601,7 +601,11 @@ export function useServiceController({ config, configReady, page, pageRef, statu
         await persist({ ...config, models: config.models.map((item) => item.id === model.id ? effectiveModel : item) });
       }
     }
-    if (splitInfo?.missingParts && splitInfo.missingParts.length > 0) {
+    const hasPle = Boolean(effectiveModel.plePath?.trim());
+    const pleCoversMissing = Boolean(
+      hasPle && splitInfo?.missingParts && splitInfo.missingParts.length === 1 && splitInfo.missingParts[0] === splitInfo.total,
+    );
+    if (splitInfo?.missingParts && splitInfo.missingParts.length > 0 && !pleCoversMissing) {
       const warnMsg = t("model.splitMissingWarning", {
         missing: splitInfo.missingParts.join(", "),
         total: splitInfo.total,
@@ -631,7 +635,7 @@ export function useServiceController({ config, configReady, page, pageRef, statu
           ? profile.mtpDraftPath?.trim() || undefined
           : undefined;
       try {
-        await validateModelReady(effectiveModel.path, profile.mmprojPath, draftPath);
+        await validateModelReady(effectiveModel.path, profile.mmprojPath, draftPath, effectiveModel.plePath);
       } catch (error) {
         const warnMsg = error instanceof Error ? error.message : String(error);
         setToast(warnMsg);

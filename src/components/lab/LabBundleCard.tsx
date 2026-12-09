@@ -147,12 +147,18 @@ export default function LabBundleCard({
             <div className="lab-bundle-title-row">
               <h3>{t("convert.bundleTitle")}</h3>
               {converterStatus?.ready ? (
-                <span className="convert-pill ok">
-                  <Check size={11} />
-                  {converterStatus.localVersion
-                    ? t("convert.bundleReady", { version: converterStatus.localVersion })
-                    : t("convert.bundleReadyUnknown")}
-                </span>
+                <>
+                  <span className="convert-pill ok">
+                    <Check size={11} />
+                    {converterStatus.localVersion
+                      ? t("convert.bundleReady", { version: converterStatus.localVersion })
+                      : t("convert.bundleReadyUnknown")}
+                  </span>
+                  <span className="convert-pill neutral">NInfer</span>
+                  {converterStatus.supportsBasalt && (
+                    <span className="convert-pill neutral">Basalt</span>
+                  )}
+                </>
               ) : converterStatus?.installed ? (
                 <span className="convert-pill warn">{t("convert.bundleIncomplete")}</span>
               ) : (

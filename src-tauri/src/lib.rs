@@ -456,6 +456,9 @@ struct GgufMeta {
     head_dim: u32,
     context_length: u32,
     weights_bytes: u64,
+    /// Basalt 专属：PLE / Engram n-gram 嵌入表实际字节数（用于动态判断是否推荐 --ple-io ram；无表或非 .basalt 为 0）
+    #[serde(default)]
+    ple_table_bytes: u64,
 }
 
 fn gguf_string(bytes: &[u8]) -> String {
@@ -643,6 +646,7 @@ fn read_gguf_meta(path: &str) -> GgufMeta {
         head_dim: 0,
         context_length: 0,
         weights_bytes: 0,
+        ple_table_bytes: 0,
     };
     // 词表 / merges 数组有几十万个小字符串，必须走缓冲读取并整段跳过，否则逐条读会卡几十秒
     let mut file = match fs::File::open(path) {
@@ -860,6 +864,7 @@ fn read_gguf_meta(path: &str) -> GgufMeta {
         head_dim,
         context_length,
         weights_bytes,
+        ple_table_bytes: 0,
     }
 }
 
@@ -1200,6 +1205,7 @@ fn read_ninfer_meta(path: &str) -> GgufMeta {
         head_dim: 0,
         context_length: 0,
         weights_bytes: 0,
+        ple_table_bytes: 0,
     };
     let Some(value) = read_ninfer_header_json(path) else {
         return empty;
@@ -1273,6 +1279,7 @@ fn read_ninfer_meta(path: &str) -> GgufMeta {
         head_dim,
         context_length,
         weights_bytes,
+        ple_table_bytes: 0,
     }
 }
 
@@ -1406,6 +1413,7 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
         head_dim: 0,
         context_length: 0,
         weights_bytes: 0,
+        ple_table_bytes: 0,
     };
     let Some((value, section_sizes)) = read_basalt_header_json(path) else {
         return empty;
@@ -1480,22 +1488,77 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
             }
         });
 
-    // 活跃权重体积：优先汇总 experts + dense + hc8 + dflash2 + mtp（排除 SSD 流式读取的 PLE 表，避免高估显存）
+    // 读取 PLE / Engram n-gram 嵌入表实际体积：
+    // 1) DeepSeek-V4.1 / Hy4-flash 等使用独立 engram 段（或 meta.engram.section / rows * row_bytes）；
+    // 2) Qwen4-35B-A3B / Qwen3.8-Flash-Next 等将 per_layer_token_embd.weight 存于 gguf 段，体积记录在 meta.tensors。
+    let engram_section_name = value
+        .get("engram")
+        .and_then(|e| e.get("section"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("engram");
+    let has_dedicated_engram_section = section_sizes
+        .get(engram_section_name)
+        .copied()
+        .unwrap_or(0)
+        > 0;
+    let ple_table_bytes: u64 = value
+        .get("engram")
+        .and_then(|e| {
+            section_sizes
+                .get(engram_section_name)
+                .copied()
+                .filter(|&sz| sz > 0)
+                .or_else(|| {
+                    let rows = e.get("rows").and_then(|v| v.as_u64())?;
+                    let rb = e.get("row_bytes").and_then(|v| v.as_u64())?;
+                    rows.checked_mul(rb)
+                })
+        })
+        .or_else(|| section_sizes.get("engram").copied().filter(|&sz| sz > 0))
+        .or_else(|| {
+            value
+                .get("tensors")
+                .and_then(|t| t.get("per_layer_token_embd.weight"))
+                .and_then(|w| w.get("bytes"))
+                .and_then(|b| b.as_u64())
+        })
+        .unwrap_or(0);
+
+    // 活跃权重体积：汇总 experts / dense / dense_i8 / head_i8 / hc8 / hc_fp8 / dflash2 / dmtp / dspark / mtp/*
+    // 并加上 gguf 段中剔除 PLE 嵌入表后的常驻权重（token_embd / output / 原生投影），避免把大体积 PLE 表算进显存需求
     let active_sections: u64 = section_sizes
         .iter()
         .filter(|(k, _)| {
-            k.as_str() == "experts"
-                || k.as_str() == "dense"
-                || k.as_str() == "hc8"
-                || k.as_str() == "dflash2"
-                || k.starts_with("mtp/")
+            matches!(
+                k.as_str(),
+                "experts"
+                    | "dense"
+                    | "dense_i8"
+                    | "head_i8"
+                    | "hc8"
+                    | "hc_fp8"
+                    | "dflash2"
+                    | "dmtp"
+                    | "dspark/gguf"
+            ) || k.starts_with("mtp/")
         })
         .map(|(_, &sz)| sz)
         .sum();
+    let gguf_non_ple = section_sizes
+        .get("gguf")
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(if has_dedicated_engram_section { 0 } else { ple_table_bytes });
     let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let weights_bytes = if active_sections > 0 {
-        // 加上常驻显存的 native projections / head 估算（约 2 GiB），上限不超过文件体积
-        active_sections.saturating_add(2 * 1024 * 1024 * 1024).min(file_size.max(active_sections))
+        let extra = if gguf_non_ple > 0 {
+            gguf_non_ple
+        } else if !section_sizes.contains_key("dense_i8") && !section_sizes.contains_key("head_i8") {
+            2 * 1024 * 1024 * 1024
+        } else {
+            0
+        };
+        active_sections.saturating_add(extra).min(file_size.max(active_sections))
     } else {
         file_size
     };
@@ -1511,6 +1574,7 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
         head_dim,
         context_length,
         weights_bytes,
+        ple_table_bytes,
     }
 }
 
@@ -1529,6 +1593,7 @@ async fn inspect_gguf(path: String) -> GgufMeta {
             head_dim: 0,
             context_length: 0,
             weights_bytes: 0,
+            ple_table_bytes: 0,
         })
 }
 
@@ -1661,6 +1726,9 @@ mod gguf_meta_tests {
                 "qwen4exp.attention.head_count_kv":2,
                 "qwen4exp.attention.key_length":256,
                 "qwen4exp.full_attention_interval":4
+            },
+            "tensors":{
+                "per_layer_token_embd.weight":{"type":"IQ4_NL","bytes":11520258048}
             }
         }"#;
         let meta_bytes = meta_json.as_bytes();
@@ -1688,6 +1756,7 @@ mod gguf_meta_tests {
         assert_eq!(meta.head_count_kv, 2);
         assert_eq!(meta.head_dim, 256);
         assert_eq!(meta.context_length, 1048576);
+        assert_eq!(meta.ple_table_bytes, 11_520_258_048);
         assert_eq!(detect_engine_type(r"E:\AI\basalt\bin\basalt.exe"), "basalt");
         let _ = std::fs::remove_file(path);
     }
@@ -2054,17 +2123,33 @@ mod gguf_meta_tests {
         let part1_staging = staging_part_path(&part1);
         std::fs::write(&part1_staging, &valid_bytes[..30]).unwrap();
         assert!(has_incomplete_part_for_path(&part2));
-        assert!(validate_launch_model_files(None, &part2.to_string_lossy(), None, None).is_err());
+        assert!(validate_launch_model_files(None, &part2.to_string_lossy(), None, None, None).is_err());
 
         // 2. 删除 .part，把第 1 卷写成截断的 .gguf：GUGF 张量越界必须拦截
         let _ = std::fs::remove_file(&part1_staging);
         std::fs::write(&part1, &valid_bytes[..valid_bytes.len() - 5]).unwrap();
-        assert!(validate_launch_model_files(None, &part1.to_string_lossy(), None, None).is_err());
+        assert!(validate_launch_model_files(None, &part1.to_string_lossy(), None, None, None).is_err());
 
-        // 3. 第 1 卷补齐但仍登记为活跃下载：活跃下载拦截
+        // 3. 第 1 卷完整且第 2 卷存在：放行
         std::fs::write(&part1, &valid_bytes).unwrap();
         let registry = DownloadRegistry::default();
-        assert!(validate_launch_model_files(Some(&registry), &part1.to_string_lossy(), None, None).is_ok());
+        assert!(validate_launch_model_files(Some(&registry), &part1.to_string_lossy(), None, None, None).is_ok());
+
+        // 4. 仅缺第 2 卷时：无外置 PLE 拦错；提供外置 PLE 表（如 ngram/Qwen4-ngram-BF16.gguf）直接放行
+        let _ = std::fs::remove_file(&part2);
+        assert!(validate_launch_model_files(None, &part1.to_string_lossy(), None, None, None).is_err());
+        let ngram_dir = dir.join("ngram");
+        std::fs::create_dir_all(&ngram_dir).unwrap();
+        let ngram = ngram_dir.join("Qwen4-ngram-BF16.gguf");
+        std::fs::write(&ngram, &valid_bytes).unwrap();
+        assert!(validate_launch_model_files(
+            None,
+            &part1.to_string_lossy(),
+            None,
+            None,
+            Some(&ngram.to_string_lossy()),
+        )
+        .is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2072,29 +2157,38 @@ mod gguf_meta_tests {
 
 /// 弹出系统目录选择框并返回所选路径（取消时返回 None）
 #[tauri::command]
-fn pick_directory(app: AppHandle) -> Option<String> {
-    let folder = app.dialog().file().blocking_pick_folder()?;
-    let path = folder.as_path()?;
-    Some(path.to_string_lossy().to_string())
+async fn pick_directory(app: AppHandle) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = app.dialog().file().blocking_pick_folder()?;
+        let path = folder.as_path()?;
+        Some(path.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
-fn pick_files(app: AppHandle, filters: Vec<String>) -> Vec<PickedFile> {
-    let mut builder = app.dialog().file();
-    if !filters.is_empty() {
-        let refs = filters.iter().map(String::as_str).collect::<Vec<_>>();
-        builder = builder.add_filter("支持的文件", &refs);
-    }
-    let mut out = Vec::new();
-    for file_path in builder.blocking_pick_files().unwrap_or_default() {
-        if let Some(value) = file_path.as_path() {
-            out.push(PickedFile {
-                path: value.to_string_lossy().to_string(),
-                size_bytes: fs::metadata(value).map(|meta| meta.len()).unwrap_or(0),
-            });
+async fn pick_files(app: AppHandle, filters: Vec<String>) -> Vec<PickedFile> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file();
+        if !filters.is_empty() {
+            let refs = filters.iter().map(String::as_str).collect::<Vec<_>>();
+            builder = builder.add_filter("支持的文件", &refs);
         }
-    }
-    out
+        let mut out = Vec::new();
+        for file_path in builder.blocking_pick_files().unwrap_or_default() {
+            if let Some(value) = file_path.as_path() {
+                out.push(PickedFile {
+                    path: value.to_string_lossy().to_string(),
+                    size_bytes: fs::metadata(value).map(|meta| meta.len()).unwrap_or(0),
+                });
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn is_model_file(name: &str) -> bool {
@@ -2133,17 +2227,21 @@ fn collect_gguf(dir: &Path, out: &mut Vec<PickedFile>) {
 }
 
 #[tauri::command]
-fn pick_folder(app: AppHandle) -> Vec<PickedFile> {
-    let Some(folder) = app.dialog().file().blocking_pick_folder() else {
-        return Vec::new();
-    };
-    let Some(folder) = folder.as_path() else {
-        return Vec::new();
-    };
-    let folder = folder.to_path_buf();
-    let mut out = Vec::new();
-    collect_gguf(&folder, &mut out);
-    out
+async fn pick_folder(app: AppHandle) -> Vec<PickedFile> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(folder) = app.dialog().file().blocking_pick_folder() else {
+            return Vec::new();
+        };
+        let Some(folder) = folder.as_path() else {
+            return Vec::new();
+        };
+        let folder = folder.to_path_buf();
+        let mut out = Vec::new();
+        collect_gguf(&folder, &mut out);
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// 把前端拖入/选中的路径展开为模型文件列表（支持 .gguf 与 .ninfer）：目录递归收集，文件按后缀过滤，最后按路径去重。
@@ -3177,7 +3275,7 @@ pub fn run() {
             react_mounted_ms: None,
             reported: false,
         })))
-        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, process::read_ninfer_request_log, process::fetch_engine_metrics, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files, config::link_split_shard, config::find_split_shard_candidates])
+        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, process::read_ninfer_request_log, process::fetch_engine_metrics, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::download_dflash2_drafter, convert_ninfer::cancel_dflash2_download, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files, config::link_split_shard, config::unlink_split_shard, config::prepare_ple_mount, config::find_split_shard_candidates])
         .setup(|app| {
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()

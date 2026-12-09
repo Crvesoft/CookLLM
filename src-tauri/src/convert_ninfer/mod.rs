@@ -27,9 +27,11 @@ pub(crate) use bundle::*;
 pub(crate) use convert::*;
 pub(crate) use inspect::*;
 
-pub(crate) const DEFAULT_CONVERTER_REPO: &str = "Crvesoft/cookllm-ninfer-converter";
+pub(crate) const DEFAULT_CONVERTER_REPO: &str = "Crvesoft/cookllm-converter";
+pub(super) const LEGACY_CONVERTER_REPO: &str = "Crvesoft/cookllm-ninfer-converter";
 
 pub(super) static CONVERTER_DL_CANCEL: AtomicBool = AtomicBool::new(false);
+pub(super) static DFLASH2_ACTIVE_CANCEL: Mutex<Option<std::sync::Arc<AtomicBool>>> = Mutex::new(None);
 pub(super) static CONVERT_CANCEL: AtomicBool = AtomicBool::new(false);
 pub(super) static ACTIVE_CONVERT_PID: Mutex<Option<u32>> = Mutex::new(None);
 pub(super) static CONVERT_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -44,6 +46,7 @@ pub(super) const AUX_OPTIONAL_FILES: &[&str] = &[
     "chat_template.jinja",
     "preprocessor_config.json",
     "video_preprocessor_config.json",
+    "LICENSE",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,7 +61,11 @@ pub(crate) struct NinferConverterStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) upstream_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) basalt_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) python_path: Option<String>,
+    pub(super) supports_qwen4: bool,
+    pub(super) supports_basalt: bool,
     pub(super) issues: Vec<String>,
 }
 
@@ -99,6 +106,12 @@ pub(crate) struct NinferConvertInspection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) block_reason: Option<String>,
     pub(super) warnings: Vec<String>,
+    pub(super) basalt_compatible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) basalt_block_reason: Option<String>,
+    pub(super) basalt_warnings: Vec<String>,
+    pub(super) basalt_needs_hf_dir: bool,
+    pub(super) basalt_bf16_proj_tensors: Vec<String>,
     pub(super) architecture: String,
     pub(super) parameters: String,
     pub(super) hidden_size: u32,
@@ -113,8 +126,19 @@ pub(crate) struct NinferConvertInspection {
     pub(super) has_mtp: bool,
     pub(super) has_chat_template: bool,
     pub(super) has_tokenizer_kv: bool,
+    pub(super) is_moe: bool,
+    pub(super) expert_count: u32,
+    pub(super) requires_ngram: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) detected_ngram_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recommended_recipe: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) recommended_hf_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recommended_dflash2_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) detected_dflash2_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) split_info: Option<DetectedSplitGroup>,
     pub(super) unsupported_tensors: Vec<String>,
@@ -145,6 +169,10 @@ pub(crate) struct NinferConvertOptions {
     #[serde(default)]
     pub(super) include_mtp: bool,
     #[serde(default)]
+    pub(super) ngram_path: Option<String>,
+    #[serde(default)]
+    pub(super) mtp_path: Option<String>,
+    #[serde(default)]
     pub(super) vision_path: Option<String>,
     #[serde(default)]
     pub(super) dflash2_path: Option<String>,
@@ -154,6 +182,18 @@ pub(crate) struct NinferConvertOptions {
     pub(super) proposal: bool,
     #[serde(default)]
     pub(super) recipe: Option<String>,
+    #[serde(default)]
+    pub(super) target_format: Option<String>,
+    #[serde(default)]
+    pub(super) sections_from_path: Option<String>,
+    #[serde(default)]
+    pub(super) compat_bf16: bool,
+    #[serde(default)]
+    pub(super) quantize_bf16_proj_q8: bool,
+    #[serde(default)]
+    pub(super) dspark_path: Option<String>,
+    #[serde(default)]
+    pub(super) dfly_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,7 +246,7 @@ pub(crate) fn normalize_github_repo(raw: &str) -> Result<String, String> {
     }
     let parts: Vec<&str> = text.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() != 2 {
-        return Err("GitHub 仓库格式无效，请填写 owner/repo（如 Crvesoft/cookllm-ninfer-converter）".into());
+        return Err("GitHub 仓库格式无效，请填写 owner/repo（如 Crvesoft/cookllm-converter）".into());
     }
     let valid_seg = |seg: &str| {
         !seg.is_empty()
@@ -271,11 +311,17 @@ pub(super) fn effective_converter_dir(app: &AppHandle, config: &AppConfig) -> Re
 }
 
 pub(super) fn effective_converter_repo(config: &AppConfig) -> String {
-    config
+    match config
         .ninfer_converter_repo
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|raw| normalize_github_repo(raw).ok())
-        .unwrap_or_else(|| DEFAULT_CONVERTER_REPO.to_string())
+    {
+        Some(repo) if repo.eq_ignore_ascii_case(LEGACY_CONVERTER_REPO) => {
+            DEFAULT_CONVERTER_REPO.to_string()
+        }
+        Some(repo) => repo,
+        None => DEFAULT_CONVERTER_REPO.to_string(),
+    }
 }
