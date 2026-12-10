@@ -317,13 +317,67 @@ fn find_existing_polystrata_expert_profile(terminal_dir: &std::path::Path, model
     None
 }
 
-/// 收集原版 PolyStrata 虚拟环境内的 NVIDIA CUDA / ROCm 动态库目录（供 config.json 的 lib_dirs 使用）
+/// 收集原版 PolyStrata 所需的 CUDA / ROCm 动态库目录（供 config.json 的 lib_dirs 与 CLI 探测使用）。
+/// 与 PolyStrata 官方 `engine_lib_dirs()` 保持一致：优先读取同级 `BUILD.json` 的 `lib_dirs` / `cuda_dirs`
+/// （确保本地编译版优先加载编译时对应版本的 CUDA DLL，而非 `.venv` 内旧版 wheel），再补充 `rocm/bin` 与 `.venv` 目录。
 fn collect_polystrata_lib_dirs(terminal_dir: &std::path::Path, worker_dir: &std::path::Path) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
-    let rocm_bin = worker_dir.join("rocm").join("bin");
-    if rocm_bin.is_dir() {
-        dirs.push(rocm_bin.to_string_lossy().to_string());
+    let push_unique = |dirs: &mut Vec<String>, candidate: std::path::PathBuf| {
+        if !candidate.is_dir() {
+            return;
+        }
+        let s = candidate.to_string_lossy().to_string();
+        let already = dirs.iter().any(|existing| {
+            if cfg!(windows) {
+                existing.eq_ignore_ascii_case(&s)
+            } else {
+                existing == &s
+            }
+        });
+        if !already {
+            dirs.push(s);
+        }
+    };
+
+    let build_json = worker_dir.join("BUILD.json");
+    if build_json.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&build_json) {
+            if let Ok(info) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(arr) = info.get("lib_dirs").and_then(|v| v.as_array()) {
+                    let root_canon = std::fs::canonicalize(worker_dir).ok();
+                    for item in arr {
+                        let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        let p = std::path::Path::new(raw);
+                        if p.is_absolute() {
+                            push_unique(&mut dirs, p.to_path_buf());
+                        } else {
+                            let mut cand = worker_dir.to_path_buf();
+                            for comp in p.components() {
+                                cand.push(comp);
+                            }
+                            if let (Some(root), Ok(cand_canon)) = (&root_canon, std::fs::canonicalize(&cand)) {
+                                if cand_canon.starts_with(root) {
+                                    push_unique(&mut dirs, cand);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = info.get("cuda_dirs").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            push_unique(&mut dirs, std::path::PathBuf::from(raw));
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    push_unique(&mut dirs, worker_dir.join("rocm").join("bin"));
+
     let nvidia_pkg = if cfg!(windows) {
         terminal_dir.join(".venv").join("Lib").join("site-packages").join("nvidia")
     } else {
@@ -339,9 +393,9 @@ fn collect_polystrata_lib_dirs(terminal_dir: &std::path::Path, worker_dir: &std:
                 let bin_x64 = p.join("bin").join("x86_64");
                 let bin_plain = p.join("bin");
                 if bin_x64.is_dir() {
-                    dirs.push(bin_x64.to_string_lossy().to_string());
+                    push_unique(&mut dirs, bin_x64);
                 } else if bin_plain.is_dir() {
-                    dirs.push(bin_plain.to_string_lossy().to_string());
+                    push_unique(&mut dirs, bin_plain);
                 }
             }
         }
@@ -350,17 +404,95 @@ fn collect_polystrata_lib_dirs(terminal_dir: &std::path::Path, worker_dir: &std:
 }
 
 /// 探测引擎可执行文件是否支持指定 CLI 参数（仅在启用外置 PLE 时调用一次，避免旧版引擎因不识别参数崩溃报错）
-fn binary_supports_cli_flag(exe_path: &std::path::Path, work_dir: Option<&std::path::Path>, flag: &str) -> bool {
+fn binary_supports_cli_flag(
+    exe_path: &std::path::Path,
+    work_dir: Option<&std::path::Path>,
+    extra_lib_dirs: &[String],
+    flag: &str,
+) -> bool {
     let mut probe = Command::new(exe_path);
     probe.arg("--help");
     if let Some(dir) = work_dir {
         probe.current_dir(dir);
     }
+
+    // 注入运行时 DLL 搜索目录，避免探测 strata-poly.exe 等依赖外置 CUDA/ROCm DLL 的二进制时缺库失败或弹窗
+    let mut search_dirs: Vec<std::path::PathBuf> = extra_lib_dirs
+        .iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect();
+    if let Some(dir) = work_dir {
+        if dir.is_dir() && !search_dirs.iter().any(|p| p == dir) {
+            search_dirs.push(dir.to_path_buf());
+        }
+    }
+    if !search_dirs.is_empty() {
+        let mut path_entries = search_dirs.clone();
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(&path_entries) {
+            probe.env("PATH", joined);
+        }
+        #[cfg(not(windows))]
+        {
+            let mut ld_entries = search_dirs;
+            if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+                ld_entries.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(&ld_entries) {
+                probe.env("LD_LIBRARY_PATH", joined);
+            }
+        }
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         probe.creation_flags(0x08000000);
     }
+
+    // Windows 兜底：探测期间临时屏蔽系统级缺 DLL 模态弹窗（SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX），
+    // 防止在环境缺库时阻塞后台线程等待用户点击确定。
+    #[cfg(windows)]
+    struct ThreadErrorModeGuard {
+        prev: u32,
+        active: bool,
+    }
+    #[cfg(windows)]
+    impl ThreadErrorModeGuard {
+        fn suppress_dialogs() -> Self {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn SetThreadErrorMode(new_mode: u32, old_mode: *mut u32) -> i32;
+            }
+            const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+            const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+            let mut prev: u32 = 0;
+            let ok = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX, &mut prev) != 0 };
+            Self { prev, active: ok }
+        }
+    }
+    #[cfg(windows)]
+    impl Drop for ThreadErrorModeGuard {
+        fn drop(&mut self) {
+            if self.active {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn SetThreadErrorMode(new_mode: u32, old_mode: *mut u32) -> i32;
+                }
+                let mut ignored: u32 = 0;
+                unsafe {
+                    SetThreadErrorMode(self.prev, &mut ignored);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let _error_mode_guard = ThreadErrorModeGuard::suppress_dialogs();
+
     let Ok(out) = probe.output() else {
         return true;
     };
@@ -1436,7 +1568,12 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         }
         if let Some(ple) = ple_path {
             if !has_worker_arg("--ple-gguf") && !has_worker_arg("--shard") {
-                if !binary_supports_cli_flag(worker_path, Some(worker_dir), "--ple-gguf") {
+                let mut probe_lib_dirs: Vec<String> = Vec::new();
+                let rocm_bin = rocm_dir.join("bin");
+                if rocm_bin.is_dir() {
+                    probe_lib_dirs.push(rocm_bin.to_string_lossy().to_string());
+                }
+                if !binary_supports_cli_flag(worker_path, Some(worker_dir), &probe_lib_dirs, "--ple-gguf") {
                     return Err(
                         "当前 PolyStrata 引擎版本暂不支持外置 PLE 参数（--ple-gguf）。请升级支持该参数的引擎版本，或在「关联分卷」中切换为「硬链接补全分卷」模式。"
                             .into(),
@@ -1542,7 +1679,8 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             tok_parent
         };
 
-        // 2. 组装 worker_args（传递给 strata-poly.exe）
+        // 2. 组装 worker_args（传递给 strata-poly.exe），提前收集动态库目录供 CLI 探测与 config.json 共用
+        let lib_dirs = collect_polystrata_lib_dirs(&terminal_dir, worker_dir);
         let is_basinkv = profile.poly_kv_offload.as_deref().map(str::trim) == Some("basinkv")
             || has_extra_arg("--basinkv")
             || has_extra_arg("--kv-sparse");
@@ -1554,7 +1692,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         ];
         if let Some(ple) = ple_path {
             if !has_extra_arg("--ple-gguf") && !has_extra_arg("--shard") {
-                if !binary_supports_cli_flag(worker_path, Some(worker_dir), "--ple-gguf") {
+                if !binary_supports_cli_flag(worker_path, Some(worker_dir), &lib_dirs, "--ple-gguf") {
                     return Err(
                         "当前 PolyStrata 引擎版本暂不支持外置 PLE 参数（--ple-gguf）。请升级支持该参数的引擎版本，或在「关联分卷」中切换为「硬链接补全分卷」模式。"
                             .into(),
@@ -1703,7 +1841,6 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         // 3. 写入临时 strata-config.json
         let is_hip = worker_dir.join("rocm").join("bin").join("amdhip64_7.dll").is_file()
             || worker_dir.join("amdhip64_7.dll").is_file();
-        let lib_dirs = collect_polystrata_lib_dirs(&terminal_dir, worker_dir);
         let gpu_index = profile.device_index.unwrap_or(0);
 
         let configs_dir = app_dir.join("polystrata_configs");
@@ -2239,7 +2376,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         if let Some(ple) = ple_path {
             if !has_extra_arg("--ple") && !has_extra_arg("--shard") {
                 let exe_p = std::path::Path::new(&chosen_path);
-                if !binary_supports_cli_flag(exe_p, exe_p.parent(), "--ple") {
+                if !binary_supports_cli_flag(exe_p, exe_p.parent(), &[], "--ple") {
                     return Err(
                         "当前 llama.cpp 引擎版本暂不支持外置 PLE 参数（--ple）。请升级至最新 llama.cpp，或在「关联分卷」中改用「硬链接补全分卷」模式。"
                             .into(),
@@ -2387,4 +2524,105 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         api_key: effective_api_key,
         request_log: ninfer_request_log_tail,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_polystrata_lib_dirs;
+    use std::fs;
+
+    #[test]
+    fn polystrata_lib_dirs_prefers_build_json_cuda_dirs_and_dedups() {
+        let base = std::env::temp_dir().join(format!(
+            "cookllm_poly_lib_dirs_test_{}_{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let terminal_dir = base.join("terminal");
+        let worker_dir = terminal_dir.join("engine-poly");
+        let local_cuda_bin = base.join("cuda134").join("bin");
+        let local_cuda_x64 = local_cuda_bin.join("x64");
+        let venv_cuda = if cfg!(windows) {
+            terminal_dir
+                .join(".venv")
+                .join("Lib")
+                .join("site-packages")
+                .join("nvidia")
+                .join("cu13")
+                .join("bin")
+                .join("x86_64")
+        } else {
+            terminal_dir.join(".venv").join("lib").join("cu13").join("bin").join("x86_64")
+        };
+        let rel_rocm = worker_dir.join("rocm").join("bin");
+
+        fs::create_dir_all(&local_cuda_x64).unwrap();
+        fs::create_dir_all(&venv_cuda).unwrap();
+        fs::create_dir_all(&rel_rocm).unwrap();
+
+        let build_json = serde_json::json!({
+            "source": "local",
+            "lib_dirs": ["rocm/bin", "../outside-should-be-ignored"],
+            "cuda_dirs": [
+                local_cuda_bin.to_string_lossy().to_string(),
+                local_cuda_x64.to_string_lossy().to_string(),
+                venv_cuda.to_string_lossy().to_string(),
+                base.join("missing_dir").to_string_lossy().to_string()
+            ]
+        });
+        fs::write(worker_dir.join("BUILD.json"), serde_json::to_string_pretty(&build_json).unwrap()).unwrap();
+
+        let dirs = collect_polystrata_lib_dirs(&terminal_dir, &worker_dir);
+        assert_eq!(
+            dirs,
+            vec![
+                rel_rocm.to_string_lossy().to_string(),
+                local_cuda_bin.to_string_lossy().to_string(),
+                local_cuda_x64.to_string_lossy().to_string(),
+                venv_cuda.to_string_lossy().to_string(),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn polystrata_lib_dirs_falls_back_to_venv_for_release_build() {
+        let base = std::env::temp_dir().join(format!(
+            "cookllm_poly_lib_dirs_rel_{}_{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let terminal_dir = base.join("terminal");
+        let worker_dir = terminal_dir.join("engine-poly");
+        let venv_cuda = if cfg!(windows) {
+            terminal_dir
+                .join(".venv")
+                .join("Lib")
+                .join("site-packages")
+                .join("nvidia")
+                .join("cu13")
+                .join("bin")
+                .join("x86_64")
+        } else {
+            terminal_dir.join(".venv").join("lib").join("cu13").join("bin").join("x86_64")
+        };
+
+        fs::create_dir_all(&worker_dir).unwrap();
+        fs::create_dir_all(&venv_cuda).unwrap();
+        fs::write(
+            worker_dir.join("BUILD.json"),
+            r#"{"source":"release","version":"0.1.66","cuda":"13.0"}"#,
+        )
+        .unwrap();
+
+        let dirs = collect_polystrata_lib_dirs(&terminal_dir, &worker_dir);
+        assert_eq!(dirs, vec![venv_cuda.to_string_lossy().to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
