@@ -2,6 +2,19 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.5.8
+
+#### 🚀 Basalt v0.7.2 适配与量化增强
+
+- **识别 `MXFP8` / `MXFP4` / `STQ`**：模型库、探索页与 `.basalt` 解析补齐新量化标签（不再误判 `FP8`），支持回退读取容器 `checkpoint.experts.format`。
+- **视觉缓存与 DMTP**：新增多轮视觉嵌入缓存 `--media-cache`（默认开启，兼容旧版）及 `--drafter dmtp` 投机选项。
+- **思考代码块上限**：推理设置新增 `--thinking-max-codeblocks`，防止代码思考死循环，自动校验引擎版本。
+
+#### 🛠️ PolyStrata 稳定性修复
+
+- **修复外置 PLE 探测缺 DLL 弹窗**：探测 `--ple-gguf` 时注入运行库 `PATH`，消除后台阻塞与误判。
+- **优先读取 `BUILD.json` 动态库**：优先加载 `lib_dirs` / `cuda_dirs`，避免本地编译版误用 `.venv` 旧版 CUDA 运行库。
+
 ## v0.5.7
 
 #### 🚀 模型转换升级

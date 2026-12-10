@@ -7,6 +7,19 @@
 
 ## ✅ 更新日志
 
+### v0.5.8
+
+#### 🚀 Basalt v0.7.2 适配与量化增强
+
+- **识别 `MXFP8` / `MXFP4` / `STQ`**：模型库、探索页与 `.basalt` 解析补齐新量化标签（不再误判 `FP8`），支持回退读取容器 `checkpoint.experts.format`。
+- **视觉缓存与 DMTP**：新增多轮视觉嵌入缓存 `--media-cache`（默认开启，兼容旧版）及 `--drafter dmtp` 投机选项。
+- **思考代码块上限**：推理设置新增 `--thinking-max-codeblocks`，防止代码思考死循环，自动校验引擎版本。
+
+#### 🛠️ PolyStrata 稳定性修复
+
+- **修复外置 PLE 探测缺 DLL 弹窗**：探测 `--ple-gguf` 时注入运行库 `PATH`，消除后台阻塞与误判。
+- **优先读取 `BUILD.json` 动态库**：优先加载 `lib_dirs` / `cuda_dirs`，避免本地编译版误用 `.venv` 旧版 CUDA 运行库。
+
 ### v0.5.7
 
 #### 🚀 模型转换升级
@@ -58,17 +71,6 @@
 
 - **PolyStrata 调优**：打通专家加速与热度托管，6 GB+ 全档 256K 按 TPS/精度推荐。
 - **稳定性修复**：解决 MSI 虚拟环境拦截、无 Key 拒启、WebUI 误加载与启动卡顿。
-
-### v0.5.3
-
-#### ⚡ PolyStrata 预设完善
-
-- **默认思考与采样生效**：原版 PolyStrata 启动配置新增写入 `reasoning_effort`、`reasoning_budget_tokens`、`preserve_thinking` 与 `sampling` 默认参数（客户端未指定时生效，客户端传参优先级更高）。
-
-#### 🛠️ 稳定性与界面修复
-
-- **残留进程检测增强**：补全 PolyStrata 前端残留 `python.exe` 孤儿进程扫描与一键进程树清理，避免重启时报端口占用。
-- **更新日志链接修复**：修复更新弹窗中加粗文本内嵌超链接无法点击的问题。
 
 
 ## 📸 界面预览
