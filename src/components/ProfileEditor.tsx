@@ -1033,7 +1033,7 @@ export default function ProfileEditor({
           <div className="form-section">
             <div className="form-section-title"><span>04</span><div><h3>{t("ed.s4Title")}</h3><p>{isPolystrata ? t("ed.s4DescPolystrata") : t("ed.s4Desc")}</p></div></div>
             {isBasalt ? (
-              <div className="form-grid two">
+              <div className="form-grid three">
                 <Field label={t("f.reasoningEffort")} hint="reasoning-effort">
                   <select
                     value={BASALT_REASONING_EFFORTS.includes((draft.reasoningEffort || "auto").toLowerCase()) ? (draft.reasoningEffort || "auto").toLowerCase() : "auto"}
@@ -1064,6 +1064,31 @@ export default function ProfileEditor({
                       }
                     }}
                     placeholder={t("f.reasoningBudgetPlaceholder")}
+                  />
+                </Field>
+                <Field
+                  label={t("f.basaltThinkingMaxCodeblocks")}
+                  hint="--thinking-max-codeblocks (0 = 关闭)"
+                  tooltip={t("f.basaltThinkingMaxCodeblocksTooltip")}
+                >
+                  <input
+                    type="number"
+                    min="0"
+                    max="64"
+                    step="1"
+                    value={typeof draft.basaltThinkingMaxCodeblocks === "number" && draft.basaltThinkingMaxCodeblocks > 0 ? draft.basaltThinkingMaxCodeblocks : ""}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (val === "") {
+                        update("basaltThinkingMaxCodeblocks", undefined);
+                        return;
+                      }
+                      const num = Number(val);
+                      if (Number.isFinite(num)) {
+                        update("basaltThinkingMaxCodeblocks", Math.min(64, Math.max(0, Math.trunc(num))));
+                      }
+                    }}
+                    placeholder={t("f.basaltThinkingMaxCodeblocksPlaceholder")}
                   />
                 </Field>
               </div>
@@ -1290,7 +1315,7 @@ export default function ProfileEditor({
               </div>
             </div>
             {isBasalt ? (
-              <div className="form-grid">
+              <div className="form-grid two">
                 <Field label={t("f.basaltVision")} hint="--vision">
                   <select
                     value={draft.basaltVision ?? "dynamic"}
@@ -1300,6 +1325,15 @@ export default function ProfileEditor({
                     <option value="off">{t("f.basaltVisionOff")}</option>
                     <option value="cpu">{t("f.basaltVisionCpu")}</option>
                   </select>
+                </Field>
+                <Field label={t("f.basaltMediaCache")} hint="--media-cache" tooltip={t("f.basaltMediaCacheTooltip")}>
+                  <ToggleBox
+                    checked={(draft.basaltVision ?? "dynamic") === "dynamic" && (draft.basaltMediaCache ?? true)}
+                    disabled={(draft.basaltVision ?? "dynamic") !== "dynamic"}
+                    onChange={(next) => update("basaltMediaCache", next)}
+                    activeLabel={t("f.toggleEnabled")}
+                    inactiveLabel={t("f.toggleDisabled")}
+                  />
                 </Field>
               </div>
             ) : isNinfer ? (
@@ -1498,11 +1532,12 @@ export default function ProfileEditor({
                 <Field label={t("f.basaltDrafter")} hint="--drafter">
                   <select
                     value={draft.basaltDrafter ?? "auto"}
-                    onChange={(e) => update("basaltDrafter", e.target.value as "auto" | "dflash2" | "mtp" | "off")}
+                    onChange={(e) => update("basaltDrafter", e.target.value as "auto" | "dflash2" | "mtp" | "dmtp" | "off")}
                   >
                     <option value="auto">{t("f.basaltDrafterAuto")}</option>
                     <option value="dflash2">DFlash 2 (dflash2)</option>
                     <option value="mtp">MTP (mtp)</option>
+                    <option value="dmtp">DMTP (dmtp)</option>
                     <option value="off">{t("f.basaltDrafterOff")}</option>
                   </select>
                 </Field>
@@ -1810,6 +1845,11 @@ export default function ProfileEditor({
                               ? Math.min(64, Math.trunc(draft.basaltSpec))
                               : undefined,
                         basaltVision: draft.basaltVision ?? "dynamic",
+                        basaltMediaCache: draft.basaltMediaCache ?? true,
+                        basaltThinkingMaxCodeblocks:
+                          typeof draft.basaltThinkingMaxCodeblocks === "number" && Number.isFinite(draft.basaltThinkingMaxCodeblocks) && draft.basaltThinkingMaxCodeblocks > 0
+                            ? Math.min(64, Math.trunc(draft.basaltThinkingMaxCodeblocks))
+                            : undefined,
                         basaltPleIo: draft.basaltPleIo ?? "auto",
                         basaltResidentBudgetGib:
                           typeof draft.basaltResidentBudgetGib === "number" && Number.isFinite(draft.basaltResidentBudgetGib) && draft.basaltResidentBudgetGib > 0

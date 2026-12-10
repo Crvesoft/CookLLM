@@ -878,6 +878,13 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         let pool_workers = profile.basalt_pool_workers.filter(|&v| v > 0);
         let fit_max_tokens = profile.basalt_fit_max_tokens.unwrap_or(true);
         let explicit_resident_experts = profile.basalt_resident_experts == Some(true);
+        let media_cache_enabled = profile.basalt_media_cache.unwrap_or(true);
+        let thinking_max_codeblocks = profile.basalt_thinking_max_codeblocks.filter(|&v| v > 0);
+        // 检测当前 Basalt 前端是否支持 v0.7.2 新增的服务端配置项（media-cache / thinking-max-codeblocks），
+        // 确保兼容仍停留在 v0.7.1 的本地引擎目录，不因未知键拒启。
+        let serve_config_py = std::fs::read_to_string(basalt_root.join("serve").join("config.py")).unwrap_or_default();
+        let supports_media_cache = serve_config_py.contains("\"media-cache\"");
+        let supports_thinking_max_codeblocks = serve_config_py.contains("\"thinking-max-codeblocks\"");
 
         let mut model_entry = serde_json::json!({
             "alias": model_display_name,
@@ -891,6 +898,9 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             "temperature": profile.temperature,
             "top-p": profile.top_p,
         });
+        if vision_val == "dynamic" && media_cache_enabled && supports_media_cache {
+            model_entry["media-cache"] = serde_json::json!(true);
+        }
         if profile.min_p > 0.0 {
             model_entry["min-p"] = serde_json::json!(profile.min_p);
         }
@@ -912,6 +922,14 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             if budget > 0 {
                 model_entry["reasoning-budget-tokens"] = serde_json::json!(budget);
             }
+        }
+        if let Some(max_cb) = thinking_max_codeblocks {
+            if !supports_thinking_max_codeblocks {
+                return Err(
+                    "当前 Basalt 引擎版本不支持 --thinking-max-codeblocks（需 Basalt v0.7.2+）。请更新 Basalt 引擎，或在预设中将「思考代码块上限」设为 0。".into(),
+                );
+            }
+            model_entry["thinking-max-codeblocks"] = serde_json::json!(max_cb);
         }
 
         // 将可能随架构变化的引擎开关放在顶层 engine 中，Basalt 会自动忽略不适用于当前架构的字段而不报错；
@@ -949,7 +967,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             "off" => {
                 engine_obj["spec"] = serde_json::json!(0);
             }
-            "dflash2" | "mtp" => {
+            "dflash2" | "mtp" | "dmtp" => {
                 engine_obj["drafter"] = serde_json::json!(drafter_mode);
                 if let Some(sp) = profile.basalt_spec {
                     engine_obj["spec"] = serde_json::json!(sp);

@@ -21,8 +21,9 @@ export interface BasaltTierEstimate {
   kvDtype: string;
   maxRunning: number;
   vramReserveMib: number;
-  basaltDrafter: "auto" | "dflash2" | "mtp" | "off";
+  basaltDrafter: "auto" | "dflash2" | "mtp" | "dmtp" | "off";
   basaltVision: "dynamic" | "off" | "cpu";
+  basaltMediaCache: boolean;
   basaltPleIo: "auto" | "direct" | "ram";
   basaltResidentBudgetGib?: number;
   basaltPoolWorkers?: number;
@@ -148,6 +149,7 @@ function solveBasaltTier(
     vramReserveMib,
     basaltDrafter: "auto",
     basaltVision: "dynamic",
+    basaltMediaCache: true,
     basaltPleIo,
     basaltResidentBudgetGib,
     basaltPoolWorkers,
@@ -198,6 +200,7 @@ export function applyBasaltEstimate(
     vramReserveMib: estimate.vramReserveMib,
     basaltDrafter: estimate.basaltDrafter,
     basaltVision: estimate.basaltVision,
+    basaltMediaCache: estimate.basaltMediaCache,
     basaltPleIo: estimate.basaltPleIo,
     basaltResidentBudgetGib: estimate.basaltResidentBudgetGib,
     basaltPoolWorkers: estimate.basaltPoolWorkers,

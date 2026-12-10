@@ -85,6 +85,8 @@ export function paramLabel(model: HfModel): string {
 /** 模型量化展示文案（如 Q4 / IQ3 / NVFP4 / PQ2 / 1.58b 等），优先短标签 */
 export function quantLabel(model: HfModel): string {
   const sqUpper = (model.sampleQuant || "").toUpperCase();
+  if (sqUpper.includes("MXFP8")) return "MXFP8";
+  if (sqUpper.includes("MXFP4")) return "MXFP4";
   if (sqUpper.includes("NVFP4")) return "NVFP4";
   if (sqUpper.includes("W4A4")) return "W4A4";
   if (sqUpper.includes("NF4")) return "NF4";
@@ -110,6 +112,8 @@ export function quantSpecsOf(model: HfModel): string[] {
   const seen = new Set<string>();
   const add = (text: string) => {
     const upper = text.toUpperCase();
+    if (upper.includes("MXFP8")) seen.add("MXFP8");
+    if (upper.includes("MXFP4")) seen.add("MXFP4");
     if (upper.includes("NVFP4")) seen.add("NVFP4");
     if (upper.includes("NF4")) seen.add("NF4");
     if (upper.includes("W4A4")) seen.add("W4A4");
@@ -117,7 +121,7 @@ export function quantSpecsOf(model: HfModel): string[] {
     if (upper.includes("GSQ")) seen.add("GSQ");
     if (upper.includes("TERNARY") || upper.includes("1.58BIT") || upper.includes("1.58-BIT") || upper.includes("BONSAI")) seen.add("1.58b");
     if (upper.includes("BF16")) seen.add("BF16");
-    if (upper.includes("FP8")) seen.add("FP8");
+    if (upper.includes("FP8") && !upper.includes("MXFP8")) seen.add("FP8");
     if (upper.includes("INT8")) seen.add("INT8");
     for (const tok of upper.match(/IQ?\d+/g) ?? []) {
       const digits = tok.match(/(\d+)/)?.[1];
@@ -145,6 +149,8 @@ export function quantBitsOfFile(name: string): number | null {
 /** 从文件名提取量化标签（如 Q4_K_M / IQ3_M / NVFP4 / PQ2） */
 export function quantBadge(name: string): string {
   const upper = name.toUpperCase();
+  if (upper.includes("MXFP8")) return "MXFP8";
+  if (upper.includes("MXFP4")) return "MXFP4";
   if (upper.includes("NVFP4")) return "NVFP4";
   if (upper.includes("W4A4")) return "W4A4";
   if (upper.includes("NF4")) return "NF4";

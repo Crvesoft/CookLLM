@@ -267,7 +267,7 @@ pub(crate) struct Profile {
     /// 原版 PolyStrata 专属：显存常驻 KV Token 数（resident 模式对应 --kv-resident；basinkv 模式对应 --basinkv-resident）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) poly_kv_resident: Option<u32>,
-    /// Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | off 关闭）
+    /// Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | dmtp | off 关闭）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_drafter: Option<String>,
     /// Basalt 专属：投机验证窗口大小（--spec N；None 表示跟随模型默认）
@@ -276,6 +276,12 @@ pub(crate) struct Profile {
     /// Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_vision: Option<String>,
+    /// Basalt 专属：多轮视觉对话缓存图像嵌入（--media-cache，配合 --vision dynamic 使用；默认 true）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_media_cache: Option<bool>,
+    /// Basalt 专属：思考块最大围栏代码块数（--thinking-max-codeblocks N；0/None 关闭，建议 6~8 防代码思考死循环）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basalt_thinking_max_codeblocks: Option<u32>,
     /// Basalt 专属：PLE n-gram 表读取模式（auto 引擎默认 | direct | ram）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_ple_io: Option<String>,
@@ -625,6 +631,8 @@ impl Default for AppConfig {
                 basalt_drafter: None,
                 basalt_spec: None,
                 basalt_vision: None,
+                basalt_media_cache: None,
+                basalt_thinking_max_codeblocks: None,
                 basalt_ple_io: None,
                 basalt_resident_budget_gib: None,
                 basalt_pool_workers: None,

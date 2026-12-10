@@ -586,6 +586,8 @@ export const DEFAULT_BASALT_PROFILES: Profile[] = [
     vramReserveMib: 1050,
     basaltDrafter: "auto",
     basaltVision: "dynamic",
+    basaltMediaCache: true,
+    basaltThinkingMaxCodeblocks: 0,
     basaltPleIo: "auto",
     basaltPleRowCache: 0,
     basaltFitMaxTokens: true,

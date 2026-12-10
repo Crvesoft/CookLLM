@@ -188,12 +188,16 @@ export interface Profile {
   polyKvOffload?: "off" | "resident" | "basinkv";
   /** 原版 PolyStrata 专属：显存常驻 KV Token 数（resident 对应 --kv-resident；basinkv 对应 --basinkv-resident） */
   polyKvResident?: number;
-  /** Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | off 关闭） */
-  basaltDrafter?: "auto" | "dflash2" | "mtp" | "off";
+  /** Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | dmtp | off 关闭） */
+  basaltDrafter?: "auto" | "dflash2" | "mtp" | "dmtp" | "off";
   /** Basalt 专属：投机验证窗口大小（--spec N；缺省跟随模型默认） */
   basaltSpec?: number;
   /** Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu） */
   basaltVision?: "dynamic" | "off" | "cpu";
+  /** Basalt 专属：多轮视觉对话缓存图像嵌入（--media-cache，配合 --vision dynamic；默认 true） */
+  basaltMediaCache?: boolean;
+  /** Basalt 专属：思考块最大围栏代码块数（--thinking-max-codeblocks N；0/缺省关闭） */
+  basaltThinkingMaxCodeblocks?: number;
   /** Basalt 专属：PLE n-gram 表读取模式（auto 引擎默认 | direct SSD 按需 | ram 整表常驻内存） */
   basaltPleIo?: "auto" | "direct" | "ram";
   /** Basalt 专属：内存专家池上限 GiB（--resident-budget-gib N；留空或 0 由引擎自动规划） */

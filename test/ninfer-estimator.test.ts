@@ -11,6 +11,7 @@ import { applyNinferEstimate, estimateNinferTiers } from "../src/ninferEstimator
 import { applyPolystrataEstimate, estimatePolystrataTiers } from "../src/polystrataEstimator";
 import type { Profile } from "../src/types";
 import type { Translate } from "../src/hooks/types";
+import { parseQuantization } from "../src/utils";
 
 const fakeT = ((key: string, vars?: Record<string, string | number>) =>
   Object.entries(vars ?? {}).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), key)) as Translate;
@@ -465,10 +466,13 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
     basaltEng.id,
   );
   check("applyBasaltEstimate 设置 basaltVision dynamic", appliedBasalt.basaltVision, "dynamic");
+  check("applyBasaltEstimate 默认开启 basaltMediaCache", appliedBasalt.basaltMediaCache, true);
   check("applyBasaltEstimate 设置 kvDtype int8", appliedBasalt.kvDtype, "int8");
   check("applyBasaltEstimate 设置 basaltPleIo ram", appliedBasalt.basaltPleIo, "ram");
   check("applyBasaltEstimate 设置 basaltResidentExperts false", appliedBasalt.basaltResidentExperts, false);
   check("applyBasaltEstimate 设置 basaltPleRowCache 0", appliedBasalt.basaltPleRowCache, 0);
+  check("parseQuantization 精准识别 MXFP8（不被 FP8 截断）", parseQuantization("Qwen4-35B-A3B-MXFP8.basalt", ""), "MXFP8");
+  check("quantBadge 精准识别 MXFP8 文件徽章", quantBadge("Qwen4-35B-A3B-MXFP8.basalt"), "MXFP8");
 }
 
 if (fail > 0) {

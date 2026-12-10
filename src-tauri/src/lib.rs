@@ -1148,7 +1148,8 @@ fn extract_quant_from_name(name: &str) -> String {
         "q5_k_s", "q5_k_m", "q5_k", "q5_0", "q5_1",
         "q6_k", "q8_0", "q8_k",
         "fp16", "f16", "bf16", "fp32", "f32",
-        "rk8v4", "rk4v4-e8", "rk4v4_e8", "rk4v4", "rk2v4-e8", "rk2v4_e8", "k8v4", "nvfp4", "fp8", "int8", "int4", "gsq"
+        "rk8v4", "rk4v4-e8", "rk4v4_e8", "rk4v4", "rk2v4-e8", "rk2v4_e8", "k8v4",
+        "mxfp8", "mxfp4", "nvfp4", "stq", "fp8", "int8", "int4", "gsq"
     ];
     for &q in QUANTS {
         if let Some(pos) = lower.find(q) {
@@ -1457,8 +1458,15 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
     if quantization.is_empty() && !fallback_name.is_empty() {
         quantization = extract_quant_from_name(&fallback_name);
     }
-    if quantization.is_empty() && (name_for_parse.to_uppercase().contains("NVFP4") || fallback_name.to_uppercase().contains("NVFP4")) {
-        quantization = "NVFP4".to_string();
+    if quantization.is_empty() {
+        if let Some(fmt) = value
+            .pointer("/checkpoint/experts/format")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            quantization = fmt.to_uppercase();
+        }
     }
 
     let kv_u32 = |suffix: &str| -> u32 {
@@ -1759,6 +1767,34 @@ mod gguf_meta_tests {
         assert_eq!(meta.ple_table_bytes, 11_520_258_048);
         assert_eq!(detect_engine_type(r"E:\AI\basalt\bin\basalt.exe"), "basalt");
         let _ = std::fs::remove_file(path);
+
+        // 验证 MXFP8 文件名识别不会被 FP8 截断，且无文件名量化时回退读取 meta.checkpoint.experts.format
+        let path_mx = std::env::temp_dir().join("Qwen4-35B-A3B-MXFP8-test.basalt");
+        let meta_mx = r#"{
+            "name":"Qwen4-35B-A3B",
+            "checkpoint":{"experts":{"format":"mxfp8"}},
+            "gguf_kv":{"general.architecture":"qwen4exp","qwen4exp.block_count":40}
+        }"#;
+        let mx_bytes = meta_mx.as_bytes();
+        let mut buf_mx = vec![0u8; 65536];
+        buf_mx[0..8].copy_from_slice(b"BASALTMF");
+        buf_mx[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf_mx[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buf_mx[16..24].copy_from_slice(&(65536u64 + mx_bytes.len() as u64).to_le_bytes());
+        buf_mx[64..68].copy_from_slice(b"meta");
+        buf_mx[128..136].copy_from_slice(&65536u64.to_le_bytes());
+        buf_mx[136..144].copy_from_slice(&(mx_bytes.len() as u64).to_le_bytes());
+        buf_mx.extend_from_slice(mx_bytes);
+        std::fs::write(&path_mx, &buf_mx).unwrap();
+        let m_mx = read_basalt_meta(&path_mx.to_string_lossy());
+        assert_eq!(m_mx.quantization, "MXFP8");
+        let _ = std::fs::remove_file(path_mx);
+
+        let path_renamed = std::env::temp_dir().join("custom-renamed-model-test.basalt");
+        std::fs::write(&path_renamed, &buf_mx).unwrap();
+        let m_renamed = read_basalt_meta(&path_renamed.to_string_lossy());
+        assert_eq!(m_renamed.quantization, "MXFP8");
+        let _ = std::fs::remove_file(path_renamed);
     }
 
     #[test]
