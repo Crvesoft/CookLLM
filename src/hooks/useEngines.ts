@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import type { AppConfig, LlamaEngine } from "../types";
+import { getEngineTypeDisplay } from "../utils";
 import type { PersistConfig, Translate } from "./types";
 
 interface UseEnginesOptions {
@@ -12,11 +13,24 @@ interface UseEnginesOptions {
 /** 引擎注册表：兼容旧版单 serverPath 配置，统一输出引擎列表与当前生效引擎 */
 export function useEngines({ config, persist, setToast, t }: UseEnginesOptions) {
   const appEngines = useMemo<LlamaEngine[]>(() => {
-    return config.engines && config.engines.length > 0
-      ? config.engines
-      : config.serverPath
-        ? [{ id: "engine-default", name: "默认引擎", path: config.serverPath, backend: "cuda" }]
-        : [];
+    const raw =
+      config.engines && config.engines.length > 0
+        ? config.engines
+        : config.serverPath
+          ? [{ id: "engine-default", name: "默认引擎", path: config.serverPath, backend: "cuda" }]
+          : [];
+    return raw.map((eng) => {
+      const typeKey = getEngineTypeDisplay(eng.engineType, eng.path).key;
+      if (typeKey === "basalt" && (!eng.backend || eng.backend.toLowerCase() === "cpu")) {
+        return {
+          ...eng,
+          engineType: "basalt",
+          backend: "cuda",
+          cudaVersion: eng.cudaVersion || "13",
+        };
+      }
+      return eng;
+    });
   }, [config.engines, config.serverPath]);
 
   const activeAppEngine = useMemo(() => {

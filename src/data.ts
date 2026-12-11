@@ -1,6 +1,6 @@
 import type { AppConfig, LlamaEngine, LlamaLogPayload, ModelAsset, Page, PerfItemId, PerfItemStyle, PerfMonitorConfig, PerfPreset, Profile } from "./types";
 import { formatMessage, getLocale } from "./i18n";
-import { DEFAULT_SHORTCUTS } from "./utils";
+import { DEFAULT_SHORTCUTS, getEngineTypeDisplay } from "./utils";
 
 /** 当前应用版本（与 tauri.conf.json / package.json 保持一致）：浏览器模式回退值，检测更新的比较基线 */
 export const APP_VERSION = "0.5.9";
@@ -666,8 +666,22 @@ export function migrateConfig(config: AppConfig): AppConfig {
     };
   });
 
-  // 引擎多分支迁移：若 engines 为空且 serverPath 存在，自动初始化一个默认分支并同步
-  let engines = config.engines ? [...config.engines] : [];
+  // 引擎多分支迁移：若 engines 为空且 serverPath 存在，自动初始化一个默认分支并同步；
+  // 同时修正历史配置中 Basalt 因 bin 目录未内置 cublas64_13.dll 而被误存为 cpu 的后端记录
+  let engines = config.engines
+    ? config.engines.map((eng) => {
+        const typeKey = getEngineTypeDisplay(eng.engineType, eng.path).key;
+        if (typeKey === "basalt" && (!eng.backend || eng.backend.toLowerCase() === "cpu")) {
+          return {
+            ...eng,
+            engineType: "basalt" as const,
+            backend: "cuda",
+            cudaVersion: eng.cudaVersion || "13",
+          };
+        }
+        return eng;
+      })
+    : [];
   let activeEngineId = config.activeEngineId;
   const currentPath = (config.serverPath || "").trim();
 
