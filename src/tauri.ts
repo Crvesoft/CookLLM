@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { APP_REPO, APP_VERSION, DEFAULT_NINFER_CONVERTER_REPO, PROJECT_URL } from "./data";
 import { isNewerVersion } from "./utils";
-import type { AppConfig, ConvertTargetFormat, DiskUsage, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, PerformanceStats, ProxyMode, ServerStatus } from "./types";
+import type { AppConfig, ConvertTargetFormat, DiskUsage, EngineEnvInitMode, EngineEnvStatus, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, OfficialEngineInstallResult, OfficialEngineRelease, OfficialManagedEngineType, PerformanceStats, ProxyMode, ServerStatus } from "./types";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -603,13 +603,15 @@ export async function checkLlamaCppUpdate(backend?: string, cudaVersion?: string
   return invoke<LlamaCppRelease>("check_llamacpp_update", payload);
 }
 
-/** 一键更新 / 重新安装 llama.cpp（返回安装后的 llama-server 路径） */
+/** 一键更新 / 重新安装 llama.cpp（返回安装后的 llama-server 路径）；支持指定 targetDir 与 engineId 独立更新任意分支 */
 export async function downloadLlamaCpp(input: {
   backend: string;
   cudaVersion?: string;
   assetUrl?: string;
   assetName?: string;
   tag?: string;
+  targetDir?: string;
+  engineId?: string;
 }): Promise<string> {
   if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
   return invoke<string>("download_llamacpp", {
@@ -618,6 +620,8 @@ export async function downloadLlamaCpp(input: {
     assetUrl: input.assetUrl ?? null,
     assetName: input.assetName ?? null,
     tag: input.tag ?? null,
+    targetDir: input.targetDir ?? null,
+    engineId: input.engineId ?? null,
   });
 }
 
@@ -631,6 +635,75 @@ export async function cancelLlamaCppUpdate(): Promise<void> {
 export async function onDownloadProgress(handler: (payload: DownloadProgress) => void): Promise<UnlistenFn | undefined> {
   if (!isTauri()) return undefined;
   return listen<DownloadProgress>("download-progress", (event) => handler(event.payload));
+}
+
+/* ==================== Basalt / PolyStrata 官方引擎更新与环境初始化 ==================== */
+
+/** 检查 Basalt 或原版 PolyStrata 官方最新 Release */
+export async function checkOfficialEngineUpdate(input: {
+  engineType: OfficialManagedEngineType;
+  targetPath?: string | null;
+  backend?: string | null;
+  hipFamily?: string | null;
+}): Promise<OfficialEngineRelease> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  return invoke<OfficialEngineRelease>("check_official_engine_update", {
+    engineType: input.engineType,
+    targetPath: input.targetPath ?? null,
+    backend: input.backend ?? null,
+    hipFamily: input.hipFamily ?? null,
+  });
+}
+
+/** 下载安装或原地更新 Basalt / PolyStrata 官方构建（保留 .venv 与用户配置） */
+export async function installOrUpdateOfficialEngine(input: {
+  engineType: OfficialManagedEngineType;
+  targetDir?: string | null;
+  existingExePath?: string | null;
+  backend?: string | null;
+  hipFamily?: string | null;
+}): Promise<OfficialEngineInstallResult> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  return invoke<OfficialEngineInstallResult>("install_or_update_official_engine", {
+    engineType: input.engineType,
+    targetDir: input.targetDir ?? null,
+    existingExePath: input.existingExePath ?? null,
+    backend: input.backend ?? null,
+    hipFamily: input.hipFamily ?? null,
+  });
+}
+
+/** 取消正在进行的 Basalt / PolyStrata 下载与解压 */
+export async function cancelOfficialEngineUpdate(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cancel_official_engine_update");
+}
+
+/** 检测 Basalt / PolyStrata 的 .venv / Python / CUDA 13 / 官方脚本环境状态 */
+export async function inspectEngineEnv(
+  engineType: OfficialManagedEngineType,
+  path: string,
+): Promise<EngineEnvStatus> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  return invoke<EngineEnvStatus>("inspect_engine_env", { engineType, path });
+}
+
+/** 在独立可见 Windows 终端中执行 Basalt / PolyStrata 官方环境初始化或更新脚本 */
+export async function launchEngineEnvInit(
+  engineType: OfficialManagedEngineType,
+  rootDir: string,
+  mode: EngineEnvInitMode,
+): Promise<void> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  await invoke("launch_engine_env_init", { engineType, rootDir, mode });
+}
+
+/** 选择官方引擎首次安装目录（PolyStrata 自动校验纯 ASCII 路径） */
+export async function pickOfficialEngineInstallDir(
+  engineType: OfficialManagedEngineType | "llamacpp",
+): Promise<string> {
+  if (!isTauri()) return "";
+  return invoke<string>("pick_official_engine_install_dir", { engineType });
 }
 
 /* ==================== 社区探索（HuggingFace） ==================== */

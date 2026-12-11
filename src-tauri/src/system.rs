@@ -463,7 +463,7 @@ pub(crate) struct HardwareInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GpuInfo {
-    vendor: String,
+    pub(crate) vendor: String,
     supported: bool,
     /// GPU 总显存（MiB；无独显 / 非 NVIDIA 驱动时为空）
     vram_total_mb: Option<f64>,

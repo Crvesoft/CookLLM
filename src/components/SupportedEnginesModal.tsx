@@ -1,9 +1,11 @@
 import { useEffect, useMemo } from "react";
-import { Check, Cpu, ExternalLink, Layers, Plus, Terminal, X } from "lucide-react";
+import { Check, Cpu, Download, ExternalLink, FolderOpen, Layers, Plus, Terminal, X } from "lucide-react";
 import { useI18n, type MessageKey } from "../i18n";
 import { openExternal } from "../tauri";
-import type { EngineType, LlamaEngine } from "../types";
+import type { EngineType, LlamaEngine, OfficialManagedEngineType } from "../types";
 import { cn, getEngineTypeDisplay } from "../utils";
+
+export type InstallableOfficialEngineType = OfficialManagedEngineType | "llamacpp";
 
 export interface SupportedEngineSpec {
   type: EngineType;
@@ -78,11 +80,146 @@ export const SUPPORTED_ENGINES: SupportedEngineSpec[] = [
   },
 ];
 
+interface SupportedEnginesGridProps {
+  engines: LlamaEngine[];
+  onInstallOfficialEngine?: (engineType: InstallableOfficialEngineType) => void;
+  onImportLocal?: () => void;
+  onManageEngine?: (engineType: EngineType) => void;
+}
+
+/** 可复用的原生支持引擎目录网格（内嵌在引擎中心「获取与支持」Tab 中） */
+export function SupportedEnginesGrid({
+  engines,
+  onInstallOfficialEngine,
+  onImportLocal,
+  onManageEngine,
+}: SupportedEnginesGridProps) {
+  const { t } = useI18n();
+
+  const installedInfo = useMemo(() => {
+    const map = new Map<EngineType, { count: number; version?: string }>();
+    for (const eng of engines) {
+      const key = getEngineTypeDisplay(eng.engineType, eng.path).key;
+      const cur = map.get(key);
+      if (!cur) {
+        map.set(key, { count: 1, version: eng.version?.trim() || undefined });
+      } else {
+        cur.count += 1;
+      }
+    }
+    return map;
+  }, [engines]);
+
+  return (
+    <div className="supported-engines-grid">
+      {SUPPORTED_ENGINES.map((spec) => {
+        const info = installedInfo.get(spec.type);
+        const count = info?.count ?? 0;
+        const canOfficialInstall =
+          spec.type === "llamacpp" || spec.type === "basalt" || spec.type === "polystrata";
+        const clickableToManage = count > 0 && Boolean(onManageEngine);
+        const statusText =
+          count > 1
+            ? t("llama.supportedConfigured", { count })
+            : count === 1
+              ? info?.version
+                ? `${t("llama.supportedConfiguredOne")} · ${info.version}`
+                : t("llama.supportedConfiguredOne")
+              : t("llama.supportedNotConfigured");
+
+        return (
+          <article
+            key={spec.type}
+            className={cn(
+              "supported-engine-card",
+              count > 0 && "installed",
+              clickableToManage && "clickable",
+            )}
+            onClick={clickableToManage ? () => onManageEngine?.(spec.type) : undefined}
+            title={clickableToManage ? t("llama.clickToManageEngine") : undefined}
+          >
+            <div className="supported-engine-card-top">
+              <div className="supported-engine-name-row">
+                <Cpu size={14} className="supported-engine-icon" />
+                <h3>{spec.name}</h3>
+                <span className={cn("supported-engine-fmt", spec.formatTone)}>{spec.format}</span>
+              </div>
+              <span className={cn("supported-engine-status", count > 0 ? "ready" : "unconfigured")}>
+                {count > 0 && <Check size={11} />}
+                <span>{statusText}</span>
+              </span>
+            </div>
+
+            <p className="supported-engine-desc">{t(spec.descKey)}</p>
+
+            <div className="supported-engine-meta">
+              <div className="supported-engine-meta-row" title={spec.entryBinary}>
+                <Terminal size={12} />
+                <code>{spec.entryBinary}</code>
+              </div>
+              <div className="supported-engine-footer-row">
+                <div className="supported-engine-backends">
+                  {spec.backends.map((b) => (
+                    <span key={b} className="supported-engine-backend-pill">{b}</span>
+                  ))}
+                </div>
+                <div className="supported-engine-card-actions">
+                  {count === 0 &&
+                    (canOfficialInstall && onInstallOfficialEngine ? (
+                      <button
+                        type="button"
+                        className="supported-engine-install-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onInstallOfficialEngine(spec.type as InstallableOfficialEngineType);
+                        }}
+                      >
+                        <Download size={11} />
+                        <span>{t("llama.officialInstallBtn")}</span>
+                      </button>
+                    ) : onImportLocal ? (
+                      <button
+                        type="button"
+                        className="supported-engine-link-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onImportLocal();
+                        }}
+                      >
+                        <FolderOpen size={11} />
+                        <span>{t("llama.importLocalBtn")}</span>
+                      </button>
+                    ) : null)}
+                  {spec.repoUrl && (
+                    <button
+                      type="button"
+                      className="supported-engine-link-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openExternal(spec.repoUrl!);
+                      }}
+                      title={spec.repoUrl}
+                    >
+                      <span>GitHub</span>
+                      <ExternalLink size={11} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
 interface SupportedEnginesModalProps {
   open: boolean;
   engines: LlamaEngine[];
   onClose: () => void;
   onAddBranch?: () => void;
+  onInstallOfficialEngine?: (engineType: InstallableOfficialEngineType) => void;
 }
 
 export default function SupportedEnginesModal({
@@ -90,6 +227,7 @@ export default function SupportedEnginesModal({
   engines,
   onClose,
   onAddBranch,
+  onInstallOfficialEngine,
 }: SupportedEnginesModalProps) {
   const { t } = useI18n();
 
@@ -105,15 +243,6 @@ export default function SupportedEnginesModal({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [open, onClose]);
-
-  const installedCounts = useMemo(() => {
-    const map = new Map<EngineType, number>();
-    for (const eng of engines) {
-      const key = getEngineTypeDisplay(eng.engineType, eng.path).key;
-      map.set(key, (map.get(key) ?? 0) + 1);
-    }
-    return map;
-  }, [engines]);
 
   if (!open) return null;
 
@@ -148,57 +277,25 @@ export default function SupportedEnginesModal({
         </header>
 
         <div className="supported-engines-body">
-          <div className="supported-engines-grid">
-            {SUPPORTED_ENGINES.map((spec) => {
-              const count = installedCounts.get(spec.type) ?? 0;
-              return (
-                <article key={spec.type} className={cn("supported-engine-card", count > 0 && "installed")}>
-                  <div className="supported-engine-card-top">
-                    <div className="supported-engine-name-row">
-                      <Cpu size={14} className="supported-engine-icon" />
-                      <h3>{spec.name}</h3>
-                      <span className={cn("supported-engine-fmt", spec.formatTone)}>{spec.format}</span>
-                    </div>
-                    <span className={cn("supported-engine-status", count > 0 ? "ready" : "unconfigured")}>
-                      {count > 0 && <Check size={11} />}
-                      <span>
-                        {count > 0
-                          ? t("llama.supportedConfigured", { count })
-                          : t("llama.supportedNotConfigured")}
-                      </span>
-                    </span>
-                  </div>
-
-                  <p className="supported-engine-desc">{t(spec.descKey)}</p>
-
-                  <div className="supported-engine-meta">
-                    <div className="supported-engine-meta-row" title={spec.entryBinary}>
-                      <Terminal size={12} />
-                      <code>{spec.entryBinary}</code>
-                    </div>
-                    <div className="supported-engine-footer-row">
-                      <div className="supported-engine-backends">
-                        {spec.backends.map((b) => (
-                          <span key={b} className="supported-engine-backend-pill">{b}</span>
-                        ))}
-                      </div>
-                      {spec.repoUrl && (
-                        <button
-                          type="button"
-                          className="supported-engine-link-btn"
-                          onClick={() => void openExternal(spec.repoUrl!)}
-                          title={spec.repoUrl}
-                        >
-                          <span>GitHub</span>
-                          <ExternalLink size={11} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
+          <SupportedEnginesGrid
+            engines={engines}
+            onInstallOfficialEngine={
+              onInstallOfficialEngine
+                ? (engineType) => {
+                    onClose();
+                    onInstallOfficialEngine(engineType);
+                  }
+                : undefined
+            }
+            onImportLocal={
+              onAddBranch
+                ? () => {
+                    onClose();
+                    onAddBranch();
+                  }
+                : undefined
+            }
+          />
         </div>
 
         <footer className="supported-engines-footer">

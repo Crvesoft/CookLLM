@@ -144,6 +144,37 @@ pub(super) fn normalize_version_str(raw: &str) -> String {
     raw.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase()
 }
 
+fn parse_semver_tuple(raw: &str) -> Option<Vec<u64>> {
+    let norm = normalize_version_str(raw);
+    let core = norm.split(['-', '+']).next().unwrap_or("");
+    if core.is_empty() {
+        return None;
+    }
+    let parts: Option<Vec<u64>> = core.split('.').map(|s| s.parse::<u64>().ok()).collect();
+    parts.filter(|v| !v.is_empty())
+}
+
+/// 判断本地整合包版本是否已不低于远端发布版本（避免本地为 v1.2.4 时对远端 v1.2.3 误报“可更新”降级）。
+pub(super) fn is_converter_up_to_date(local: &str, remote: &str) -> bool {
+    let a = normalize_version_str(local);
+    let b = normalize_version_str(remote);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if let (Some(la), Some(rb)) = (parse_semver_tuple(&a), parse_semver_tuple(&b)) {
+        let len = la.len().max(rb.len());
+        for i in 0..len {
+            let lv = *la.get(i).unwrap_or(&0);
+            let rv = *rb.get(i).unwrap_or(&0);
+            if lv != rv {
+                return lv > rv;
+            }
+        }
+        return true;
+    }
+    a == b
+}
+
 fn read_bundle_manifest(root: &Path) -> Option<BundleManifest> {
     let path = root.join("bundle-manifest.json");
     let text = fs::read_to_string(path).ok()?;
@@ -369,11 +400,7 @@ pub(crate) async fn check_ninfer_converter_release(
             && status
                 .local_version
                 .as_deref()
-                .map(|local| {
-                    let a = normalize_version_str(local);
-                    let b = normalize_version_str(&tag);
-                    !a.is_empty() && !b.is_empty() && a == b
-                })
+                .map(|local| is_converter_up_to_date(local, &tag))
                 .unwrap_or(false);
         Ok(NinferConverterRelease {
             tag,

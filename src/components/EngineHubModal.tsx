@@ -3,6 +3,7 @@ import {
   Cpu,
   Search,
   Check,
+  Circle,
   Plus,
   FolderOpen,
   FileCode,
@@ -10,35 +11,89 @@ import {
   Trash2,
   X,
   GitBranch,
-  Wrench,
   Loader2,
   Layers,
-  ChevronRight,
+  Terminal,
+  AlertTriangle,
+  RefreshCw,
+  Download,
+  RotateCw,
 } from "lucide-react";
-import type { LlamaEngine } from "../types";
+import type {
+  EngineEnvStatus,
+  EngineType,
+  LlamaBackend,
+  LlamaEngine,
+  LlamaLogPayload,
+  OfficialManagedEngineType,
+} from "../types";
 import { useI18n } from "../i18n";
-import type { EngineType } from "../types";
-import { cn, formatEngineBackend, detectEngineType, getEngineTypeDisplay } from "../utils";
 import {
+  cn,
+  formatBytes,
+  formatEngineBackend,
+  formatMB,
+  detectEngineType,
+  getEngineTypeDisplay,
+} from "../utils";
+import {
+  cancelLlamaCppUpdate,
+  cancelOfficialEngineUpdate,
+  checkLlamaCppUpdate,
+  checkOfficialEngineUpdate,
+  downloadLlamaCpp,
   getLlamaCppStatus,
+  inspectEngineEnv,
+  installOrUpdateOfficialEngine,
+  onDownloadProgress,
   pickServerDir,
   pickServerFile,
   revealInFolder,
+  type DownloadProgress,
   type LlamaCppLocalStatus,
   type ServerCandidate,
 } from "../tauri";
 import ConfirmModal from "./ConfirmModal";
-import SupportedEnginesModal, { SUPPORTED_ENGINES } from "./SupportedEnginesModal";
+import EngineEnvInitModal from "./EngineEnvInitModal";
+import {
+  SUPPORTED_ENGINES,
+  SupportedEnginesGrid,
+  type InstallableOfficialEngineType,
+} from "./SupportedEnginesModal";
+
+interface EngineUpdateInfo {
+  tag: string;
+  localVersion?: string;
+  sizeBytes?: number;
+  hasUpdate: boolean;
+  upToDate: boolean;
+  matchBackend?: string;
+  matchHipFamily?: string;
+  hipFamilies?: string[];
+  error?: string;
+}
+
+const POLY_HIP_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "rdna4", label: "RDNA 4" },
+  { value: "rdna3", label: "RDNA 3" },
+  { value: "rdna2", label: "RDNA 2" },
+  { value: "rdna1", label: "RDNA 1" },
+  { value: "igpu", label: "iGPU" },
+];
 
 interface EngineHubModalProps {
   open: boolean;
   onClose: () => void;
   activeEngineId: string | undefined;
   engines: LlamaEngine[];
+  defaultLlamaBackend?: LlamaBackend;
+  defaultLlamaCudaVersion?: string;
   onSelectActiveEngine: (engine: LlamaEngine) => void;
   onSaveEngine: (engine: LlamaEngine) => void;
   onDeleteEngine: (engineId: string) => void;
   onOpenAddModal: () => void;
+  onInstallOfficialEngine?: (engineType: InstallableOfficialEngineType) => void;
+  onLog?: (line: string, stream?: LlamaLogPayload["stream"]) => void;
 }
 
 export default function EngineHubModal({
@@ -46,16 +101,36 @@ export default function EngineHubModal({
   onClose,
   activeEngineId,
   engines,
+  defaultLlamaBackend,
+  defaultLlamaCudaVersion,
   onSelectActiveEngine,
   onSaveEngine,
   onDeleteEngine,
   onOpenAddModal,
+  onInstallOfficialEngine,
+  onLog,
 }: EngineHubModalProps) {
   const { t } = useI18n();
+  const [activeTab, setActiveTab] = useState<"installed" | "catalog">("installed");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string>(activeEngineId || engines[0]?.id || "");
   const [deletingEngine, setDeletingEngine] = useState<LlamaEngine | null>(null);
-  const [supportedOpen, setSupportedOpen] = useState(false);
+  const [envStatus, setEnvStatus] = useState<EngineEnvStatus | null>(null);
+  const [envInitOpen, setEnvInitOpen] = useState(false);
+  const [envInitReason, setEnvInitReason] = useState<string | null>(null);
+
+  // 每个引擎分支的远程版本快照与批量检查状态
+  const [updateMap, setUpdateMap] = useState<Record<string, EngineUpdateInfo>>({});
+  const [checkingAll, setCheckingAll] = useState(false);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [updatingEngineId, setUpdatingEngineId] = useState<string | null>(null);
+  const updatingEngineIdRef = useRef<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<DownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  // PolyStrata 后端与 HIP 架构选择（按选中引擎同步）
+  const [polyBackend, setPolyBackend] = useState<"cuda" | "hip">("cuda");
+  const [polyHipFamily, setPolyHipFamily] = useState<string>("rdna3");
 
   // 详情编辑表单状态
   const [draftName, setDraftName] = useState("");
@@ -65,33 +140,50 @@ export default function EngineHubModal({
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [dirCandidates, setDirCandidates] = useState<ServerCandidate[] | null>(null);
 
-  // 打开弹窗瞬间重置选中项为活跃引擎，弹窗开启期间保持当前浏览选择
+  useEffect(() => {
+    updatingEngineIdRef.current = updatingEngineId;
+  }, [updatingEngineId]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void onDownloadProgress((payload) => {
+      if (!updatingEngineIdRef.current) return;
+      setUpdateProgress(payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   const prevOpenRef = useRef(false);
   useEffect(() => {
     if (open && !prevOpenRef.current) {
+      setActiveTab("installed");
       setQuery("");
       setDirCandidates(null);
-      setSupportedOpen(false);
+      setUpdateError(null);
       const initial = activeEngineId || engines[0]?.id || "";
       setSelectedId(initial);
     }
     prevOpenRef.current = open;
   }, [open, activeEngineId, engines]);
 
-  // 全局 ESC 退出
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !deletingEngine && !supportedOpen) {
+      if (e.key === "Escape" && !deletingEngine && !envInitOpen) {
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose, deletingEngine, supportedOpen]);
+  }, [open, onClose, deletingEngine, envInitOpen]);
 
-  // 过滤分支列表
   const filteredEngines = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return engines;
@@ -107,21 +199,15 @@ export default function EngineHubModal({
     });
   }, [engines, query]);
 
-  // 选中的分支对象
   const selectedEngine = useMemo(() => {
     return engines.find((e) => e.id === selectedId) || engines[0];
   }, [engines, selectedId]);
 
-  // 统计当前已配置的原生支持引擎类型（用于底部“支持的引擎”概览卡）
-  const configuredEngineTypes = useMemo(() => {
-    const set = new Set<EngineType>();
-    for (const eng of engines) {
-      set.add(getEngineTypeDisplay(eng.engineType, eng.path).key);
-    }
-    return set;
-  }, [engines]);
+  const updatableCount = useMemo(
+    () => engines.filter((e) => updateMap[e.id]?.hasUpdate).length,
+    [engines, updateMap],
+  );
 
-  // 选中切换时同步到表单并探测；探测结果只用于展示，持久化仅由保存按钮触发
   useEffect(() => {
     if (!open) return;
     if (selectedEngine) {
@@ -129,62 +215,57 @@ export default function EngineHubModal({
       setDraftPath(selectedEngine.path);
       setSaveSuccess(false);
       setDirCandidates(null);
+      setUpdateError(null);
+
+      const typeKey = getEngineTypeDisplay(selectedEngine.engineType, selectedEngine.path).key;
+      if (typeKey === "polystrata") {
+        const cached = updateMap[selectedEngine.id];
+        const b = (cached?.matchBackend || selectedEngine.backend || "cuda").toLowerCase();
+        setPolyBackend(b === "hip" ? "hip" : "cuda");
+        if (cached?.matchHipFamily) setPolyHipFamily(cached.matchHipFamily);
+      }
 
       if (selectedEngine.path) {
         setProbing(true);
         setProbeStatus(null);
+        setEnvStatus(null);
         void getLlamaCppStatus(selectedEngine.path)
-          .then((st) => setProbeStatus(st))
+          .then((st) => {
+            setProbeStatus(st);
+            const finalKey = getEngineTypeDisplay(st?.engineType || selectedEngine.engineType, selectedEngine.path).key;
+            if (finalKey === "polystrata") {
+              const b = (st?.localBackend || selectedEngine.backend || "cuda").toLowerCase();
+              setPolyBackend(b === "hip" ? "hip" : "cuda");
+            }
+            if (finalKey === "basalt" || finalKey === "polystrata") {
+              void inspectEngineEnv(finalKey, selectedEngine.path)
+                .then((env) => setEnvStatus(env))
+                .catch(() => setEnvStatus(null));
+            }
+          })
           .catch(() => setProbeStatus(null))
           .finally(() => setProbing(false));
+        if (typeKey === "basalt" || typeKey === "polystrata") {
+          void inspectEngineEnv(typeKey, selectedEngine.path)
+            .then((env) => setEnvStatus(env))
+            .catch(() => setEnvStatus(null));
+        }
       } else {
         setProbeStatus(null);
+        setEnvStatus(null);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, selectedEngine]);
 
-  // 探测到的运行时元数据与已保存值不同：允许通过保存按钮显式更新
-  const probeChanged = Boolean(
-    selectedEngine &&
-      probeStatus &&
-      ((probeStatus.cudaVersion && probeStatus.cudaVersion !== selectedEngine.cudaVersion) ||
-        (probeStatus.localVersion && probeStatus.localVersion !== selectedEngine.version) ||
-        (probeStatus.engineType && probeStatus.engineType !== selectedEngine.engineType)),
-  );
-
-  // 检查是否有未保存修改
-  const isModified = Boolean(
-    selectedEngine &&
-      (draftName.trim() !== selectedEngine.name ||
-        draftPath.trim() !== selectedEngine.path ||
-        probeChanged),
-  );
-
-  // 保存修改（引擎架构类型自动识别填充）
-  const handleSave = () => {
-    if (!selectedEngine || !draftPath.trim()) return;
-    const inferredType = (probeStatus?.engineType as EngineType) || detectEngineType(draftPath.trim());
-    const updated: LlamaEngine = {
-      ...selectedEngine,
-      name: draftName.trim() || selectedEngine.name,
-      path: draftPath.trim(),
-      cudaVersion: probeStatus?.cudaVersion || selectedEngine.cudaVersion,
-      version: probeStatus?.localVersion || selectedEngine.version,
-      engineType: inferredType,
-    };
-    onSaveEngine(updated);
-    setDirCandidates(null);
-    setSaveSuccess(true);
-    setTimeout(() => setSaveSuccess(false), 1800);
-  };
-
-  // 应用新的可执行文件路径并重新探测运行时信息
-  const applyDraftPath = async (targetPath: string) => {
-    setDraftPath(targetPath);
+  const probePath = async (targetPath: string) => {
+    if (!targetPath.trim()) {
+      setProbeStatus(null);
+      return;
+    }
     setProbing(true);
-    setProbeStatus(null);
     try {
-      const st = await getLlamaCppStatus(targetPath);
+      const st = await getLlamaCppStatus(targetPath.trim());
       setProbeStatus(st);
     } catch {
       setProbeStatus(null);
@@ -193,58 +274,316 @@ export default function EngineHubModal({
     }
   };
 
-  // 选择目录并自动识别其中的 server 程序
-  const handlePickDir = async () => {
+  const checkSingleEngine = async (
+    eng: LlamaEngine,
+    opts?: { backend?: "cuda" | "hip"; hipFamily?: string; silent?: boolean },
+  ): Promise<EngineUpdateInfo | null> => {
+    const key = getEngineTypeDisplay(eng.engineType, eng.path).key;
+    if (key !== "llamacpp" && key !== "basalt" && key !== "polystrata") {
+      return null;
+    }
+    if (!opts?.silent) {
+      setCheckingId(eng.id);
+      setUpdateError(null);
+    }
     try {
-      const result = await pickServerDir();
-      if (result.status === "selected" && result.selectedPath) {
-        setDirCandidates(null);
-        await applyDraftPath(result.selectedPath);
-      } else if (result.status === "multiple") {
-        setDirCandidates(result.candidates);
-        const first = result.candidates[0];
-        if (first) await applyDraftPath(first.path);
-      } else if (result.status === "none") {
-        const manual = await pickServerFile();
-        if (manual) {
-          setDirCandidates(null);
-          await applyDraftPath(manual);
+      if (key === "llamacpp") {
+        const useBackend = (eng.backend || defaultLlamaBackend || "cuda").toLowerCase();
+        const useCuda = eng.cudaVersion?.split(".")[0] || defaultLlamaCudaVersion || "12";
+        const [st, rel] = await Promise.all([
+          getLlamaCppStatus(eng.path).catch(() => null),
+          checkLlamaCppUpdate(useBackend, useCuda),
+        ]);
+        const local = st?.localVersion || eng.version || "";
+        const sameBackend = st?.localBackend ? st.localBackend === useBackend : true;
+        const upToDate = !!local && sameBackend && rel.tag.toLowerCase().endsWith(local.toLowerCase());
+        const info: EngineUpdateInfo = {
+          tag: rel.tag,
+          localVersion: local || undefined,
+          sizeBytes: rel.matchAsset?.size,
+          hasUpdate: !upToDate,
+          upToDate,
+          matchBackend: rel.matchBackend,
+        };
+        setUpdateMap((prev) => ({ ...prev, [eng.id]: info }));
+        return info;
+      }
+
+      const rel = await checkOfficialEngineUpdate({
+        engineType: key,
+        targetPath: eng.path,
+        backend: key === "polystrata" ? opts?.backend : "cuda",
+        hipFamily: key === "polystrata" && opts?.backend === "hip" ? opts?.hipFamily : undefined,
+      });
+      const info: EngineUpdateInfo = {
+        tag: rel.tag,
+        localVersion: rel.localVersion || undefined,
+        sizeBytes: rel.matchAsset?.size,
+        hasUpdate: !rel.upToDate,
+        upToDate: rel.upToDate,
+        matchBackend: rel.matchBackend,
+        matchHipFamily: rel.matchHipFamily,
+        hipFamilies: rel.hipFamilies,
+      };
+      setUpdateMap((prev) => ({ ...prev, [eng.id]: info }));
+      if (key === "polystrata" && eng.id === selectedEngine?.id) {
+        if (!opts?.backend && (rel.matchBackend === "hip" || rel.matchBackend === "cuda")) {
+          setPolyBackend(rel.matchBackend);
+        }
+        if (!opts?.hipFamily && rel.matchHipFamily) {
+          setPolyHipFamily(rel.matchHipFamily);
         }
       }
-    } catch {
-      setProbing(false);
+      return info;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!opts?.silent) setUpdateError(msg);
+      return null;
+    } finally {
+      if (!opts?.silent) setCheckingId(null);
     }
   };
 
-  // 浏览并更换服务端执行程序
+  const handleCheckAll = async () => {
+    if (checkingAll) return;
+    setCheckingAll(true);
+    setUpdateError(null);
+    try {
+      const targets = engines.filter((e) => {
+        const k = getEngineTypeDisplay(e.engineType, e.path).key;
+        return k === "llamacpp" || k === "basalt" || k === "polystrata";
+      });
+      await Promise.all(targets.map((eng) => checkSingleEngine(eng, { silent: true })));
+    } finally {
+      setCheckingAll(false);
+    }
+  };
+
+  const handleUpdateSelected = async (force = false) => {
+    if (!selectedEngine || updatingEngineId) return;
+    const detKey = getEngineTypeDisplay(
+      probeStatus?.engineType || selectedEngine.engineType,
+      selectedEngine.path,
+    ).key;
+    if (detKey !== "llamacpp" && detKey !== "basalt" && detKey !== "polystrata") return;
+
+    let info = updateMap[selectedEngine.id];
+    if (!force && !info) {
+      info = (await checkSingleEngine(selectedEngine, {
+        backend: detKey === "polystrata" ? polyBackend : undefined,
+        hipFamily: detKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+      })) ?? undefined as unknown as EngineUpdateInfo;
+      if (!info || info.upToDate) return;
+    }
+
+    updatingEngineIdRef.current = selectedEngine.id;
+    setUpdatingEngineId(selectedEngine.id);
+    setUpdateError(null);
+    setUpdateProgress({ phase: "download", percent: 0, downloaded: 0, total: 0, speedBps: 0, message: "" });
+    let cancelled = false;
+
+    try {
+      if (detKey === "llamacpp") {
+        const useBackend = (selectedEngine.backend || defaultLlamaBackend || "cuda").toLowerCase();
+        const useCuda = selectedEngine.cudaVersion?.split(".")[0] || defaultLlamaCudaVersion || "12";
+        const newPath = await downloadLlamaCpp({
+          backend: useBackend,
+          cudaVersion: useCuda,
+          tag: info?.tag,
+          targetDir: selectedEngine.path,
+          engineId: selectedEngine.id,
+        });
+        const newStatus = await getLlamaCppStatus(newPath).catch(() => null);
+        const updatedEng: LlamaEngine = {
+          ...selectedEngine,
+          path: newPath,
+          backend: newStatus?.localBackend || useBackend,
+          cudaVersion: newStatus?.cudaVersion || selectedEngine.cudaVersion,
+          version: newStatus?.localVersion || info?.tag || selectedEngine.version,
+          engineType: "llamacpp",
+        };
+        onSaveEngine(updatedEng);
+        setProbeStatus(newStatus);
+        setUpdateMap((prev) => ({
+          ...prev,
+          [selectedEngine.id]: {
+            ...(prev[selectedEngine.id] || { tag: updatedEng.version || "" }),
+            localVersion: updatedEng.version,
+            hasUpdate: false,
+            upToDate: true,
+          },
+        }));
+        onLog?.(t("llama.updated", { path: newPath }), "system");
+      } else {
+        const res = await installOrUpdateOfficialEngine({
+          engineType: detKey as OfficialManagedEngineType,
+          existingExePath: selectedEngine.path,
+          backend: detKey === "polystrata" ? polyBackend : "cuda",
+          hipFamily: detKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+        });
+        const updatedEng: LlamaEngine = {
+          ...selectedEngine,
+          path: res.exePath,
+          backend: res.backend,
+          cudaVersion: res.cudaVersion || undefined,
+          version: res.version,
+          engineType: detKey,
+        };
+        onSaveEngine(updatedEng);
+        setEnvStatus(res.envStatus);
+        setProbeStatus((prev) =>
+          prev ? { ...prev, localVersion: res.version, localBackend: res.backend as LlamaBackend } : prev,
+        );
+        setUpdateMap((prev) => ({
+          ...prev,
+          [selectedEngine.id]: {
+            ...(prev[selectedEngine.id] || { tag: res.tag }),
+            tag: res.tag,
+            localVersion: res.version,
+            hasUpdate: false,
+            upToDate: true,
+          },
+        }));
+        onLog?.(t("llama.updated", { path: res.exePath }), "system");
+        if (res.needsEnvInit) {
+          setEnvInitReason(res.envReason || "missing_venv");
+          window.setTimeout(() => setEnvInitOpen(true), 450);
+        }
+      }
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      cancelled = raw.includes("取消");
+      const msg = cancelled ? t("llama.cancelled") : raw;
+      setUpdateError(msg);
+      onLog?.(cancelled ? t("llama.cancelled") : t("llama.failed", { error: raw }), cancelled ? "system" : "stderr");
+    } finally {
+      updatingEngineIdRef.current = null;
+      setUpdatingEngineId(null);
+      window.setTimeout(() => setUpdateProgress(null), cancelled ? 400 : 1000);
+    }
+  };
+
+  const handleCancelSelectedUpdate = () => {
+    if (!selectedEngine) return;
+    const detKey = getEngineTypeDisplay(
+      probeStatus?.engineType || selectedEngine.engineType,
+      selectedEngine.path,
+    ).key;
+    if (detKey === "llamacpp") {
+      void cancelLlamaCppUpdate().catch(() => undefined);
+    } else {
+      void cancelOfficialEngineUpdate().catch(() => undefined);
+    }
+  };
+
+  const handlePickDir = async () => {
+    setDirCandidates(null);
+    try {
+      const res = await pickServerDir();
+      if (res.status === "selected" && res.selectedPath) {
+        setDraftPath(res.selectedPath);
+        void probePath(res.selectedPath);
+      } else if (res.status === "multiple" && res.candidates.length > 0) {
+        setDirCandidates(res.candidates);
+        const match =
+          res.candidates.find((c) => c.path.toLowerCase() === draftPath.toLowerCase()) ||
+          res.candidates[0];
+        if (match) {
+          setDraftPath(match.path);
+          void probePath(match.path);
+        }
+      } else if (res.status === "none") {
+        const manual = await pickServerFile();
+        if (manual) {
+          setDraftPath(manual);
+          void probePath(manual);
+        }
+      }
+    } catch { /* ignore */ }
+  };
+
   const handlePickFile = async () => {
+    setDirCandidates(null);
     try {
       const manual = await pickServerFile();
       if (manual) {
-        setDirCandidates(null);
-        await applyDraftPath(manual);
+        setDraftPath(manual);
+        void probePath(manual);
       }
-    } catch {
-      setProbing(false);
-    }
+    } catch { /* ignore */ }
   };
 
   const handleSelectCandidate = (candidate: ServerCandidate) => {
-    setDirCandidates(null);
-    void applyDraftPath(candidate.path);
+    setDraftPath(candidate.path);
+    void probePath(candidate.path);
+  };
+
+  const isModified = useMemo(() => {
+    if (!selectedEngine) return false;
+    return (
+      draftName.trim() !== selectedEngine.name.trim() ||
+      draftPath.trim() !== selectedEngine.path.trim()
+    );
+  }, [selectedEngine, draftName, draftPath]);
+
+  const handleSave = () => {
+    if (!selectedEngine || !draftPath.trim()) return;
+    const trimmedPath = draftPath.trim();
+    const detectedType = (probeStatus?.engineType as EngineType) || detectEngineType(trimmedPath);
+    const updated: LlamaEngine = {
+      ...selectedEngine,
+      name: draftName.trim() || selectedEngine.name,
+      path: trimmedPath,
+      backend: probeStatus?.localBackend || selectedEngine.backend || "cuda",
+      cudaVersion: probeStatus?.cudaVersion || selectedEngine.cudaVersion,
+      version: probeStatus?.localVersion || selectedEngine.version,
+      engineType: detectedType,
+    };
+    onSaveEngine(updated);
+    setSaveSuccess(true);
+    setTimeout(() => setSaveSuccess(false), 1800);
   };
 
   if (!open) return null;
 
   const isActive = selectedEngine?.id === activeEngineId;
-  const hasDirCandidates = Boolean(dirCandidates && dirCandidates.length > 0);
+  const hasDirCandidates = Boolean(dirCandidates && dirCandidates.length > 1);
+  const selectedTypeDisplay = selectedEngine
+    ? getEngineTypeDisplay(probeStatus?.engineType || selectedEngine.engineType, draftPath || selectedEngine.path)
+    : null;
+  const selectedDetKey = selectedTypeDisplay?.key ?? null;
+  const selectedIsOfficialUpdatable =
+    selectedDetKey === "llamacpp" || selectedDetKey === "basalt" || selectedDetKey === "polystrata";
+  const selectedUpdateInfo = selectedEngine ? updateMap[selectedEngine.id] : undefined;
+  const isUpdatingCurrent = Boolean(selectedEngine && updatingEngineId === selectedEngine.id);
+  const isCheckingCurrent = Boolean(selectedEngine && (checkingId === selectedEngine.id || checkingAll));
+  const isIndeterminate = Boolean(updateProgress && updateProgress.phase === "download" && updateProgress.total === 0);
+
+  // 顶部副标题：平静展示「类型 · 版本 · 后端」，分支名与类型同名时不重复写类型
+  const headerMetaText = (() => {
+    if (!selectedEngine) return "";
+    const parts: string[] = [];
+    if (selectedTypeDisplay && selectedTypeDisplay.label.toLowerCase() !== selectedEngine.name.trim().toLowerCase()) {
+      parts.push(selectedTypeDisplay.label);
+    }
+    const ver = selectedUpdateInfo?.localVersion || probeStatus?.localVersion || selectedEngine.version;
+    if (ver) parts.push(ver);
+    const backendLabel = formatEngineBackend(
+      probeStatus?.localBackend || selectedEngine.backend,
+      probeStatus?.cudaVersion || selectedEngine.cudaVersion,
+    );
+    if (backendLabel) parts.push(backendLabel);
+    return parts.join(" · ");
+  })();
 
   return (
     <div
       className="modal-backdrop engine-hub-backdrop"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="engine-hub-modal" role="dialog" aria-modal="true">
+      <div className="engine-hub-modal" role="dialog" aria-modal="true" aria-label={t("llama.hubTitle")}>
         <header className="engine-hub-header">
           <div className="engine-hub-title-icon">
             <Cpu size={17} />
@@ -253,6 +592,23 @@ export default function EngineHubModal({
             <h2>{t("llama.hubTitle")}</h2>
           </div>
           <div className="engine-hub-header-actions">
+            {activeTab === "installed" && (
+              <button
+                type="button"
+                className="engine-hub-action-btn"
+                disabled={checkingAll || updatingEngineId !== null}
+                onClick={() => void handleCheckAll()}
+              >
+                <RefreshCw size={12} className={checkingAll ? "spin" : ""} />
+                <span>
+                  {checkingAll
+                    ? t("llama.checking")
+                    : updatableCount > 0
+                      ? t("llama.checkAllUpdatesCount", { count: updatableCount })
+                      : t("llama.checkAllUpdates")}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               className="engine-hub-icon-button"
@@ -265,111 +621,129 @@ export default function EngineHubModal({
           </div>
         </header>
 
-        <div className="engine-hub-body">
-          <aside className="engine-hub-card engine-hub-sidebar">
-            <div className="engine-hub-card-head engine-hub-side-head">
-              <div className="engine-hub-head-icon">
-                <GitBranch size={15} />
-              </div>
-              <div className="engine-hub-head-copy">
-                <h3>{t("llama.localBranches")}</h3>
-              </div>
-              <span className="engine-hub-count">{engines.length}</span>
-            </div>
+        {/* 双 Tab 切换栏：我的引擎 | 获取与支持 */}
+        <nav className="engine-hub-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "installed"}
+            className={cn("engine-hub-tab", activeTab === "installed" && "active")}
+            onClick={() => setActiveTab("installed")}
+          >
+            <GitBranch size={13} />
+            <span>{t("llama.hubTabInstalled", { count: engines.length })}</span>
+            {updatableCount > 0 && <span className="engine-hub-tab-dot" title={t("llama.hasUpdateBadge")} />}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "catalog"}
+            className={cn("engine-hub-tab", activeTab === "catalog" && "active")}
+            onClick={() => setActiveTab("catalog")}
+          >
+            <Layers size={13} />
+            <span>{t("llama.hubTabCatalog", { count: SUPPORTED_ENGINES.length })}</span>
+          </button>
+        </nav>
 
-            <div className="engine-hub-search-wrap">
-              <Search size={13} className="engine-hub-search-icon" />
-              <input
-                type="text"
-                className="engine-hub-search-input"
-                placeholder={t("llama.searchPlaceholder")}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
+        {activeTab === "installed" ? (
+          <div className="engine-hub-body">
+            {/* 精简左侧栏：去冗余标题，直接搜索 + 列表 + 添加分支 */}
+            <aside className="engine-hub-card engine-hub-sidebar">
+              <div className="engine-hub-search-wrap compact-top">
+                <Search size={13} className="engine-hub-search-icon" />
+                <input
+                  type="text"
+                  className="engine-hub-search-input"
+                  placeholder={t("llama.searchPlaceholder")}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
 
-            <div className="engine-hub-branch-list">
-              {filteredEngines.length === 0 ? (
-                <div className="engine-hub-empty">
-                  <span>{t("llama.noMatchingBranches")}</span>
-                </div>
-              ) : (
-                filteredEngines.map((item) => {
-                  const isCurActive = item.id === activeEngineId;
-                  const isCurSelected = item.id === selectedEngine?.id;
-                  return (
-                    <div
-                      key={item.id}
-                      className={cn("engine-hub-branch-item", isCurSelected && "selected")}
-                      onClick={() => setSelectedId(item.id)}
-                    >
-                      <div className="engine-hub-item-left">
-                        <span className="engine-hub-status-dot">
-                          {isCurActive ? (
-                            <Check size={13} className="engine-hub-check-active" />
-                          ) : (
-                            <span className="engine-hub-check-placeholder" />
+              <div className="engine-hub-branch-list">
+                {filteredEngines.length === 0 ? (
+                  <div className="engine-hub-empty">
+                    <span>{t("llama.noMatchingBranches")}</span>
+                  </div>
+                ) : (
+                  filteredEngines.map((item) => {
+                    const isCurActive = item.id === activeEngineId;
+                    const isCurSelected = item.id === selectedEngine?.id;
+                    const itemHasUpdate = Boolean(updateMap[item.id]?.hasUpdate);
+                    const itemTypeKey = getEngineTypeDisplay(item.engineType, item.path).key;
+                    const itemBackend =
+                      itemTypeKey === "basalt"
+                        ? "cuda"
+                        : isCurSelected && probeStatus?.localBackend
+                          ? probeStatus.localBackend
+                          : item.backend || "cuda";
+                    const itemCuda =
+                      isCurSelected && probeStatus?.cudaVersion
+                        ? probeStatus.cudaVersion
+                        : item.cudaVersion || (itemTypeKey === "basalt" ? "13" : undefined);
+                    return (
+                      <div
+                        key={item.id}
+                        className={cn("engine-hub-branch-item", isCurSelected && "selected")}
+                        onClick={() => setSelectedId(item.id)}
+                      >
+                        <div className="engine-hub-item-left">
+                          <span className="engine-hub-status-dot">
+                            {isCurActive ? (
+                              <Check size={13} className="engine-hub-check-active" />
+                            ) : (
+                              <span className="engine-hub-check-placeholder" />
+                            )}
+                          </span>
+                          <span className="engine-hub-item-name" title={item.name}>
+                            {item.name}
+                          </span>
+                          {itemHasUpdate && (
+                            <span className="engine-hub-update-dot" title={t("llama.hasUpdateBadge")} />
                           )}
-                        </span>
-                        <span className="engine-hub-item-name" title={item.name}>
-                          {item.name}
+                        </div>
+                        <span
+                          className={cn(
+                            "engine-hub-tag backend",
+                            itemBackend.toLowerCase(),
+                          )}
+                        >
+                          {formatEngineBackend(itemBackend, itemCuda)}
                         </span>
                       </div>
-                      <span
-                        className={cn(
-                          "engine-hub-tag backend",
-                          (item.backend || "cuda").toLowerCase(),
-                        )}
-                      >
-                        {formatEngineBackend(
-                          item.backend,
-                          item.id === selectedEngine?.id && probeStatus?.cudaVersion
-                            ? probeStatus.cudaVersion
-                            : item.cudaVersion,
-                        )}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                    );
+                  })
+                )}
+              </div>
 
-            <div className="engine-hub-sidebar-footer">
-              <button type="button" className="engine-hub-add-btn" onClick={onOpenAddModal}>
-                <Plus size={13} />
-                <span>{t("llama.addBranch")}</span>
-              </button>
-            </div>
-          </aside>
+              <div className="engine-hub-sidebar-footer">
+                <button type="button" className="engine-hub-add-btn" onClick={onOpenAddModal}>
+                  <Plus size={13} />
+                  <span>{t("llama.addBranch")}</span>
+                </button>
+              </div>
+            </aside>
 
-          <main className="engine-hub-main">
-            {selectedEngine ? (
-              <>
+            <main className="engine-hub-main">
+              {selectedEngine ? (
                 <section className="engine-hub-card engine-hub-detail">
-                  <div className="engine-hub-card-head engine-hub-detail-head">
+                  {/* 顶部身份栏：标题 + 平静副文本，右上角固定「打开目录 + 删除」 */}
+                  <div className="engine-hub-card-head engine-hub-detail-head clean">
                     <div className="engine-hub-engine-tile">
                       <Cpu size={16} />
                     </div>
                     <div className="engine-hub-identity">
-                      <div className="engine-hub-identity-row">
-                        <h3 title={selectedEngine.name}>{selectedEngine.name}</h3>
-                        <span className={cn("engine-hub-status-pill", isActive ? "active" : "standby")}>
-                          {isActive && <Check size={11} />}
-                          <span>{isActive ? t("llama.activeBadge") : t("llama.standbyBadge")}</span>
-                        </span>
+                      <h3 title={selectedEngine.name}>{selectedEngine.name}</h3>
+                      <div className="engine-hub-meta-subtitle">
+                        {probing ? (
+                          <Loader2 size={11} className="spin" />
+                        ) : (
+                          <span>{headerMetaText || "--"}</span>
+                        )}
                       </div>
                     </div>
                     <div className="engine-hub-detail-actions">
-                      {!isActive && (
-                        <button
-                          type="button"
-                          className="engine-hub-action-btn"
-                          onClick={() => onSelectActiveEngine(selectedEngine)}
-                        >
-                          <Check size={12} />
-                          <span>{t("llama.setActive")}</span>
-                        </button>
-                      )}
                       <button
                         type="button"
                         className="engine-hub-action-btn"
@@ -392,7 +766,220 @@ export default function EngineHubModal({
                     </div>
                   </div>
 
+                  {/* 统一对齐的干净列表行（无内嵌框、无冗余构建信息区） */}
                   <div className="engine-hub-rows">
+                    {selectedIsOfficialUpdatable && (
+                      <div className="engine-hub-row engine-hub-update-row">
+                        <span className="engine-hub-label">{t("llama.hubUpdateRowLabel")}</span>
+                        <div className="engine-hub-control engine-hub-update-inline">
+                          <div className="engine-hub-update-status-copy">
+                            {selectedUpdateInfo ? (
+                              <>
+                                <span className="engine-hub-update-ver-text">
+                                  {t("llama.remoteVersionLabel")} {selectedUpdateInfo.tag}
+                                  {selectedUpdateInfo.sizeBytes ? ` (${formatMB(selectedUpdateInfo.sizeBytes)})` : ""}
+                                </span>
+                                {selectedUpdateInfo.upToDate && (
+                                  <span className="engine-hub-inline-ok">
+                                    <Check size={12} />
+                                    <span>{t("llama.upToDateBadge")}</span>
+                                  </span>
+                                )}
+                                {selectedUpdateInfo.hasUpdate && (
+                                  <span className="engine-ver-status-pill updatable">
+                                    <span>{t("llama.updateAvailableBadge")}</span>
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="engine-hub-update-hint-text">
+                                {isCheckingCurrent ? t("llama.checking") : t("llama.clickToCheckUpdate")}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="engine-hub-update-actions">
+                            {selectedDetKey === "polystrata" && (
+                              <div className="engine-hub-poly-selects">
+                                <select
+                                  className="engine-hub-mini-select"
+                                  value={polyBackend}
+                                  disabled={isUpdatingCurrent}
+                                  onChange={(e) => {
+                                    const next = e.target.value === "hip" ? "hip" : "cuda";
+                                    setPolyBackend(next);
+                                    void checkSingleEngine(selectedEngine, {
+                                      backend: next,
+                                      hipFamily: next === "hip" ? polyHipFamily : undefined,
+                                    });
+                                  }}
+                                >
+                                  <option value="cuda">CUDA</option>
+                                  <option value="hip">AMD HIP</option>
+                                </select>
+                                {polyBackend === "hip" && (
+                                  <select
+                                    className="engine-hub-mini-select"
+                                    value={polyHipFamily}
+                                    disabled={isUpdatingCurrent}
+                                    onChange={(e) => {
+                                      const fam = e.target.value;
+                                      setPolyHipFamily(fam);
+                                      void checkSingleEngine(selectedEngine, {
+                                        backend: "hip",
+                                        hipFamily: fam,
+                                      });
+                                    }}
+                                  >
+                                    {POLY_HIP_OPTIONS.map((o) => (
+                                      <option key={o.value} value={o.value}>
+                                        {o.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </div>
+                            )}
+
+                            {selectedUpdateInfo ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="engine-hub-action-btn engine-hub-icon-refresh-btn"
+                                  disabled={isCheckingCurrent || updatingEngineId !== null}
+                                  title={t("llama.recheckUpdateTitle")}
+                                  onClick={() =>
+                                    void checkSingleEngine(selectedEngine, {
+                                      backend: selectedDetKey === "polystrata" ? polyBackend : undefined,
+                                      hipFamily: selectedDetKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+                                    })
+                                  }
+                                >
+                                  <RefreshCw size={12} className={isCheckingCurrent ? "spin" : ""} />
+                                </button>
+                                {selectedUpdateInfo.upToDate ? (
+                                  <button
+                                    type="button"
+                                    className="engine-hub-action-btn"
+                                    disabled={updatingEngineId !== null || isCheckingCurrent}
+                                    onClick={() => void handleUpdateSelected(true)}
+                                  >
+                                    <RotateCw size={12} className={isUpdatingCurrent ? "spin" : ""} />
+                                    <span>{t("llama.forceReinstall")}</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="engine-primary-btn compact"
+                                    disabled={updatingEngineId !== null || isCheckingCurrent}
+                                    onClick={() => void handleUpdateSelected(false)}
+                                  >
+                                    {isUpdatingCurrent ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
+                                    <span>{t("llama.updateBtnTag", { tag: selectedUpdateInfo.tag })}</span>
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="engine-hub-action-btn"
+                                disabled={isCheckingCurrent || updatingEngineId !== null}
+                                onClick={() =>
+                                  void checkSingleEngine(selectedEngine, {
+                                    backend: selectedDetKey === "polystrata" ? polyBackend : undefined,
+                                    hipFamily: selectedDetKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+                                  })
+                                }
+                              >
+                                <RefreshCw size={12} className={isCheckingCurrent ? "spin" : ""} />
+                                <span>{t("llama.checkUpdateBtn")}</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isUpdatingCurrent && updateProgress && (
+                          <div className="engine-hub-inline-progress full-width">
+                            <div className="engine-hub-progress-row">
+                              <span className="engine-hub-progress-msg">
+                                {updateProgress.message ||
+                                  (updateProgress.phase === "extract"
+                                    ? t("llama.phaseExtract")
+                                    : updateProgress.phase === "install"
+                                      ? t("llama.phaseInstall")
+                                      : t("llama.phaseDownload"))}
+                              </span>
+                              <div className="engine-hub-progress-right">
+                                {updateProgress.speedBps > 0 && updateProgress.phase === "download" && (
+                                  <span>{formatBytes(updateProgress.speedBps)}/s</span>
+                                )}
+                                {updateProgress.phase === "download" && (updateProgress.downloaded > 0 || updateProgress.total > 0) && (
+                                  <span>
+                                    {updateProgress.total > 0
+                                      ? `${formatMB(updateProgress.downloaded)} / ${formatMB(updateProgress.total)}`
+                                      : formatMB(updateProgress.downloaded)}
+                                  </span>
+                                )}
+                                {!isIndeterminate && <strong>{Math.min(100, updateProgress.percent)}%</strong>}
+                                {updateProgress.phase !== "done" && (
+                                  <button
+                                    type="button"
+                                    className="ghost-icon compact"
+                                    onClick={handleCancelSelectedUpdate}
+                                    title={t("llama.cancelUpdate")}
+                                  >
+                                    <X size={13} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="download-bar">
+                              <div
+                                className={cn("download-bar-inner", isIndeterminate && "indeterminate")}
+                                style={isIndeterminate ? undefined : { width: `${Math.min(100, updateProgress.percent)}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {updateError && <p className="import-error engine-hub-update-err">{updateError}</p>}
+                      </div>
+                    )}
+
+                    {(selectedDetKey === "basalt" || selectedDetKey === "polystrata") && (
+                      <div className="engine-hub-row">
+                        <span className="engine-hub-label">{t("llama.envInit.envRowLabel")}</span>
+                        <div className="engine-hub-control engine-hub-env-inline">
+                          {envStatus ? (
+                            envStatus.venvReady ? (
+                              <span className="engine-hub-inline-ok">
+                                <Check size={12} />
+                                <span>{t("llama.envInit.statusVenvReady")}</span>
+                              </span>
+                            ) : (
+                              <span className="engine-badge warn">
+                                <AlertTriangle size={11} />
+                                <span>{t("llama.envInit.statusVenvMissing")}</span>
+                              </span>
+                            )
+                          ) : (
+                            <span className="engine-hub-meta-value">--</span>
+                          )}
+                          <button
+                            type="button"
+                            className="engine-hub-action-btn"
+                            onClick={() => {
+                              setEnvInitReason(envStatus && !envStatus.venvReady ? "missing_venv" : null);
+                              setEnvInitOpen(true);
+                            }}
+                          >
+                            <Terminal size={12} />
+                            <span>{t("llama.envInit.openBtn")}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="engine-hub-row">
                       <label className="engine-hub-label" htmlFor="engine-hub-name">
                         {t("llama.branchName")}
@@ -432,15 +1019,16 @@ export default function EngineHubModal({
                           title={t("llama.pickDirTitle")}
                         >
                           <FolderOpen size={12} />
-                          <span>{t("llama.pickDir")}</span>
+                          <span>{t("llama.pickDirShort")}</span>
                         </button>
                         <button
                           type="button"
                           className="engine-hub-action-btn engine-hub-browse-btn"
                           onClick={() => void handlePickFile()}
+                          title={t("llama.pickFile")}
                         >
                           <FileCode size={12} />
-                          <span>{t("llama.pickFile")}</span>
+                          <span>{t("llama.pickFileShort")}</span>
                         </button>
                       </div>
                     </div>
@@ -469,119 +1057,92 @@ export default function EngineHubModal({
                         </div>
                       </div>
                     )}
-
                   </div>
 
-                  {!hasDirCandidates && (
-                    <section className="engine-hub-meta">
-                      <div className="engine-hub-card-head engine-hub-meta-head">
-                        <div className="engine-hub-head-icon small">
-                          <Wrench size={13} />
-                        </div>
-                        <div className="engine-hub-head-copy">
-                          <h3>{t("llama.buildInfo")}</h3>
-                        </div>
-                        <span className="engine-hub-meta-note">
-                          {probing ? <Loader2 size={12} className="spin" /> : t("llama.autoDetected")}
-                        </span>
-                      </div>
-                      <div className="engine-hub-rows">
-                        <div className="engine-hub-row">
-                          <span className="engine-hub-label">{t("llama.engineType")}</span>
-                          <div className="engine-hub-control">
-                            <span className="engine-hub-type-badge">
-                              {getEngineTypeDisplay(
-                                probeStatus?.engineType || selectedEngine.engineType,
-                                draftPath || selectedEngine.path,
-                              ).label.toUpperCase()}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="engine-hub-row">
-                          <span className="engine-hub-label">{t("llama.branchVersion")}</span>
-                          <div className="engine-hub-control">
-                            <span className="engine-hub-meta-value">
-                              {probeStatus?.localVersion || selectedEngine.version || "--"}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    </section>
-                  )}
+                  {/* 固定底部操作栏：左下角永远固定「主引擎」槽位，右下角固定「保存」 */}
+                  <div className="engine-hub-save-row split">
+                    <div className="engine-hub-footer-left">
+                      {isActive ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="engine-hub-main-toggle-btn active"
+                        >
+                          <Check size={13} />
+                          <span>{t("llama.currentMainEngine")}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="engine-hub-main-toggle-btn"
+                          onClick={() => onSelectActiveEngine(selectedEngine)}
+                        >
+                          <Circle size={12} />
+                          <span>{t("llama.setAsMainEngine")}</span>
+                        </button>
+                      )}
+                    </div>
 
-                  <div className="engine-hub-save-row">
-                    {saveSuccess ? (
-                      <span className="engine-hub-saved-hint">
-                        <Check size={13} />
-                        <span>{t("saved")}</span>
-                      </span>
-                    ) : isModified ? (
-                      <span className="engine-hub-dirty-hint">
-                        <span>{t("llama.unsavedChanges")}</span>
-                      </span>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="engine-hub-save-btn"
-                      disabled={!isModified || !draftPath.trim()}
-                      onClick={handleSave}
-                    >
-                      <Save size={13} />
-                      <span>{t("save")}</span>
-                    </button>
+                    <div className="engine-hub-footer-right">
+                      {saveSuccess ? (
+                        <span className="engine-hub-saved-hint">
+                          <Check size={13} />
+                          <span>{t("saved")}</span>
+                        </span>
+                      ) : isModified ? (
+                        <span className="engine-hub-dirty-hint">
+                          <span>{t("llama.unsavedChanges")}</span>
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="engine-hub-save-btn"
+                        disabled={!isModified || !draftPath.trim()}
+                        onClick={handleSave}
+                      >
+                        <Save size={13} />
+                        <span>{t("save")}</span>
+                      </button>
+                    </div>
                   </div>
                 </section>
-              </>
-            ) : (
-              <div className="engine-hub-no-selection">
-                <span>{t("llama.noBranchSelected")}</span>
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="engine-hub-card engine-hub-supported-card"
-              onClick={() => setSupportedOpen(true)}
-            >
-              <div className="engine-hub-supported-head">
-                <div className="engine-hub-head-icon small">
-                  <Layers size={13} />
+              ) : (
+                <div className="engine-hub-no-selection">
+                  <span>{t("llama.noBranchSelected")}</span>
                 </div>
-                <span className="engine-hub-supported-title">{t("llama.supportedBtn")}</span>
-                <span className="engine-hub-count">
-                  {configuredEngineTypes.size}/{SUPPORTED_ENGINES.length}
-                </span>
-                <span className="engine-hub-supported-more">
-                  <span>{t("llama.supportedViewAll")}</span>
-                  <ChevronRight size={13} />
-                </span>
-              </div>
-              <div className="engine-hub-supported-pills">
-                {SUPPORTED_ENGINES.map((spec) => {
-                  const ready = configuredEngineTypes.has(spec.type);
-                  return (
-                    <span
-                      key={spec.type}
-                      className={cn("engine-hub-supported-pill", ready && "ready")}
-                    >
-                      <span className="engine-hub-supported-dot" />
-                      <span>{spec.name}</span>
-                    </span>
-                  );
-                })}
-              </div>
-            </button>
-          </main>
-        </div>
+              )}
+            </main>
+          </div>
+        ) : (
+          <div className="engine-hub-catalog-body">
+            <SupportedEnginesGrid
+              engines={engines}
+              onInstallOfficialEngine={onInstallOfficialEngine}
+              onImportLocal={onOpenAddModal}
+              onManageEngine={(engineType) => {
+                const match = engines.find(
+                  (eng) => getEngineTypeDisplay(eng.engineType, eng.path).key === engineType,
+                );
+                if (match) setSelectedId(match.id);
+                setActiveTab("installed");
+              }}
+            />
+          </div>
+        )}
       </div>
 
-      {/* 当前支持的引擎列表弹窗 */}
-      <SupportedEnginesModal
-        open={supportedOpen}
-        engines={engines}
-        onClose={() => setSupportedOpen(false)}
-        onAddBranch={onOpenAddModal}
-      />
+      {/* Basalt / PolyStrata 运行环境初始化弹窗 */}
+      {selectedEngine && (selectedDetKey === "basalt" || selectedDetKey === "polystrata") && (
+        <EngineEnvInitModal
+          open={envInitOpen}
+          engineType={selectedDetKey}
+          initialStatus={envStatus}
+          probePath={draftPath || selectedEngine.path}
+          reason={envInitReason}
+          onClose={() => setEnvInitOpen(false)}
+          onEnvUpdated={(next) => setEnvStatus(next)}
+        />
+      )}
 
       {/* 删除分支二次确认弹窗 */}
       {deletingEngine && (

@@ -321,15 +321,29 @@ pub(crate) fn emit_download_progress(app: &AppHandle, phase: &str, percent: u32,
 }
 
 /// 流式下载并实时发送进度事件（download-progress），返回最终字节数。
-fn stream_download(cancel: CancelFlag, client: &reqwest::blocking::Client, url: &str, dest: &Path, app: &AppHandle) -> Result<u64, String> {
+fn stream_download(
+    cancel: CancelFlag,
+    client: &reqwest::blocking::Client,
+    url: &str,
+    dest: &Path,
+    app: &AppHandle,
+    expected_total: Option<u64>,
+    label: Option<&str>,
+) -> Result<u64, String> {
     use std::io::Read as _;
     use std::io::Write as _;
-    emit_download_progress(app, "download", 0, 0, 0, 0, "开始下载");
+    let initial_total = expected_total.unwrap_or(0);
+    let initial_msg = label.unwrap_or("开始下载");
+    emit_download_progress(app, "download", 0, 0, initial_total, 0, initial_msg);
     let mut response = client.get(url).timeout(std::time::Duration::from_secs(3600)).send().map_err(|error| format!("下载失败：{}", error))?;
     if !response.status().is_success() {
         return Err(format!("下载失败：HTTP {}", response.status()));
     }
-    let total = response.content_length().unwrap_or(0);
+    let total = response
+        .content_length()
+        .filter(|&n| n > 0)
+        .or_else(|| expected_total.filter(|&n| n > 0))
+        .unwrap_or(0);
     let mut file = fs::File::create(dest).map_err(|error| format!("创建下载文件失败：{}", error))?;
     let mut downloaded: u64 = 0;
     let mut buffer = [0u8; 128 * 1024];
@@ -360,39 +374,51 @@ fn stream_download(cancel: CancelFlag, client: &reqwest::blocking::Client, url: 
         }
         if now.saturating_sub(last_emit_ms) >= 200 {
             let percent = if total > 0 { ((downloaded as f64 / total as f64) * 100.0) as u32 } else { 0 };
-            let downloaded_mb = (downloaded as f64) / (1024.0 * 1024.0);
-            let total_mb = (total as f64) / (1024.0 * 1024.0);
-            let size_msg = if total > 0 {
-                format!("{:.1} MB / {:.1} MB", downloaded_mb, total_mb)
+            let msg = if let Some(lbl) = label {
+                lbl.to_string()
             } else {
-                format!("{:.1} MB", downloaded_mb)
+                let downloaded_mb = (downloaded as f64) / (1024.0 * 1024.0);
+                let total_mb = (total as f64) / (1024.0 * 1024.0);
+                if total > 0 {
+                    format!("{:.1} MB / {:.1} MB", downloaded_mb, total_mb)
+                } else {
+                    format!("{:.1} MB", downloaded_mb)
+                }
             };
-            emit_download_progress(app, "download", percent, downloaded, total, current_speed, size_msg);
+            emit_download_progress(app, "download", percent, downloaded, total, current_speed, msg);
             last_emit_ms = now;
         }
     }
     file.flush().map_err(|error| error.to_string())?;
-    emit_download_progress(app, "download", 100, downloaded, total, 0, "下载完成");
+    emit_download_progress(app, "download", 100, downloaded, total.max(downloaded), 0, label.unwrap_or("下载完成"));
     Ok(downloaded)
 }
 
-/// 流式下载多通道兜底：配置代理 → 直连 → 本机探测代理端口；失败时汇总各通道原因。
-pub(crate) fn stream_download_with_fallback(cancel: CancelFlag, client: &reqwest::blocking::Client, url: &str, dest: &Path, app: &AppHandle) -> Result<u64, String> {
+/// 流式下载多通道兜底（支持指定已知总大小与自定义步骤文案）：配置代理 → 直连 → 本机探测代理端口。
+pub(crate) fn stream_download_with_fallback_ex(
+    cancel: CancelFlag,
+    client: &reqwest::blocking::Client,
+    url: &str,
+    dest: &Path,
+    app: &AppHandle,
+    expected_total: Option<u64>,
+    label: Option<&str>,
+) -> Result<u64, String> {
     let mut errors: Vec<String> = Vec::new();
-    match stream_download(cancel, client, url, dest, app) {
+    match stream_download(cancel, client, url, dest, app, expected_total, label) {
         Ok(size) => return Ok(size),
         Err(error) => errors.push(format!("配置代理通道：{}", error)),
     }
-    emit_download_progress(app, "download", 0, 0, 0, 0, "代理通道失败，切换直连重试");
-    match stream_download(cancel, direct_client(), url, dest, app) {
+    emit_download_progress(app, "download", 0, 0, expected_total.unwrap_or(0), 0, "代理通道失败，切换直连重试");
+    match stream_download(cancel, direct_client(), url, dest, app, expected_total, label) {
         Ok(size) => return Ok(size),
         Err(error) => errors.push(format!("直连：{}", error)),
     }
     if let Some(proxy_url) = probe_local_proxy() {
         match proxied_client(&proxy_url) {
             Ok(proxied) => {
-                emit_download_progress(app, "download", 0, 0, 0, 0, format!("切换本地代理 {} 重试", proxy_url));
-                match stream_download(cancel, &proxied, url, dest, app) {
+                emit_download_progress(app, "download", 0, 0, expected_total.unwrap_or(0), 0, format!("切换本地代理 {} 重试", proxy_url));
+                match stream_download(cancel, &proxied, url, dest, app, expected_total, label) {
                     Ok(size) => return Ok(size),
                     Err(error) => errors.push(format!("本地代理 {}：{}", proxy_url, error)),
                 }
@@ -401,6 +427,11 @@ pub(crate) fn stream_download_with_fallback(cancel: CancelFlag, client: &reqwest
         }
     }
     Err(format!("下载失败（{}）", errors.join("；")))
+}
+
+/// 流式下载多通道兜底：配置代理 → 直连 → 本机探测代理端口；失败时汇总各通道原因。
+pub(crate) fn stream_download_with_fallback(cancel: CancelFlag, client: &reqwest::blocking::Client, url: &str, dest: &Path, app: &AppHandle) -> Result<u64, String> {
+    stream_download_with_fallback_ex(cancel, client, url, dest, app, None, None)
 }
 
 /// 更新任务取消标志（按链路独立）：「应用自更新」与「llama.cpp 引擎更新」各持一个，

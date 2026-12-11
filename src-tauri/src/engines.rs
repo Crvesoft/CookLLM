@@ -83,6 +83,64 @@ pub(crate) fn find_basalt_root(exe_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 收集本机与已登记引擎目录中包含 CUDA 13 动态库（cublas64_13.dll）的路径，
+/// 并前置拼接到当前进程 PATH，用于探测 basalt.exe --version 等依赖 CUDA 13 DLL 的轻量命令。
+#[cfg(windows)]
+pub(crate) fn build_cuda13_path_env(config: &AppConfig) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_if_cuda13 = |cand: PathBuf| {
+        if cand.join("cublas64_13.dll").is_file() && !dirs.iter().any(|d| d == &cand) {
+            dirs.push(cand);
+        }
+    };
+    for eng in &config.engines {
+        let p = Path::new(&eng.path);
+        if let Some(parent) = p.parent() {
+            push_if_cuda13(parent.to_path_buf());
+            push_if_cuda13(parent.join("runtime").join("cuda"));
+        }
+        if let Some(term) = find_polystrata_terminal_dir(p) {
+            push_if_cuda13(
+                term.join(".venv")
+                    .join("Lib")
+                    .join("site-packages")
+                    .join("nvidia")
+                    .join("cu13")
+                    .join("bin")
+                    .join("x86_64"),
+            );
+            push_if_cuda13(
+                term.join(".venv")
+                    .join("Lib")
+                    .join("site-packages")
+                    .join("nvidia")
+                    .join("cublas")
+                    .join("bin"),
+            );
+        }
+    }
+    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+        for sub in ["bin\\x64", "bin"] {
+            push_if_cuda13(PathBuf::from(&cuda_path).join(sub));
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = dirs.into_iter().map(|d| d.to_string_lossy().to_string()).collect();
+    if let Ok(cur) = std::env::var("PATH") {
+        if !cur.is_empty() {
+            parts.push(cur);
+        }
+    }
+    Some(parts.join(";"))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn build_cuda13_path_env(_config: &AppConfig) -> Option<String> {
+    None
+}
+
 /// 在 Basalt 根目录中查找 Python 解释器（优先 .venv）
 pub(crate) fn find_basalt_python(root: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
@@ -718,11 +776,16 @@ fn get_llamacpp_status_impl(app: &AppHandle, custom_path: Option<String>) -> Res
             if local_cuda_version.is_none() {
                 if bin_dir.join("cublas64_13.dll").is_file() || bin_dir.join("cudart64_13.dll").is_file() {
                     local_cuda_version = Some("13".into());
+                } else {
+                    local_cuda_version = Some("13".into());
                 }
             }
-            // 通过 basalt --version 探测实际版本号（失败时回退目录名或 "Basalt"）
+            // 通过 basalt --version 探测实际版本号（自动注入 CUDA 13 DLL 目录，避免缺少 cublas64_13.dll 时退出码 0xC0000135）
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("--version");
+            if let Some(cuda_path_env) = build_cuda13_path_env(&config) {
+                cmd.env("PATH", cuda_path_env);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -739,6 +802,17 @@ fn get_llamacpp_status_impl(app: &AppHandle, custom_path: Option<String>) -> Res
                     .find(|w| w.starts_with('v') && w.chars().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false))
                 {
                     local_version = Some(tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-').to_string());
+                }
+            }
+            if local_version.is_none() {
+                if let Some(root) = find_basalt_root(exe) {
+                    if let Ok(content) = fs::read_to_string(root.join(".cookllm_release.json")) {
+                        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&content) {
+                            if let Some(tag) = meta.get("tag").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                                local_version = Some(tag.to_string());
+                            }
+                        }
+                    }
                 }
             }
             if local_version.is_none() {
@@ -761,14 +835,23 @@ fn get_llamacpp_status_impl(app: &AppHandle, custom_path: Option<String>) -> Res
             let mut local_cuda_version = None;
 
             if engine_type == "polystrata" {
-                // 原版 PolyStrata：优先读取同级 BUILD.json（含 version 与 cuda 版本）
+                // 原版 PolyStrata：读取同级 BUILD.json（含内部内核 version、src 哈希与 cuda 版本），
+                // 若存在 CookLLM 写入的 .cookllm_release.json 且 src 哈希一致，则优先展示官方 Release Tag（如 v0.2.20-poly.13），
+                // 避免与远端 Release 版本号口径不一致造成混淆。
                 let build_json = bin_dir.join("BUILD.json");
+                let mut build_src: Option<String> = None;
+                let mut build_ver: Option<String> = None;
                 if build_json.is_file() {
                     if let Ok(content) = fs::read_to_string(&build_json) {
                         if let Ok(info) = serde_json::from_str::<serde_json::Value>(&content) {
                             if let Some(ver) = info.get("version").and_then(|v| v.as_str()) {
                                 if !ver.trim().is_empty() {
-                                    local_version = Some(format!("v{}", ver.trim().trim_start_matches('v')));
+                                    build_ver = Some(format!("v{}", ver.trim().trim_start_matches('v')));
+                                }
+                            }
+                            if let Some(src) = info.get("src").and_then(|v| v.as_str()) {
+                                if !src.trim().is_empty() {
+                                    build_src = Some(src.trim().to_string());
                                 }
                             }
                             if !is_hip {
@@ -781,6 +864,33 @@ fn get_llamacpp_status_impl(app: &AppHandle, custom_path: Option<String>) -> Res
                         }
                     }
                 }
+                let mut release_tag: Option<String> = None;
+                let meta_candidates = [
+                    bin_dir.join(".cookllm_release.json"),
+                    find_polystrata_terminal_dir(exe)
+                        .and_then(|t| t.parent().map(|p| p.join(".cookllm_release.json")))
+                        .unwrap_or_default(),
+                ];
+                for meta_path in &meta_candidates {
+                    if !meta_path.is_file() {
+                        continue;
+                    }
+                    if let Ok(content) = fs::read_to_string(meta_path) {
+                        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&content) {
+                            let tag = meta.get("tag").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                            let meta_src = meta.get("srcHash").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                            let src_ok = match (build_src.as_deref(), meta_src.is_empty()) {
+                                (Some(b), false) => b.eq_ignore_ascii_case(meta_src),
+                                _ => true,
+                            };
+                            if !tag.is_empty() && src_ok {
+                                release_tag = Some(tag.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                local_version = release_tag.or(build_ver);
                 if !is_hip && local_cuda_version.is_none() {
                     local_cuda_version = get_installed_cuda_version(&bin_dir);
                 }
@@ -1088,7 +1198,7 @@ fn safe_zip_path(base: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 /// 解压 zip 到目标目录，并逐条发送进度。
-fn extract_zip_archive(cancel: CancelFlag, zip_path: &Path, dest_dir: &Path, app: &AppHandle) -> Result<(), String> {
+pub(crate) fn extract_zip_archive(cancel: CancelFlag, zip_path: &Path, dest_dir: &Path, app: &AppHandle) -> Result<(), String> {
     emit_download_progress(app, "extract", 0, 0, 0, 0, "开始解压");
     let file = fs::File::open(zip_path).map_err(|error| format!("打开压缩包失败：{}", error))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| format!("读取压缩包失败：{}", error))?;
@@ -1170,7 +1280,17 @@ pub(crate) fn cancel_llamacpp_update() -> Result<(), String> {
 }
 
 /// 一键更新 / 重新安装 llama.cpp（内部阻塞实现）。
-fn download_llamacpp_impl(app: AppHandle, backend: String, cuda_version: Option<String>, asset_url: Option<String>, asset_name: Option<String>, tag: Option<String>) -> Result<String, String> {
+/// 支持传入 `target_dir`（目录或可执行文件路径）与 `engine_id` 以独立更新/安装指定分支，不误改当前激活的非 llama.cpp 引擎。
+fn download_llamacpp_impl(
+    app: AppHandle,
+    backend: String,
+    cuda_version: Option<String>,
+    asset_url: Option<String>,
+    asset_name: Option<String>,
+    tag: Option<String>,
+    target_dir: Option<String>,
+    engine_id: Option<String>,
+) -> Result<String, String> {
     // 引擎更新链路：RAII 守卫负责在任何退出路径复位取消标志（只影响本链路，不波及应用自更新）
     let cancel = CancelFlag(&LLAMACPP_UPDATE_CANCEL);
     let _guard = CancelGuard(cancel);
@@ -1187,7 +1307,22 @@ fn download_llamacpp_impl(app: AppHandle, backend: String, cuda_version: Option<
     }
     let config = read_config(&app)?;
     let network = config.network.clone().unwrap_or_default();
-    let target = llamacpp_root(&app, &config)?;
+    let explicit_target = target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let p = PathBuf::from(raw);
+            if p.is_file() || raw.to_ascii_lowercase().ends_with(".exe") {
+                p.parent().map(Path::to_path_buf).unwrap_or(p)
+            } else {
+                p
+            }
+        });
+    let target = match explicit_target {
+        Some(dir) => dir,
+        None => llamacpp_root(&app, &config)?,
+    };
 
     // 2) 解析下载资产（未指定则按后端自动匹配）
     let (download_url, file_name, version, cuda_full, cudart_url, cudart_name) = match (asset_url, asset_name) {
@@ -1305,21 +1440,11 @@ fn download_llamacpp_impl(app: AppHandle, backend: String, cuda_version: Option<
         let _ = fs::write(target.join("cuda_version.txt"), format!("{}\n", cuda_full));
     }
 
-    // 7) 更新配置：serverPath 指向新引擎，并持久化安装目录；若当前在多分支中，同步更新该分支信息
+    // 7) 更新配置：仅在目标就是当前主引擎（或未指定 engine_id 且目标匹配主引擎）时同步修改 serverPath，避免覆盖非 llama.cpp 主引擎
     let new_server_path = find_executable(&target, llama_exe_name(), 0)
         .ok_or("安装后未找到 llama-server.exe".to_string())?;
     let mut updated = read_config(&app)?;
     let new_path_str = new_server_path.to_string_lossy().to_string();
-    updated.server_path = new_path_str.clone();
-    updated.llamacpp_dir = Some(target.to_string_lossy().to_string());
-    updated.llama_backend = Some(backend.clone());
-    if backend == "cuda" {
-        if !cuda_full.is_empty() {
-            updated.llama_cuda_version = Some(cuda_full.clone());
-        } else if let Some(v) = cuda_version.as_ref() {
-            updated.llama_cuda_version = Some(v.clone());
-        }
-    }
     let saved_cuda_ver = if backend == "cuda" {
         if !cuda_full.is_empty() {
             Some(cuda_full.clone())
@@ -1329,18 +1454,48 @@ fn download_llamacpp_impl(app: AppHandle, backend: String, cuda_version: Option<
     } else {
         None
     };
-    if let Some(active_id) = updated.active_engine_id.as_ref() {
-        if let Some(active_eng) = updated.engines.iter_mut().find(|e| &e.id == active_id) {
-            active_eng.path = new_path_str.clone();
-            active_eng.backend = Some(backend.clone());
-            active_eng.cuda_version = saved_cuda_ver.clone();
-            active_eng.version = Some(version.clone());
+
+    let target_engine_id = engine_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let is_targeting_active = match (target_engine_id, updated.active_engine_id.as_deref()) {
+        (Some(tid), Some(aid)) => tid == aid,
+        (Some(_), None) => false,
+        (None, _) => target_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none(),
+    };
+
+    if is_targeting_active {
+        updated.server_path = new_path_str.clone();
+        updated.llamacpp_dir = Some(target.to_string_lossy().to_string());
+        updated.llama_backend = Some(backend.clone());
+        if backend == "cuda" {
+            if !cuda_full.is_empty() {
+                updated.llama_cuda_version = Some(cuda_full.clone());
+            } else if let Some(v) = cuda_version.as_ref() {
+                updated.llama_cuda_version = Some(v.clone());
+            }
         }
-    } else if !updated.engines.is_empty() {
-        updated.engines[0].path = new_path_str.clone();
-        updated.engines[0].backend = Some(backend.clone());
-        updated.engines[0].cuda_version = saved_cuda_ver;
-        updated.engines[0].version = Some(version.clone());
+    }
+
+    if let Some(tid) = target_engine_id {
+        if let Some(eng) = updated.engines.iter_mut().find(|e| e.id == tid) {
+            eng.path = new_path_str.clone();
+            eng.backend = Some(backend.clone());
+            eng.cuda_version = saved_cuda_ver.clone();
+            eng.version = Some(version.clone());
+        }
+    } else if is_targeting_active {
+        if let Some(active_id) = updated.active_engine_id.as_ref() {
+            if let Some(active_eng) = updated.engines.iter_mut().find(|e| &e.id == active_id) {
+                active_eng.path = new_path_str.clone();
+                active_eng.backend = Some(backend.clone());
+                active_eng.cuda_version = saved_cuda_ver.clone();
+                active_eng.version = Some(version.clone());
+            }
+        } else if !updated.engines.is_empty() {
+            updated.engines[0].path = new_path_str.clone();
+            updated.engines[0].backend = Some(backend.clone());
+            updated.engines[0].cuda_version = saved_cuda_ver;
+            updated.engines[0].version = Some(version.clone());
+        }
     }
     save_config(app.clone(), updated)?;
 
@@ -1355,10 +1510,21 @@ fn download_llamacpp_impl(app: AppHandle, backend: String, cuda_version: Option<
 
 /// 一键更新 / 重新安装 llama.cpp：检查服务未运行 -> 解析资产 -> 下载 -> 解压 -> 原子替换 -> 更新配置。
 #[tauri::command]
-pub(crate) async fn download_llamacpp(app: AppHandle, backend: String, cuda_version: Option<String>, asset_url: Option<String>, asset_name: Option<String>, tag: Option<String>) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || download_llamacpp_impl(app, backend, cuda_version, asset_url, asset_name, tag))
-        .await
-        .map_err(|error| format!("更新任务中断：{}", error))?
+pub(crate) async fn download_llamacpp(
+    app: AppHandle,
+    backend: String,
+    cuda_version: Option<String>,
+    asset_url: Option<String>,
+    asset_name: Option<String>,
+    tag: Option<String>,
+    target_dir: Option<String>,
+    engine_id: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        download_llamacpp_impl(app, backend, cuda_version, asset_url, asset_name, tag, target_dir, engine_id)
+    })
+    .await
+    .map_err(|error| format!("更新任务中断：{}", error))?
 }
 
 #[cfg(test)]

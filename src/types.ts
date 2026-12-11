@@ -700,4 +700,76 @@ export interface NinferConvertHistoryItem {
   createdAt: number;
 }
 
+/** 支持官方更新与初始化的外部引擎类型 */
+export type OfficialManagedEngineType = "basalt" | "polystrata";
+
+/** PolyStrata 官方 AMD HIP 预编译包家族 */
+export type PolyStrataHipFamily = "rdna4" | "rdna3" | "rdna2" | "rdna1" | "igpu";
+
+export interface OfficialEngineAsset {
+  fileName: string;
+  url: string;
+  size: number;
+  backend: string;
+  hipFamily: string;
+  srcHash: string;
+}
+
+export interface OfficialEngineRelease {
+  engineType: OfficialManagedEngineType;
+  repo: string;
+  tag: string;
+  releaseUrl: string;
+  localVersion?: string | null;
+  localSrcHash?: string | null;
+  localReleaseTag?: string | null;
+  matchBackend: string;
+  matchHipFamily: string;
+  matchAsset?: OfficialEngineAsset | null;
+  assets: OfficialEngineAsset[];
+  hipFamilies: string[];
+  upToDate: boolean;
+}
+
+export interface EngineEnvStatus {
+  engineType: OfficialManagedEngineType;
+  rootDir: string;
+  exePath?: string | null;
+  exeExists: boolean;
+  venvReady: boolean;
+  venvPython?: string | null;
+  pythonFound: boolean;
+  pythonCmd?: string | null;
+  pythonVersion?: string | null;
+  cudaReady: boolean;
+  cudaSource?: string | null;
+  hasStartHereBat: boolean;
+  hasUpdateBat: boolean;
+  isGitRepo: boolean;
+  requirementsPath?: string | null;
+  asciiPathOk: boolean;
+  issues: string[];
+}
+
+export interface OfficialEngineInstallResult {
+  engineType: OfficialManagedEngineType;
+  rootDir: string;
+  exePath: string;
+  version: string;
+  backend: string;
+  cudaVersion?: string | null;
+  hipFamily?: string | null;
+  tag: string;
+  needsEnvInit: boolean;
+  envReason?: "missing_venv" | "requirements_changed" | string | null;
+  envStatus: EngineEnvStatus;
+}
+
+export type EngineEnvInitMode =
+  | "basalt_venv"
+  | "polystrata_start_here"
+  | "polystrata_update_bat"
+  | "polystrata_venv_only";
+
+
 

@@ -1,35 +1,97 @@
-import { Check, ChevronDown, Cpu, Download, Info, Layers, Loader2, RefreshCw, RotateCw, Settings, Wrench, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Cpu, Download, Info, Loader2, RefreshCw, RotateCw, Settings, Wrench, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
-import { cancelLlamaCppUpdate, checkLlamaCppUpdate, detectHardware, downloadLlamaCpp, getLlamaCppStatus, onDownloadProgress, type DownloadProgress, type LlamaCppLocalStatus, type LlamaCppRelease } from "../../tauri";
-import type { AppConfig, LlamaBackend, LlamaEngine, LlamaLogPayload } from "../../types";
+import {
+  cancelLlamaCppUpdate,
+  cancelOfficialEngineUpdate,
+  checkLlamaCppUpdate,
+  checkOfficialEngineUpdate,
+  detectHardware,
+  downloadLlamaCpp,
+  getLlamaCppStatus,
+  inspectEngineEnv,
+  installOrUpdateOfficialEngine,
+  onDownloadProgress,
+  type DownloadProgress,
+  type LlamaCppLocalStatus,
+  type LlamaCppRelease,
+} from "../../tauri";
+import type {
+  AppConfig,
+  EngineEnvStatus,
+  LlamaBackend,
+  LlamaEngine,
+  LlamaLogPayload,
+  OfficialEngineRelease,
+  OfficialManagedEngineType,
+} from "../../types";
 import { cn, formatBytes, formatEngineBackend, formatMB, getEngineTypeDisplay } from "../../utils";
-import SupportedEnginesModal from "../SupportedEnginesModal";
+import EngineEnvInitModal from "../EngineEnvInitModal";
 
 interface Props {
   config: AppConfig;
   activeEngine?: LlamaEngine;
+  engines?: LlamaEngine[];
+  onSelectActiveEngine?: (engine: LlamaEngine) => void;
   onPersist: (config: AppConfig, message?: string) => Promise<void>;
   onLog: (line: string, stream?: LlamaLogPayload["stream"]) => void;
   onOpenEngineHub?: () => void;
 }
 
-export default function EngineCard({ config, activeEngine, onPersist, onLog, onOpenEngineHub }: Props) {
+const POLY_HIP_LABELS: Record<string, string> = {
+  rdna4: "RDNA 4 (RX 9000)",
+  rdna3: "RDNA 3 (RX 7000)",
+  rdna2: "RDNA 2 (RX 6000)",
+  rdna1: "RDNA 1 (RX 5000)",
+  igpu: "Ryzen AI / iGPU",
+};
+
+export default function EngineCard({
+  config,
+  activeEngine,
+  engines,
+  onSelectActiveEngine,
+  onPersist,
+  onLog,
+  onOpenEngineHub,
+}: Props) {
   const { t } = useI18n();
   const [engineStatus, setEngineStatus] = useState<LlamaCppLocalStatus | null>(null);
   const [remote, setRemote] = useState<LlamaCppRelease | null>(null);
+  const [officialRemote, setOfficialRemote] = useState<OfficialEngineRelease | null>(null);
   const [checking, setChecking] = useState(false);
   const [backend, setBackend] = useState<LlamaBackend>(config.llamaBackend || "cuda");
   const [cudaVersion, setCudaVersion] = useState(config.llamaCudaVersion || "12");
   const [cudaMenuOpen, setCudaMenuOpen] = useState(false);
   const cudaMenuRef = useRef<HTMLDivElement>(null);
+
+  // PolyStrata 后端与 AMD HIP 架构家族选择
+  const [polyBackend, setPolyBackend] = useState<"cuda" | "hip">("cuda");
+  const [polyHipFamily, setPolyHipFamily] = useState<string>("rdna3");
+  const [hipMenuOpen, setHipMenuOpen] = useState(false);
+  const hipMenuRef = useRef<HTMLDivElement>(null);
+
+  // Basalt / PolyStrata 环境检测与初始化弹窗状态
+  const [envStatus, setEnvStatus] = useState<EngineEnvStatus | null>(null);
+  const [envInitOpen, setEnvInitOpen] = useState(false);
+  const [envInitReason, setEnvInitReason] = useState<string | null>(null);
+
   const [updating, setUpdating] = useState(false);
+  const updatingRef = useRef(false);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
-  const [supportedOpen, setSupportedOpen] = useState(false);
+  const availableEngines = engines && engines.length > 0 ? engines : (config.engines ?? []);
 
   const activeEngineType = getEngineTypeDisplay(activeEngine?.engineType, activeEngine?.path);
   const isLlamaCppEngine = activeEngineType.key === "llamacpp";
+  const officialEngineKey: OfficialManagedEngineType | null =
+    activeEngineType.key === "basalt" || activeEngineType.key === "polystrata"
+      ? activeEngineType.key
+      : null;
+
+  useEffect(() => {
+    updatingRef.current = updating;
+  }, [updating]);
 
   useEffect(() => {
     if (config.llamaBackend) setBackend(config.llamaBackend);
@@ -54,6 +116,24 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
     };
   }, [cudaMenuOpen]);
 
+  useEffect(() => {
+    if (!hipMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (hipMenuRef.current && !hipMenuRef.current.contains(e.target as Node)) {
+        setHipMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHipMenuOpen(false);
+    };
+    window.addEventListener("mousedown", handleClickOutside);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handleClickOutside);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [hipMenuOpen]);
+
   const refreshEngine = async (targetPath?: string) => {
     try {
       const p = targetPath ?? activeEngine?.path ?? config.serverPath;
@@ -76,18 +156,20 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
         const major = st.cudaVersion.split(".")[0];
         if (major) setCudaVersion(major);
       }
+
+      const detectedKey = getEngineTypeDisplay(st?.engineType || activeEngine?.engineType, p).key;
+      if (detectedKey === "polystrata") {
+        const b = (st?.localBackend || activeEngine?.backend || "cuda").toLowerCase();
+        setPolyBackend(b === "hip" ? "hip" : "cuda");
+      }
     } catch { /* 非 Tauri 环境忽略 */ }
   };
-  useEffect(() => {
-    void refreshEngine(activeEngine?.path);
-    void ensureRemote(undefined, undefined, true);
-  }, [config.serverPath, config.activeEngineId]);
 
-  /** 检查远程最新版本并与本地版本比对；检查更新 / 一键更新 / 强制重装三处共用的前置步骤 */
+  /** 检查 llama.cpp 远程最新版本 */
   const ensureRemote = async (
     overrideBackend?: LlamaBackend,
     overrideCuda?: string,
-    silent = false
+    silent = false,
   ): Promise<LlamaCppRelease | null> => {
     const useBackend = overrideBackend ?? backend;
     const useCuda = overrideCuda ?? cudaVersion;
@@ -110,9 +192,89 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
     }
   };
 
+  /** 检查 Basalt / PolyStrata 官方最新 Release */
+  const ensureOfficialRemote = async (
+    engineType: OfficialManagedEngineType,
+    overrideBackend?: "cuda" | "hip",
+    overrideHipFamily?: string,
+    silent = false,
+  ): Promise<OfficialEngineRelease | null> => {
+    setChecking(true);
+    if (!silent) setEngineError(null);
+    const targetPath = activeEngine?.path || config.serverPath || undefined;
+    try {
+      const result = await checkOfficialEngineUpdate({
+        engineType,
+        targetPath,
+        backend: engineType === "polystrata" ? overrideBackend : "cuda",
+        hipFamily: engineType === "polystrata" && (overrideBackend ?? polyBackend) === "hip" ? (overrideHipFamily ?? polyHipFamily) : undefined,
+      });
+      setOfficialRemote(result);
+      if (engineType === "polystrata") {
+        if (!overrideBackend && (result.matchBackend === "hip" || result.matchBackend === "cuda")) {
+          setPolyBackend(result.matchBackend);
+        }
+        if (!overrideHipFamily && result.matchHipFamily) {
+          setPolyHipFamily(result.matchHipFamily);
+        }
+      }
+      return result;
+    } catch (error) {
+      if (!silent) setEngineError(error instanceof Error ? error.message : String(error));
+      setOfficialRemote(null);
+      return null;
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const refreshEnvStatus = async (engineType: OfficialManagedEngineType, pathStr?: string) => {
+    const p = pathStr || activeEngine?.path || config.serverPath;
+    if (!p) {
+      setEnvStatus(null);
+      return;
+    }
+    try {
+      const env = await inspectEngineEnv(engineType, p);
+      setEnvStatus(env);
+    } catch {
+      setEnvStatus(null);
+    }
+  };
+
+  useEffect(() => {
+    setEngineError(null);
+    void refreshEngine(activeEngine?.path);
+    if (isLlamaCppEngine) {
+      setOfficialRemote(null);
+      setEnvStatus(null);
+      void ensureRemote(undefined, undefined, true);
+    } else if (officialEngineKey) {
+      setRemote(null);
+      void ensureOfficialRemote(officialEngineKey, undefined, undefined, true);
+      void refreshEnvStatus(officialEngineKey, activeEngine?.path);
+    } else {
+      setRemote(null);
+      setOfficialRemote(null);
+      setEnvStatus(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config.serverPath, config.activeEngineId, activeEngineType.key]);
+
   const runCheck = async () => {
     if (checking) return;
-    await ensureRemote();
+    if (isLlamaCppEngine) {
+      await ensureRemote();
+    } else if (officialEngineKey) {
+      await Promise.all([
+        ensureOfficialRemote(
+          officialEngineKey,
+          officialEngineKey === "polystrata" ? polyBackend : undefined,
+          officialEngineKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+        ),
+        refreshEnvStatus(officialEngineKey),
+      ]);
+    }
   };
 
   // 从远程资产提取可用的 CUDA 主版本（去重、降序；远程尚未拉取时提供常用版本候选）
@@ -120,8 +282,8 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
     new Set(
       (remote?.assets ?? [])
         .filter((asset) => asset.backend === "cuda" && asset.cudaVersion)
-        .map((asset) => asset.cudaVersion as string)
-    )
+        .map((asset) => asset.cudaVersion as string),
+    ),
   ).sort((a, b) => Number(b) - Number(a));
 
   const cudaOptions = discoveredCuda.length > 0 ? discoveredCuda : ["13", "12", "11"];
@@ -147,18 +309,24 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
     return cudaSelectOptions[0]?.full || "12.4";
   };
 
-  // 强制重装：忽略版本比较，直接重新下载安装（用于修复损坏文件）
-  const forceReinstall = async () => {
-    if (updating) return;
-    if (!remote && !(await ensureRemote())) return;
-    await runUpdate(backend);
+  const hipFamilyOptions = (officialRemote?.hipFamilies?.length ? officialRemote.hipFamilies : ["rdna4", "rdna3", "rdna2", "rdna1", "igpu"]).map((fam) => ({
+    value: fam,
+    label: POLY_HIP_LABELS[fam] || fam.toUpperCase(),
+  }));
+
+  const cancelUpdate = () => {
+    if (officialEngineKey) {
+      void cancelOfficialEngineUpdate().catch(() => undefined);
+    } else {
+      void cancelLlamaCppUpdate().catch(() => undefined);
+    }
   };
 
-  const cancelUpdate = () => { void cancelLlamaCppUpdate().catch(() => undefined); };
-
-  const runUpdate = async (useBackend: LlamaBackend) => {
+  const runLlamaUpdate = async (useBackend: LlamaBackend) => {
     if (updating) return;
-    setUpdating(true); setEngineError(null); setProgress({ phase: "download", percent: 0, downloaded: 0, total: 0, speedBps: 0, message: "" });
+    setUpdating(true);
+    setEngineError(null);
+    setProgress({ phase: "download", percent: 0, downloaded: 0, total: 0, speedBps: 0, message: "" });
     let cancelled = false;
     try {
       const path = await downloadLlamaCpp({ backend: useBackend, cudaVersion, tag: remote?.tag });
@@ -167,7 +335,7 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
       const installedCuda = newStatus?.cudaVersion || (useBackend === "cuda" ? getCudaDisplayShort() : undefined);
       const installedVer = newStatus?.localVersion || remote?.tag;
 
-      let nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
+      const nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
       if (config.activeEngineId && nextEngines.length > 0) {
         const idx = nextEngines.findIndex((e) => e.id === config.activeEngineId);
         if (idx >= 0) {
@@ -196,11 +364,10 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
           llamaCudaVersion: cudaVersion,
           engines: nextEngines,
         },
-        ""
+        "",
       );
       onLog(t("llama.updated", { path }), "system");
       await refreshEngine();
-      // 更新已完成：将 remote 标记为已是最新，避免按钮仍显示“立即更新”
       setRemote((prev) => (prev ? { ...prev, upToDate: true } : prev));
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
@@ -213,19 +380,108 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
     }
   };
 
-  // 一键更新：未检查过则先检查；已是最新则直接返回；否则直接开始下载（不再弹确认窗）
+  const runOfficialUpdate = async (engineType: OfficialManagedEngineType) => {
+    if (updating) return;
+    setUpdating(true);
+    setEngineError(null);
+    setProgress({ phase: "download", percent: 0, downloaded: 0, total: 0, speedBps: 0, message: "" });
+    let cancelled = false;
+    try {
+      const result = await installOrUpdateOfficialEngine({
+        engineType,
+        existingExePath: activeEngine?.path || config.serverPath || undefined,
+        backend: engineType === "polystrata" ? polyBackend : "cuda",
+        hipFamily: engineType === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+      });
+
+      const nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
+      const targetIdx = config.activeEngineId
+        ? nextEngines.findIndex((e) => e.id === config.activeEngineId)
+        : nextEngines.findIndex((e) => e.path.toLowerCase() === (config.serverPath || "").toLowerCase());
+      if (targetIdx >= 0) {
+        nextEngines[targetIdx] = {
+          ...nextEngines[targetIdx],
+          path: result.exePath,
+          backend: result.backend,
+          cudaVersion: result.cudaVersion || undefined,
+          version: result.version,
+          engineType,
+        };
+      }
+      await onPersist(
+        {
+          ...config,
+          serverPath: result.exePath,
+          engines: nextEngines,
+        },
+        "",
+      );
+      onLog(t("llama.updated", { path: result.exePath }), "system");
+      await refreshEngine(result.exePath);
+      setEnvStatus(result.envStatus);
+      setOfficialRemote((prev) =>
+        prev
+          ? {
+              ...prev,
+              localVersion: result.version,
+              localReleaseTag: result.tag,
+              upToDate: true,
+            }
+          : prev,
+      );
+      if (result.needsEnvInit) {
+        setEnvInitReason(result.envReason || "missing_venv");
+        window.setTimeout(() => setEnvInitOpen(true), 600);
+      }
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      cancelled = raw.includes("取消");
+      setEngineError(cancelled ? t("llama.cancelled") : raw);
+      onLog(cancelled ? t("llama.cancelled") : t("llama.failed", { error: raw }), cancelled ? "system" : "stderr");
+    } finally {
+      setUpdating(false);
+      window.setTimeout(() => setProgress(null), cancelled ? 400 : 1200);
+    }
+  };
+
+  // 强制重装：忽略版本比较，直接重新下载安装（用于修复损坏文件）
+  const forceReinstall = async () => {
+    if (updating) return;
+    if (isLlamaCppEngine) {
+      if (!remote && !(await ensureRemote())) return;
+      await runLlamaUpdate(backend);
+    } else if (officialEngineKey) {
+      await runOfficialUpdate(officialEngineKey);
+    }
+  };
+
+  // 一键更新：未检查过则先检查；已是最新则直接返回；否则直接开始下载
   const startUpdate = async () => {
     if (updating) return;
-    if (!remote) {
-      const next = await ensureRemote();
-      if (!next || next.upToDate) return;
-    } else if (remote.upToDate) return;
-    await runUpdate(backend);
+    if (isLlamaCppEngine) {
+      if (!remote) {
+        const next = await ensureRemote();
+        if (!next || next.upToDate) return;
+      } else if (remote.upToDate) return;
+      await runLlamaUpdate(backend);
+    } else if (officialEngineKey) {
+      if (!officialRemote) {
+        const next = await ensureOfficialRemote(
+          officialEngineKey,
+          officialEngineKey === "polystrata" ? polyBackend : undefined,
+          officialEngineKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+        );
+        if (!next || next.upToDate) return;
+      } else if (officialRemote.upToDate) return;
+      await runOfficialUpdate(officialEngineKey);
+    }
   };
-  // 订阅下载进度事件（仅 Tauri）
+
+  // 订阅下载进度事件（仅当本卡片主动触发更新时消费，避免与全局首次官方安装弹窗冲突）
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void onDownloadProgress((payload) => {
+      if (!updatingRef.current) return;
       setProgress(payload);
       if (payload.phase === "done") {
         onLog(t("llama.progress.done"), "system");
@@ -235,7 +491,38 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const isUpToDate = remote !== null && remote.upToDate === true;
+  const isUpToDate = isLlamaCppEngine
+    ? remote !== null && remote.upToDate === true
+    : officialEngineKey !== null && officialRemote !== null && officialRemote.upToDate === true;
+
+  const activeRemoteTag = isLlamaCppEngine ? remote?.tag : officialRemote?.tag;
+  const activeRemoteSize = isLlamaCppEngine
+    ? remote?.matchAsset?.size
+    : officialRemote?.matchAsset?.size;
+  const displayLocalVersion =
+    (officialEngineKey ? officialRemote?.localVersion : undefined) ||
+    engineStatus?.localVersion ||
+    activeEngine?.version;
+  const displayBackend =
+    activeEngineType.key === "basalt"
+      ? "cuda"
+      : engineStatus?.localBackend || activeEngine?.backend;
+  const displayCuda =
+    (activeEngine?.id === config.activeEngineId || !config.activeEngineId ? engineStatus?.cudaVersion : undefined) ||
+    activeEngine?.cudaVersion ||
+    (activeEngineType.key === "basalt" ? "13" : undefined);
+  const isIndeterminate = Boolean(progress && progress.phase === "download" && progress.total === 0);
+  const activeModalTitle = isLlamaCppEngine
+    ? t("llama.updateModalTitle")
+    : t("llama.officialUpdateModalTitle", { engine: officialEngineKey === "basalt" ? "Basalt" : "PolyStrata" });
+
+  const activeModalTagLabel = isLlamaCppEngine
+    ? `${backend.toUpperCase()}${backend === "cuda" && cudaVersion && cudaVersion !== "auto" ? ` · CUDA ${cudaVersion}` : ""}`
+    : officialEngineKey === "polystrata"
+      ? polyBackend === "hip"
+        ? `HIP · ${polyHipFamily.toUpperCase()}`
+        : "CUDA 13"
+      : "CUDA 13";
 
   const speedText = progress && progress.speedBps > 0
     ? `${formatBytes(progress.speedBps)}/s`
@@ -259,39 +546,62 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
             <button
               type="button"
               className="secondary-button compact engine-header-hub-btn"
-              onClick={() => setSupportedOpen(true)}
-              title={t("llama.supportedBtn")}
-            >
-              <Layers size={13} />
-              <span>{t("llama.supportedBtn")}</span>
-            </button>
-            <button
-              type="button"
-              className="secondary-button compact engine-header-hub-btn"
               onClick={() => onOpenEngineHub?.()}
-              title={t("llama.manageHubBtn")}
+              title={t("llama.manageInstallHubBtn")}
             >
               <Wrench size={13} />
-              <span>{t("llama.manageHubBtn")}</span>
+              <span>{t("llama.manageInstallHubBtn")}</span>
             </button>
           </div>
         </div>
         <div className="settings-card-body">
-          {/* 行 1：当前运行分支 */}
+          {/* 行 1：当前默认引擎（支持下拉 1 秒快切） */}
           <div className="engine-card-row">
             <span className="engine-row-label">{t("llama.currentBranchTitle")}</span>
             <div className="engine-row-main">
-              <span className="engine-name-text">{activeEngine?.name || "llama.cpp"}</span>
+              {availableEngines.length > 1 && onSelectActiveEngine ? (
+                <select
+                  className="engine-quick-select"
+                  value={activeEngine?.id || ""}
+                  disabled={updating}
+                  aria-label={t("llama.currentBranchTitle")}
+                  onChange={(e) => {
+                    const picked = availableEngines.find((item) => item.id === e.target.value);
+                    if (picked && picked.id !== activeEngine?.id) {
+                      onSelectActiveEngine(picked);
+                    }
+                  }}
+                >
+                  {availableEngines.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="engine-name-text">{activeEngine?.name || "llama.cpp"}</span>
+              )}
               <span className="engine-pill-tag backend">
-                {formatEngineBackend(
-                  activeEngine?.backend,
-                  (activeEngine?.id === config.activeEngineId || !config.activeEngineId ? engineStatus?.cudaVersion : undefined) || activeEngine?.cudaVersion
-                )}
+                {formatEngineBackend(displayBackend, displayCuda)}
               </span>
-              {(activeEngine?.version || engineStatus?.localVersion) && (
+              {displayLocalVersion && (
                 <span className="engine-pill-tag version">
-                  {activeEngine?.version || engineStatus?.localVersion}
+                  {displayLocalVersion}
                 </span>
+              )}
+              {officialEngineKey && envStatus && !envStatus.venvReady && (
+                <button
+                  type="button"
+                  className="engine-env-warn-pill"
+                  onClick={() => {
+                    setEnvInitReason("missing_venv");
+                    setEnvInitOpen(true);
+                  }}
+                  title={t("llama.envInit.missingVenvTitle")}
+                >
+                  <AlertTriangle size={11} />
+                  <span>{t("llama.envInit.needInitBadge")}</span>
+                </button>
               )}
             </div>
             <div className="engine-row-right">
@@ -394,6 +704,79 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
                     CPU
                   </button>
                 </div>
+              ) : officialEngineKey === "polystrata" ? (
+                <div className="mini-seg engine-backend-seg" ref={hipMenuRef}>
+                  <button
+                    type="button"
+                    className={cn("mini-seg-btn", polyBackend === "cuda" && "active")}
+                    onClick={() => {
+                      setHipMenuOpen(false);
+                      setPolyBackend("cuda");
+                      void ensureOfficialRemote("polystrata", "cuda", undefined);
+                    }}
+                  >
+                    CUDA
+                  </button>
+                  <span className="mini-seg-divider" />
+                  <div className={cn("mini-seg-item cuda-compound-pill", polyBackend === "hip" && "active")}>
+                    <button
+                      type="button"
+                      className="cuda-text-btn"
+                      onClick={() => {
+                        if (polyBackend === "hip") {
+                          setHipMenuOpen((prev) => !prev);
+                        } else {
+                          setPolyBackend("hip");
+                          setHipMenuOpen(false);
+                          void ensureOfficialRemote("polystrata", "hip", polyHipFamily);
+                        }
+                      }}
+                    >
+                      AMD HIP
+                    </button>
+                    <button
+                      type="button"
+                      className={cn("cuda-dropdown-trigger", hipMenuOpen && "open")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (polyBackend !== "hip") {
+                          setPolyBackend("hip");
+                          void ensureOfficialRemote("polystrata", "hip", polyHipFamily);
+                        }
+                        setHipMenuOpen((prev) => !prev);
+                      }}
+                      title={t("llama.polyHipFamilyLabel")}
+                    >
+                      <span className="cuda-version-badge">({polyHipFamily.toUpperCase()})</span>
+                      <ChevronDown size={11} className={cn("cuda-chevron", hipMenuOpen && "open")} />
+                    </button>
+                    {hipMenuOpen && (
+                      <div className="cuda-version-dropdown-menu" onClick={(e) => e.stopPropagation()}>
+                        <div className="cuda-dropdown-list">
+                          {hipFamilyOptions.map((opt) => {
+                            const isSelected = polyHipFamily === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                className={cn("cuda-dropdown-item", isSelected && "selected")}
+                                onClick={() => {
+                                  setPolyHipFamily(opt.value);
+                                  setPolyBackend("hip");
+                                  void ensureOfficialRemote("polystrata", "hip", opt.value);
+                                  setHipMenuOpen(false);
+                                }}
+                              >
+                                <span className="opt-label">{opt.label}</span>
+                                {isSelected && <Check size={13} className="opt-check" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
               ) : null}
             </div>
           </div>
@@ -402,15 +785,42 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
           <div className="engine-card-row">
             <span className="engine-row-label">{t("llama.versionStatusTitle")}</span>
             <div className="engine-row-main">
-              {isLlamaCppEngine ? (
-                <span className="engine-status-text">
-                  {t("llama.localVersionLabel")} {activeEngine?.version || engineStatus?.localVersion || t("llama.localVersionNone")}
-                  {"  ·  "}
-                  {t("llama.remoteVersionLabel")} {remote?.tag || (checking ? t("llama.checking") : "--")}
+              {isLlamaCppEngine || officialEngineKey ? (
+                <span className="engine-status-text engine-status-single-line">
+                  {isUpToDate && activeRemoteTag ? (
+                    <>
+                      <span>
+                        {displayLocalVersion || activeRemoteTag}
+                        {activeRemoteSize && activeRemoteSize > 0 ? ` (${formatMB(activeRemoteSize)})` : ""}
+                      </span>
+                      <span className="engine-ver-status-pill latest inline">
+                        <Check size={10} />
+                        <span>{t("llama.upToDateBadge")}</span>
+                      </span>
+                    </>
+                  ) : activeRemoteTag ? (
+                    <>
+                      <span>
+                        {t("llama.localVersionLabel")} {displayLocalVersion || t("llama.localVersionNone")}
+                        {"  →  "}
+                        {t("llama.remoteVersionLabel")} {activeRemoteTag}
+                        {activeRemoteSize && activeRemoteSize > 0 ? ` (${formatMB(activeRemoteSize)})` : ""}
+                      </span>
+                      <span className="engine-ver-status-pill updatable inline">
+                        <span>{t("llama.updateAvailableBadge")}</span>
+                      </span>
+                    </>
+                  ) : (
+                    <span>
+                      {t("llama.localVersionLabel")} {displayLocalVersion || t("llama.localVersionNone")}
+                      {"  ·  "}
+                      {t("llama.remoteVersionLabel")} {checking ? t("llama.checking") : "--"}
+                    </span>
+                  )}
                 </span>
               ) : (
                 <span className="engine-status-text">
-                  {t("llama.localVersionLabel")} {activeEngine?.version || engineStatus?.localVersion || t("llama.localVersionNone")}
+                  {t("llama.localVersionLabel")} {displayLocalVersion || t("llama.localVersionNone")}
                   {"  ·  "}
                   <span className="engine-nonllama-hint-inline">
                     <Info size={13} className="engine-nonllama-inline-icon" />
@@ -420,7 +830,7 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
               )}
             </div>
             <div className="engine-row-right">
-              {isLlamaCppEngine && (
+              {(isLlamaCppEngine || officialEngineKey) && (
                 <div className="engine-row-actions">
                   <button
                     type="button"
@@ -450,7 +860,7 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
                       onClick={() => void startUpdate()}
                     >
                       {updating ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
-                      <span>{remote?.tag ? t("llama.updateBtnTag", { tag: remote.tag }) : t("llama.checkAndUpdate")}</span>
+                      <span>{activeRemoteTag ? t("llama.updateBtnTag", { tag: activeRemoteTag }) : t("llama.checkAndUpdate")}</span>
                     </button>
                   )}
                 </div>
@@ -469,8 +879,8 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
             <header className="update-modal-header">
               <div className="update-modal-title">
                 <Cpu size={17} className="update-modal-icon" />
-                <h2>{t("llama.updateModalTitle")}</h2>
-                {remote?.tag && <span className="update-modal-tag">{remote.tag}</span>}
+                <h2>{activeModalTitle}</h2>
+                {activeRemoteTag && <span className="update-modal-tag">{activeRemoteTag}</span>}
               </div>
               {updating && progress.phase !== "done" && (
                 <button className="ghost-icon" onClick={() => void cancelUpdate()} title={t("llama.cancelUpdate")}>
@@ -486,8 +896,8 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
                     <Check size={24} strokeWidth={2.4} />
                   </div>
                   <div className="download-done-info">
-                    <h3>llama.cpp 运行时更新完成</h3>
-                    <p>{remote?.tag ? `${remote.tag} · ` : ""}已完成部署并热替换</p>
+                    <h3>{t("llama.updateDoneTitle", { engine: isLlamaCppEngine ? "llama.cpp" : officialEngineKey === "basalt" ? "Basalt" : "PolyStrata" })}</h3>
+                    <p>{activeRemoteTag ? `${activeRemoteTag} · ` : ""}{t("llama.updateDoneDesc")}</p>
                   </div>
                 </div>
               ) : (
@@ -497,10 +907,10 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
                       <span className="download-status-dot" />
                       <span className="download-status-title">
                         {progress.phase === "extract"
-                          ? "正在解压部署…"
+                          ? t("llama.phaseExtract")
                           : progress.phase === "install"
-                            ? "正在覆盖安装…"
-                            : "正在下载"}
+                            ? t("llama.phaseInstall")
+                            : t("llama.phaseDownload")}
                       </span>
                       {speedText && progress.phase === "download" && (
                         <span className="download-status-speed">{speedText}</span>
@@ -510,25 +920,30 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
                       {sizeText && progress.phase === "download" && (
                         <span className="download-status-size">{sizeText}</span>
                       )}
-                      <span className="download-status-percent">{progressPercent}%</span>
+                      {!isIndeterminate && (
+                        <span className="download-status-percent">{progressPercent}%</span>
+                      )}
                     </div>
                   </div>
 
                   <div className="download-bar">
-                    <div className="download-bar-inner" style={{ width: `${progressPercent}%` }} />
+                    <div
+                      className={cn("download-bar-inner", isIndeterminate && "indeterminate")}
+                      style={isIndeterminate ? undefined : { width: `${progressPercent}%` }}
+                    />
                   </div>
 
                   <div className="download-minimal-sub">
                     <span className="download-minimal-hint">
-                      {progress.phase === "extract"
-                        ? "解压部署中，请稍候…"
-                        : progress.phase === "install"
-                          ? "正在替换运行时文件…"
-                          : "更新中请保持应用开启，完成后自动替换"}
+                      {progress.message || (
+                        progress.phase === "extract"
+                          ? t("llama.phaseExtractHint")
+                          : progress.phase === "install"
+                            ? t("llama.phaseInstallHint")
+                            : t("llama.phaseDownloadHint")
+                      )}
                     </span>
-                    <span className="download-minimal-tag">
-                      {backend.toUpperCase()}{backend === "cuda" && cudaVersion && cudaVersion !== "auto" ? ` · CUDA ${cudaVersion}` : ""}
-                    </span>
+                    <span className="download-minimal-tag">{activeModalTagLabel}</span>
                   </div>
                 </div>
               )}
@@ -537,7 +952,7 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
             <footer>
               {progress.phase === "done" ? (
                 <button className="primary-button" onClick={() => setProgress(null)}>
-                  <Check size={14} />完成
+                  <Check size={14} />{t("done")}
                 </button>
               ) : updating ? (
                 <button className="secondary-button" onClick={() => void cancelUpdate()}>
@@ -545,18 +960,25 @@ export default function EngineCard({ config, activeEngine, onPersist, onLog, onO
                 </button>
               ) : (
                 <button className="secondary-button" onClick={() => setProgress(null)}>
-                  <X size={14} />关闭
+                  <X size={14} />{t("close")}
                 </button>
               )}
             </footer>
           </div>
         </div>
       )}
-      <SupportedEnginesModal
-        open={supportedOpen}
-        engines={config.engines ?? []}
-        onClose={() => setSupportedOpen(false)}
-      />
+
+      {officialEngineKey && (
+        <EngineEnvInitModal
+          open={envInitOpen}
+          engineType={officialEngineKey}
+          initialStatus={envStatus}
+          probePath={activeEngine?.path || config.serverPath}
+          reason={envInitReason}
+          onClose={() => setEnvInitOpen(false)}
+          onEnvUpdated={(next) => setEnvStatus(next)}
+        />
+      )}
     </>
   );
 }

@@ -12,6 +12,7 @@ import ConvertMinimizedBar from "./components/lab/ConvertMinimizedBar";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 import { useDownloads } from "./hooks/useDownloads";
 import { useEngines } from "./hooks/useEngines";
+import { useOfficialEngineInstall } from "./hooks/useOfficialEngineInstall";
 import { useLogs } from "./hooks/useLogs";
 import { useModelLibrary } from "./hooks/useModelLibrary";
 import { useNinferConvert } from "./hooks/useNinferConvert";
@@ -29,6 +30,8 @@ const AppUpdateDialog = lazy(() => import("./components/AppUpdateDialog"));
 const OrphanServerModal = lazy(() => import("./components/OrphanServerModal"));
 const EngineHubModal = lazy(() => import("./components/EngineHubModal"));
 const EngineModal = lazy(() => import("./components/EngineModal"));
+const EngineEnvInitModal = lazy(() => import("./components/EngineEnvInitModal"));
+const OfficialInstallModal = lazy(() => import("./components/OfficialInstallModal"));
 const BackupImportModal = lazy(() => import("./components/BackupImportModal"));
 const ConvertNinferModal = lazy(() => import("./components/ConvertNinferModal"));
 
@@ -106,6 +109,22 @@ export default function App() {
   }, [appendLog, setToast, t]);
 
   const { appEngines, activeAppEngine, handleSelectActiveEngine, handleSaveEngine, handleDeleteEngine } = useEngines({ config, persist, setToast, t });
+  const {
+    installingEngine,
+    installProgress,
+    envInitModal,
+    startOfficialInstall,
+    cancelOfficialInstall,
+    closeInstallProgress,
+    promptEnvInitIfNeeded,
+    closeEnvInitModal,
+  } = useOfficialEngineInstall({
+    getLatestConfig: () => configRef.current,
+    persist,
+    setToast,
+    appendLog,
+    t,
+  });
   const {
     query, setQuery, menuModelId, setMenuModelId, selectedProfiles, setSelectedProfiles,
     profileEditing, setProfileEditing, importOpen, setImportOpen, openImport, handleImportModels,
@@ -561,7 +580,7 @@ export default function App() {
             onClearHistory={ninferConvert.clearHistory}
           />
         )}
-        {settingsMounted && <SettingsPage visible={page === "settings"} config={config} activeEngine={activeAppEngine} appUpdate={appUpdate} checkingUpdate={appUpdateChecking} onCheckUpdate={checkAppUpdate} onPersist={persist} onLog={appendLog} onOpenEngineHub={handleOpenEngineHub} onExportBackup={exportBackup} onImportBackup={importBackup} />}
+        {settingsMounted && <SettingsPage visible={page === "settings"} config={config} activeEngine={activeAppEngine} engines={appEngines} onSelectActiveEngine={handleSelectActiveEngine} appUpdate={appUpdate} checkingUpdate={appUpdateChecking} onCheckUpdate={checkAppUpdate} onPersist={persist} onLog={appendLog} onOpenEngineHub={handleOpenEngineHub} onExportBackup={exportBackup} onImportBackup={importBackup} />}
       </Suspense>
     </main>
       {config.labEnabled !== false && ninferConvert.targetModel && ninferConvert.minimized && (
@@ -608,10 +627,14 @@ export default function App() {
           onClose={() => setEngineHubOpen(false)}
           activeEngineId={config.activeEngineId}
           engines={appEngines}
+          defaultLlamaBackend={config.llamaBackend}
+          defaultLlamaCudaVersion={config.llamaCudaVersion}
           onSelectActiveEngine={handleSelectActiveEngine}
           onSaveEngine={handleSaveEngine}
           onDeleteEngine={handleDeleteEngine}
           onOpenAddModal={() => setEngineAddModalOpen(true)}
+          onInstallOfficialEngine={startOfficialInstall}
+          onLog={appendLog}
         />
       )}
       {engineAddModalOpen && (
@@ -631,8 +654,28 @@ export default function App() {
               t("toast.settingsSaved"),
             );
             setEngineAddModalOpen(false);
+            void promptEnvInitIfNeeded(engine);
           }}
           onClose={() => setEngineAddModalOpen(false)}
+        />
+      )}
+      {installingEngine && installProgress && (
+        <OfficialInstallModal
+          engineType={installingEngine}
+          progress={installProgress}
+          installing={installingEngine !== null}
+          onCancel={cancelOfficialInstall}
+          onClose={closeInstallProgress}
+        />
+      )}
+      {envInitModal && (
+        <EngineEnvInitModal
+          open={envInitModal.open}
+          engineType={envInitModal.engineType}
+          initialStatus={envInitModal.status}
+          probePath={envInitModal.probePath}
+          reason={envInitModal.reason}
+          onClose={closeEnvInitModal}
         />
       )}
       {appUpdateDialogOpen && <AppUpdateDialog open={appUpdateDialogOpen} update={appUpdate} onClose={() => setAppUpdateDialogOpen(false)} />}

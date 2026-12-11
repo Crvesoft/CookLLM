@@ -401,3 +401,13 @@ fn parse_tensor_progress_line_tracks_progress_from_stdout() {
     assert!(parse_tensor_progress_line("[0/10] bad").is_none());
     assert!(parse_tensor_progress_line("[11/10] bad").is_none());
 }
+
+#[test]
+fn converter_version_comparison_avoids_downgrade_prompt() {
+    use super::bundle::is_converter_up_to_date;
+    assert!(is_converter_up_to_date("v1.2.4", "v1.2.4"));
+    assert!(is_converter_up_to_date("1.2.4", "v1.2.3"));
+    assert!(is_converter_up_to_date("v1.10.0", "v1.2.9"));
+    assert!(!is_converter_up_to_date("v1.2.3", "v1.2.4"));
+    assert!(!is_converter_up_to_date("", "v1.2.4"));
+}

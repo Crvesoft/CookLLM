@@ -14,6 +14,8 @@ interface Props {
   visible: boolean;
   config: AppConfig;
   activeEngine?: LlamaEngine;
+  engines?: LlamaEngine[];
+  onSelectActiveEngine?: (engine: LlamaEngine) => void;
   appUpdate: UpdateCheckResult | null;
   checkingUpdate: boolean;
   onCheckUpdate: (openWhenAvailable?: boolean) => Promise<UpdateCheckResult>;
@@ -25,12 +27,12 @@ interface Props {
 }
 
 const SettingsPage = memo(
-  function SettingsPage({ visible, config, activeEngine, appUpdate, checkingUpdate, onCheckUpdate, onPersist, onLog, onOpenEngineHub, onExportBackup, onImportBackup }: Props) {
+  function SettingsPage({ visible, config, activeEngine, engines, onSelectActiveEngine, appUpdate, checkingUpdate, onCheckUpdate, onPersist, onLog, onOpenEngineHub, onExportBackup, onImportBackup }: Props) {
     return (
       <div hidden={!visible}>
         <section className="settings-stack">
           <PreferencesCard config={config} onPersist={onPersist} onLog={onLog} onExportBackup={onExportBackup} onImportBackup={onImportBackup} />
-          <EngineCard config={config} activeEngine={activeEngine} onPersist={onPersist} onLog={onLog} onOpenEngineHub={onOpenEngineHub} />
+          <EngineCard config={config} activeEngine={activeEngine} engines={engines} onSelectActiveEngine={onSelectActiveEngine} onPersist={onPersist} onLog={onLog} onOpenEngineHub={onOpenEngineHub} />
           <SidebarNavCard config={config} onPersist={onPersist} />
           <PerformanceCard config={config} onPersist={onPersist} />
           <ShortcutsCard config={config} onPersist={onPersist} />
