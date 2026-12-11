@@ -2,6 +2,16 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.5.9
+
+#### 🚀 Basalt 与 PolyStrata 官方更新
+
+- **新增官方升级**：支持 Basalt 与 PolyStrata（CUDA / AMD HIP）在线检查、官方安装及原地更新。
+
+#### ✨ 引擎管理中心重构
+
+- **优化界面**：调整界面，升级双Tab视图（我的引擎 / 获取与支持），支持一键检测更新，官方仓库在线升级引擎
+
 ## v0.5.8
 
 #### 🚀 Basalt v0.7.2 适配与量化增强
