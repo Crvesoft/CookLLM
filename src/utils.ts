@@ -104,6 +104,39 @@ export function getEngineTypeDisplay(
   return { key, label };
 }
 
+/** 格式化 llama.cpp 远程版本标签（稳定版同时展示其承载构建号，如 "v1.1.1 (b12977)"） */
+export function formatLlamaReleaseTag(tag?: string | null, buildTag?: string | null): string {
+  const t = (tag || "").trim();
+  const b = (buildTag || "").trim();
+  if (!t) return b;
+  if (b && b.toLowerCase() !== t.toLowerCase()) {
+    return `${t} (${b})`;
+  }
+  return t;
+}
+
+/** 比对本地 llama.cpp 版本是否已与目标通道远程发布一致（兼容 bXXXX、vX.Y.Z 与 "v1.1.1 (b12977)"） */
+export function isLlamaVersionUpToDate(
+  localVersion: string | null | undefined,
+  remote: { tag: string; buildTag?: string | null },
+): boolean {
+  const local = (localVersion || "").trim().toLowerCase();
+  const remoteTag = (remote.tag || "").trim().toLowerCase();
+  const remoteBuild = (remote.buildTag || "").trim().toLowerCase();
+  if (!local || !remoteTag) return false;
+  if (local === remoteTag || remoteTag.endsWith(local)) return true;
+  if (remoteBuild && (local === remoteBuild || remoteBuild.endsWith(local))) return true;
+  const localBuild = local.match(/\bb\d+\b/)?.[0];
+  if (localBuild) {
+    if (remoteBuild && localBuild === remoteBuild) return true;
+    const remoteTagBuild = remoteTag.match(/\bb\d+\b/)?.[0];
+    if (remoteTagBuild && localBuild === remoteTagBuild) return true;
+  }
+  const localSemver = local.match(/\bv\d+(?:\.\d+)+/)?.[0];
+  if (localSemver && localSemver === remoteTag) return true;
+  return false;
+}
+
 /** 从文件名或路径中智能提取量化级别（支持 Q4_K_M、IQ4_XS、RK8V4、MXFP8、NVFP4、STQ、FP8、INT8、3.7bpw、F16 等） */
 export function parseQuantization(path: string, fallback: string): string {
   const match = path.match(/(?:I?Q\d(?:_[A-Z0-9]+)+|\d+(?:\.\d+)?bpw|(?:FP|BF|F)16|(?:FP|F)32|RK8V4|RK4V4-E8|RK4V4_E8|RK4V4|RK2V4-E8|RK2V4_E8|K8V4|MXFP8|MXFP4|NVFP4|STQ|FP8|INT8|INT4|GSQ)/i)?.[0];

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { APP_REPO, APP_VERSION, DEFAULT_NINFER_CONVERTER_REPO, PROJECT_URL } from "./data";
 import { isNewerVersion } from "./utils";
-import type { AppConfig, ConvertTargetFormat, DiskUsage, EngineEnvInitMode, EngineEnvStatus, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, OfficialEngineInstallResult, OfficialEngineRelease, OfficialManagedEngineType, PerformanceStats, ProxyMode, ServerStatus } from "./types";
+import type { AppConfig, ConvertTargetFormat, DiskUsage, EngineEnvInitMode, EngineEnvStatus, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, LlamaReleaseChannel, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, OfficialEngineInstallResult, OfficialEngineRelease, OfficialManagedEngineType, PerformanceStats, ProxyMode, ServerStatus } from "./types";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -562,6 +562,10 @@ export interface LlamaCppAsset {
 
 export interface LlamaCppRelease {
   tag: string;
+  /** 更新通道："nightly" | "stable" */
+  channel: LlamaReleaseChannel;
+  /** 实际承载 Windows 构建包的构建号（stable 通道通过 nightly-tag.txt 解析得到，如 b12977） */
+  buildTag?: string | null;
   assets: LlamaCppAsset[];
   /** 对应的 CUDA 运行时包（cudart-...zip），仅 cuda 后端有值 */
   cudartAssets?: LlamaCppAsset[];
@@ -596,17 +600,26 @@ export async function getLlamaCppStatus(customPath?: string | null): Promise<Lla
   return invoke<LlamaCppLocalStatus>("get_llamacpp_status", { customPath: customPath ?? null });
 }
 
-/** 检查远程最新版本并匹配指定后端的 Windows 构建资产 */
-export async function checkLlamaCppUpdate(backend?: string, cudaVersion?: string): Promise<LlamaCppRelease> {
+/** 检查远程最新版本并匹配指定后端与通道的 Windows 构建资产 */
+export async function checkLlamaCppUpdate(
+  backend?: string,
+  cudaVersion?: string,
+  channel?: LlamaReleaseChannel,
+): Promise<LlamaCppRelease> {
   if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
-  const payload = { ...(backend ? { backend } : {}), ...(cudaVersion ? { cudaVersion } : {}) };
+  const payload = {
+    ...(backend ? { backend } : {}),
+    ...(cudaVersion ? { cudaVersion } : {}),
+    ...(channel ? { channel } : {}),
+  };
   return invoke<LlamaCppRelease>("check_llamacpp_update", payload);
 }
 
-/** 一键更新 / 重新安装 llama.cpp（返回安装后的 llama-server 路径）；支持指定 targetDir 与 engineId 独立更新任意分支 */
+/** 一键更新 / 重新安装 llama.cpp（返回安装后的 llama-server 路径）；支持指定 channel / targetDir / engineId 独立更新任意分支 */
 export async function downloadLlamaCpp(input: {
   backend: string;
   cudaVersion?: string;
+  channel?: LlamaReleaseChannel;
   assetUrl?: string;
   assetName?: string;
   tag?: string;
@@ -617,6 +630,7 @@ export async function downloadLlamaCpp(input: {
   return invoke<string>("download_llamacpp", {
     backend: input.backend,
     cudaVersion: input.cudaVersion ?? null,
+    channel: input.channel ?? null,
     assetUrl: input.assetUrl ?? null,
     assetName: input.assetName ?? null,
     tag: input.tag ?? null,

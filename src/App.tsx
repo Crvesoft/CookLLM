@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { DEMO_CONFIG, DEFAULT_PROFILES, DEFAULT_NINFER_PROFILES, migrateConfig, resolvePerfConfig, resolveSidebarNav, uid } from "./data";
 import { setLocale, useI18n } from "./i18n";
 import { checkOrphanServer, exportConfigBackup, getServerStatus, isTauri, loadConfig, onConfigUpdated, onShortcutOpenEngineHub, onLlamaLog, onServerLifecycle, onTrayViewError, onWebUiState, openExternal, pathsExist, pickConfigBackup, pickDirectory, reportStartupTiming, retryWebUi as requestWebUiRetry, saveConfig, setWindowTheme, showMainWindow, type ConfigBackupEnvelope, type WebUiStatePayload } from "./tauri";
-import { PAGE_LOG_MODE, type AppConfig, type Page, type ServerStatus, type Theme } from "./types";
+import { PAGE_LOG_MODE, type AppConfig, type LlamaReleaseChannel, type Page, type ServerStatus, type Theme } from "./types";
 import { EMPTY_STATUS, cn, modelTitle, parseTokPerSec, isKeyboardEventMatchingShortcut, DEFAULT_SHORTCUTS } from "./utils";
 import LogDock from "./components/LogDock";
 import { LogsPage, Sidebar, Toast, Topbar } from "./components/Layout";
@@ -503,6 +503,13 @@ export default function App() {
   const handleToggleZenMode = useCallback(() => setZenMode((v) => !v), []);
   const handleToggleLogDock = useCallback(() => setLogDockOpen((value) => !value), []);
   const handleOpenEngineHub = useCallback(() => setEngineHubOpen(true), []);
+  const handleChangeLlamaReleaseChannel = useCallback(
+    (channel: LlamaReleaseChannel) => {
+      const latest = configRef.current;
+      void persist({ ...latest, llamaReleaseChannel: channel }, "");
+    },
+    [persist],
+  );
   const handleGoSettings = useCallback(() => setPage("settings"), []);
   const handleOpenProfiles = useCallback(() => setPage("profiles"), []);
   const startQuick = async () => {
@@ -629,6 +636,8 @@ export default function App() {
           engines={appEngines}
           defaultLlamaBackend={config.llamaBackend}
           defaultLlamaCudaVersion={config.llamaCudaVersion}
+          llamaReleaseChannel={config.llamaReleaseChannel || "nightly"}
+          onChangeLlamaReleaseChannel={handleChangeLlamaReleaseChannel}
           onSelectActiveEngine={handleSelectActiveEngine}
           onSaveEngine={handleSaveEngine}
           onDeleteEngine={handleDeleteEngine}

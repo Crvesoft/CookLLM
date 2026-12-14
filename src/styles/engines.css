@@ -54,6 +54,10 @@
 
 /* ==================== 引擎管理及更新 (精炼单面板 + 右下角操作聚合) ==================== */
 
+.engine-management-card {
+  overflow: visible;
+}
+
 .engine-management-card .settings-card-body {
   display: flex;
   flex-direction: column;
@@ -131,6 +135,69 @@
 .engine-nonllama-hint-inline .engine-nonllama-inline-icon {
   flex-shrink: 0;
   color: #64748b;
+}
+
+.engine-channel-dropdown-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.engine-channel-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #232329;
+  color: #e4e4e7;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.engine-channel-trigger:hover:not(:disabled),
+.engine-channel-trigger.open {
+  background: #2c2c34;
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.engine-channel-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.engine-channel-menu {
+  min-width: 248px;
+}
+
+.engine-channel-option {
+  align-items: flex-start;
+  padding: 7px 10px;
+}
+
+.engine-channel-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.engine-channel-option-desc {
+  font-size: 11px;
+  font-weight: 400;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.engine-channel-option.selected .engine-channel-option-desc {
+  color: rgba(255, 211, 160, 0.8);
 }
 
 .engine-row-label {
@@ -2085,8 +2152,38 @@
 .engine-status-single-line {
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 2px;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12.5px;
+}
+
+.engine-ver-summary {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.engine-ver-local {
+  color: #94a3b8;
+}
+
+.engine-ver-arrow {
+  margin: 0 6px;
+  color: #64748b;
+}
+
+.engine-ver-target {
+  color: #f4f4f5;
+  font-weight: 600;
+}
+
+.engine-ver-size {
+  color: #71717a;
+  font-size: 12px;
 }
 
 .engine-hub-tabs {
@@ -2285,7 +2382,9 @@
 }
 
 .engine-ver-status-pill.inline {
-  margin-left: 8px;
+  margin-left: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .engine-ver-status-pill.latest {

@@ -9,6 +9,9 @@ export type EngineType = "llamacpp" | "ninfer" | "ninfer_kvmem" | "polystrata" |
 /** 引擎计算后端 */
 export type LlamaBackend = "cuda" | "hip" | "vulkan" | "cpu";
 
+/** llama.cpp 更新通道：nightly（最新构建版 bXXXX）| stable（官方正式版 vX.Y.Z） */
+export type LlamaReleaseChannel = "nightly" | "stable";
+
 /** 网络代理模式 */
 export type ProxyMode = "system" | "manual" | "direct";
 
@@ -286,6 +289,8 @@ export interface AppConfig {
   llamaBackend?: LlamaBackend;
   /** llama.cpp 选定的 CUDA 版本偏好（如 "13"、"13.4"、"12" 等） */
   llamaCudaVersion?: string;
+  /** llama.cpp 更新通道（nightly 最新构建版 / stable 官方正式版，缺省 nightly） */
+  llamaReleaseChannel?: LlamaReleaseChannel;
   /** 全局快捷键自定义配置 */
   shortcuts?: ShortcutsConfig;
   /** NInfer 转换器独立整合包 GitHub 仓库（owner/repo） */

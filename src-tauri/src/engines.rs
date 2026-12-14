@@ -15,7 +15,8 @@ use crate::app_update::{
 use crate::config::{read_config, save_config, AppConfig};
 use crate::system::{
     build_net_client, detect_hardware_sync, extract_cuda_full_version, extract_cuda_major_version,
-    get_installed_cuda_version, has_cuda_runtime_dll, is_cuda_runtime_complete,
+    get_installed_cuda_version, has_cuda_runtime_dll, is_cuda_runtime_complete, with_net_fallback,
+    HF_UA,
 };
 use crate::now_ms;
 use crate::process::ProcessState;
@@ -638,6 +639,11 @@ pub(crate) struct LlamaCppAsset {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LlamaCppRelease {
     tag: String,
+    /// 更新通道："nightly" | "stable"
+    channel: String,
+    /// 实际承载预编译包的构建号（stable 通道通过 nightly-tag.txt 解析得到，如 b12977）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_tag: Option<String>,
     assets: Vec<LlamaCppAsset>,
     /// 对应的 CUDA 运行时包（cudart-...zip），仅 cuda 后端时有值
     cudart_assets: Vec<LlamaCppAsset>,
@@ -1101,24 +1107,157 @@ fn pick_cudart_asset<'a>(assets: &'a [LlamaCppAsset], cuda_full: &str) -> Option
         .or_else(|| assets.iter().find(|asset| asset.backend == "cuda"))
 }
 
-/// 最新 release 无 Windows 资产时回退扫描最近 releases，找到第一个带资产者。
-fn fetch_latest_release_with_assets(client: &reqwest::blocking::Client) -> Result<(String, serde_json::Value), String> {
-    let latest_url = format!("{}/releases/latest", llama_api_base());
-    let first = fetch_github_release_with_fallback(client, &latest_url)?;
-    let tag = first.get("tag_name").and_then(|value| value.as_str()).unwrap_or_default().to_string();
-    if !parse_win_assets(&first).is_empty() {
-        return Ok((tag, first));
+fn normalize_llama_channel(channel: Option<&str>, config_channel: Option<&str>) -> &'static str {
+    let raw = channel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| config_channel.map(str::trim).filter(|s| !s.is_empty()));
+    if raw.map(|s| s.eq_ignore_ascii_case("stable")).unwrap_or(false) {
+        "stable"
+    } else {
+        "nightly"
     }
-    let list_url = format!("{}/releases?per_page=10", llama_api_base());
+}
+
+fn parse_nightly_tag_text(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|s| !s.is_empty())?;
+    if line.len() > 64 {
+        return None;
+    }
+    if !line.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return None;
+    }
+    Some(line.to_string())
+}
+
+fn format_installed_llama_version(tag: &str, build_tag: Option<&str>) -> String {
+    let tag_trim = tag.trim();
+    if let Some(bt) = build_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        if !bt.eq_ignore_ascii_case(tag_trim) && !tag_trim.is_empty() {
+            return format!("{} ({})", tag_trim, bt);
+        }
+    }
+    tag_trim.to_string()
+}
+
+fn fetch_github_text(client: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
+    let response = client
+        .get(url)
+        .header("user-agent", HF_UA)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .map_err(|error| format!("请求 GitHub 文件失败：{}", error))?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub 返回 HTTP {}", response.status().as_u16()));
+    }
+    response.text().map_err(|error| format!("读取响应文本失败：{}", error))
+}
+
+fn fetch_github_text_with_fallback(config_client: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
+    with_net_fallback(config_client, url, false, fetch_github_text)
+        .map_err(|errors| format!("读取 GitHub 发布清单失败（{}）", errors.join("；")))
+}
+
+/// 解析单个正式版 release 对应的 Windows 构建资产：
+/// 1) 若该 release 自身已包含 Windows zip 资产则直接返回；
+/// 2) 否则查找其附件 `nightly-tag.txt` 指向的构建号（如 `b12977`），拉取对应 tag 的 Windows 资产。
+fn resolve_stable_release_with_assets(
+    client: &reqwest::blocking::Client,
+    release: &serde_json::Value,
+) -> Result<Option<(String, Option<String>, serde_json::Value)>, String> {
+    let tag = release
+        .get("tag_name")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if tag.is_empty() {
+        return Ok(None);
+    }
+    if !parse_win_assets(release).is_empty() {
+        return Ok(Some((tag.clone(), Some(tag), release.clone())));
+    }
+    let nightly_url = release
+        .get("assets")
+        .and_then(|value| value.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|item| {
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+                if name.eq_ignore_ascii_case("nightly-tag.txt") {
+                    item.get("browser_download_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        });
+    let Some(nightly_url) = nightly_url else {
+        return Ok(None);
+    };
+    let text = fetch_github_text_with_fallback(client, &nightly_url)?;
+    let Some(build_tag) = parse_nightly_tag_text(&text) else {
+        return Ok(None);
+    };
+    let tag_url = format!("{}/releases/tags/{}", llama_api_base(), build_tag);
+    let build_release = fetch_github_release_with_fallback(client, &tag_url)?;
+    if !parse_win_assets(&build_release).is_empty() {
+        return Ok(Some((tag, Some(build_tag), build_release)));
+    }
+    Ok(None)
+}
+
+/// 按通道拉取带 Windows 预编译资产的 llama.cpp 发布：
+/// - `stable`：优先 `/releases/latest`（若仅含 `nightly-tag.txt` 则自动解析对应 `bXXXX` 构建包），无资产时回退扫描最近非预发布版；
+/// - `nightly`：扫描 `/releases?per_page=15` 取最新带 Windows 资产的构建（含预发布 `bXXXX`）。
+fn fetch_latest_release_with_assets(
+    client: &reqwest::blocking::Client,
+    channel: &str,
+) -> Result<(String, Option<String>, serde_json::Value), String> {
+    if channel == "stable" {
+        let latest_url = format!("{}/releases/latest", llama_api_base());
+        let first = fetch_github_release_with_fallback(client, &latest_url)?;
+        let first_tag = first.get("tag_name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if let Some(resolved) = resolve_stable_release_with_assets(client, &first)? {
+            return Ok(resolved);
+        }
+        let list_url = format!("{}/releases?per_page=20", llama_api_base());
+        let list = fetch_github_release_with_fallback(client, &list_url)?;
+        if let Some(items) = list.as_array() {
+            for item in items {
+                if item.get("prerelease").and_then(|v| v.as_bool()) == Some(true) {
+                    continue;
+                }
+                let item_tag = item.get("tag_name").and_then(|v| v.as_str()).unwrap_or_default();
+                if !first_tag.is_empty() && item_tag == first_tag {
+                    continue;
+                }
+                if let Some(resolved) = resolve_stable_release_with_assets(client, item)? {
+                    return Ok(resolved);
+                }
+            }
+        }
+        return Err("llama.cpp 官方正式版中未找到可用的 Windows 构建资产（可切换至「预发布版」通道重试）".into());
+    }
+
+    let list_url = format!("{}/releases?per_page=15", llama_api_base());
     let list = fetch_github_release_with_fallback(client, &list_url)?;
     if let Some(items) = list.as_array() {
         for item in items {
             if let Some(tag_value) = item.get("tag_name").and_then(|value| value.as_str()) {
                 if !parse_win_assets(item).is_empty() {
-                    return Ok((tag_value.to_string(), item.clone()));
+                    let tag = tag_value.to_string();
+                    return Ok((tag.clone(), Some(tag), item.clone()));
                 }
             }
         }
+    }
+    let latest_url = format!("{}/releases/latest", llama_api_base());
+    let first = fetch_github_release_with_fallback(client, &latest_url)?;
+    if let Some(resolved) = resolve_stable_release_with_assets(client, &first)? {
+        return Ok(resolved);
     }
     Err("llama.cpp 最近发布中未找到 Windows 构建资产（可能网络异常或官方暂未发布）".into())
 }
@@ -1161,11 +1300,17 @@ fn pick_asset<'a>(assets: &'a [LlamaCppAsset], backend: &'a str, cuda_version: &
 }
 
 /// 检查远程最新版本并匹配当前硬件后端对应的 Windows 资产（内部阻塞实现）。
-fn check_llamacpp_update_impl(app: &AppHandle, backend: Option<String>, cuda_version: Option<String>) -> Result<LlamaCppRelease, String> {
+fn check_llamacpp_update_impl(
+    app: &AppHandle,
+    backend: Option<String>,
+    cuda_version: Option<String>,
+    channel: Option<String>,
+) -> Result<LlamaCppRelease, String> {
     let config = read_config(app)?;
     let network = config.network.clone().unwrap_or_default();
+    let resolved_channel = normalize_llama_channel(channel.as_deref(), config.llama_release_channel.as_deref());
     let client = build_net_client(&network)?;
-    let (tag, value) = fetch_latest_release_with_assets(&client)?;
+    let (tag, build_tag, value) = fetch_latest_release_with_assets(&client, resolved_channel)?;
     if tag.trim().is_empty() {
         return Err("未获取到远程版本号".into());
     }
@@ -1173,13 +1318,26 @@ fn check_llamacpp_update_impl(app: &AppHandle, backend: Option<String>, cuda_ver
     let cudart_assets = parse_cudart_assets(&value);
     let requested = backend.unwrap_or_else(|| detect_hardware_sync().recommended_backend);
     let matched = pick_asset(&assets, &requested, cuda_version.as_deref().unwrap_or("auto")).cloned();
-    Ok(LlamaCppRelease { tag, assets, cudart_assets, match_backend: requested, match_asset: matched })
+    Ok(LlamaCppRelease {
+        tag,
+        channel: resolved_channel.to_string(),
+        build_tag,
+        assets,
+        cudart_assets,
+        match_backend: requested,
+        match_asset: matched,
+    })
 }
 
 /// 检查远程最新版本并匹配当前硬件后端对应的 Windows 资产。
 #[tauri::command]
-pub(crate) async fn check_llamacpp_update(app: AppHandle, backend: Option<String>, cuda_version: Option<String>) -> Result<LlamaCppRelease, String> {
-    tauri::async_runtime::spawn_blocking(move || check_llamacpp_update_impl(&app, backend, cuda_version))
+pub(crate) async fn check_llamacpp_update(
+    app: AppHandle,
+    backend: Option<String>,
+    cuda_version: Option<String>,
+    channel: Option<String>,
+) -> Result<LlamaCppRelease, String> {
+    tauri::async_runtime::spawn_blocking(move || check_llamacpp_update_impl(&app, backend, cuda_version, channel))
         .await
         .map_err(|error| format!("检查更新任务中断：{}", error))?
 }
@@ -1285,6 +1443,7 @@ fn download_llamacpp_impl(
     app: AppHandle,
     backend: String,
     cuda_version: Option<String>,
+    channel: Option<String>,
     asset_url: Option<String>,
     asset_name: Option<String>,
     tag: Option<String>,
@@ -1324,11 +1483,21 @@ fn download_llamacpp_impl(
         None => llamacpp_root(&app, &config)?,
     };
 
-    // 2) 解析下载资产（未指定则按后端自动匹配）
-    let (download_url, file_name, version, cuda_full, cudart_url, cudart_name) = match (asset_url, asset_name) {
-        (Some(url), Some(name)) => (url, name, tag.unwrap_or_default(), String::new(), String::new(), String::new()),
+    let resolved_channel = normalize_llama_channel(channel.as_deref(), config.llama_release_channel.as_deref());
+
+    // 2) 解析下载资产（未指定则按后端与更新通道自动匹配）
+    let (download_url, file_name, version, build_hint, cuda_full, cudart_url, cudart_name) = match (asset_url, asset_name) {
+        (Some(url), Some(name)) => {
+            let ver = tag.unwrap_or_default();
+            (url, name, ver.clone(), Some(ver), String::new(), String::new(), String::new())
+        }
         _ => {
-            let release = check_llamacpp_update_impl(&app, Some(backend.clone()), cuda_version.clone())?;
+            let release = check_llamacpp_update_impl(
+                &app,
+                Some(backend.clone()),
+                cuda_version.clone(),
+                Some(resolved_channel.to_string()),
+            )?;
             let asset = release.match_asset.ok_or_else(|| format!("未找到 {backend} 后端的 Windows 构建资产，请检查网络或更换后端"))?;
             // cuda 后端需要配套的 cudart 运行时包
             let (cudart_url, cudart_name) = if backend == "cuda" {
@@ -1337,7 +1506,9 @@ fn download_llamacpp_impl(
             } else {
                 (String::new(), String::new())
             };
-            (asset.url, asset.file_name, release.tag, asset.cuda_full_version.clone(), cudart_url, cudart_name)
+            let display_ver = format_installed_llama_version(&release.tag, release.build_tag.as_deref());
+            let build_hint = release.build_tag.clone().or_else(|| Some(release.tag.clone()));
+            (asset.url, asset.file_name, display_ver, build_hint, asset.cuda_full_version.clone(), cudart_url, cudart_name)
         }
     };
 
@@ -1466,6 +1637,7 @@ fn download_llamacpp_impl(
         updated.server_path = new_path_str.clone();
         updated.llamacpp_dir = Some(target.to_string_lossy().to_string());
         updated.llama_backend = Some(backend.clone());
+        updated.llama_release_channel = Some(resolved_channel.to_string());
         if backend == "cuda" {
             if !cuda_full.is_empty() {
                 updated.llama_cuda_version = Some(cuda_full.clone());
@@ -1504,7 +1676,7 @@ fn download_llamacpp_impl(
     let _ = fs::remove_dir_all(&temp_root);
     emit_download_progress(&app, "done", 100, 0, 0, 0, "更新完成");
     // 9) 若存在 NInfer/KVMem 引擎，后台预热与新构建匹配的会话界面资源；失败不影响本次更新
-    crate::webui_assets::prefetch_webui(app.clone(), Some(version.clone()), new_server_path.clone());
+    crate::webui_assets::prefetch_webui(app.clone(), build_hint, new_server_path.clone());
     Ok(new_server_path.to_string_lossy().to_string())
 }
 
@@ -1514,6 +1686,7 @@ pub(crate) async fn download_llamacpp(
     app: AppHandle,
     backend: String,
     cuda_version: Option<String>,
+    channel: Option<String>,
     asset_url: Option<String>,
     asset_name: Option<String>,
     tag: Option<String>,
@@ -1521,7 +1694,7 @@ pub(crate) async fn download_llamacpp(
     engine_id: Option<String>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        download_llamacpp_impl(app, backend, cuda_version, asset_url, asset_name, tag, target_dir, engine_id)
+        download_llamacpp_impl(app, backend, cuda_version, channel, asset_url, asset_name, tag, target_dir, engine_id)
     })
     .await
     .map_err(|error| format!("更新任务中断：{}", error))?
@@ -1529,8 +1702,37 @@ pub(crate) async fn download_llamacpp(
 
 #[cfg(test)]
 mod tests {
-    use super::is_polystrata_hip_dir;
+    use super::{
+        format_installed_llama_version, is_polystrata_hip_dir, normalize_llama_channel,
+        parse_nightly_tag_text,
+    };
     use std::fs;
+
+    #[test]
+    fn normalizes_llama_release_channel() {
+        assert_eq!(normalize_llama_channel(None, None), "nightly");
+        assert_eq!(normalize_llama_channel(Some("stable"), None), "stable");
+        assert_eq!(normalize_llama_channel(Some("STABLE"), Some("nightly")), "stable");
+        assert_eq!(normalize_llama_channel(None, Some("stable")), "stable");
+        assert_eq!(normalize_llama_channel(Some("nightly"), Some("stable")), "nightly");
+        assert_eq!(normalize_llama_channel(Some("unknown"), Some("stable")), "nightly");
+    }
+
+    #[test]
+    fn parses_nightly_tag_txt_safely() {
+        assert_eq!(parse_nightly_tag_text("b12977\n"), Some("b12977".to_string()));
+        assert_eq!(parse_nightly_tag_text("\n  b13171 \r\nextra\n"), Some("b13171".to_string()));
+        assert_eq!(parse_nightly_tag_text("   \n  "), None);
+        assert_eq!(parse_nightly_tag_text("../etc/passwd"), None);
+        assert_eq!(parse_nightly_tag_text("b12977?foo=1"), None);
+    }
+
+    #[test]
+    fn formats_installed_llama_version_label() {
+        assert_eq!(format_installed_llama_version("v1.1.1", Some("b12977")), "v1.1.1 (b12977)");
+        assert_eq!(format_installed_llama_version("b13171", Some("b13171")), "b13171");
+        assert_eq!(format_installed_llama_version("v1.1.1", None), "v1.1.1");
+    }
 
     #[test]
     fn detects_polystrata_hip_and_cuda_dirs() {

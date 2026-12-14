@@ -239,6 +239,27 @@
   color: #64748b;
 }
 
+[data-theme="light"] .engine-channel-trigger {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+[data-theme="light"] .engine-channel-trigger:hover:not(:disabled),
+[data-theme="light"] .engine-channel-trigger.open {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+
+[data-theme="light"] .engine-channel-option-desc {
+  color: #64748b;
+}
+
+[data-theme="light"] .engine-channel-option.selected .engine-channel-option-desc {
+  color: #9a550c;
+}
+
 [data-theme="light"] .engine-nonllama-hint-inline .engine-nonllama-inline-icon {
   color: #94a3b8;
 }
@@ -265,6 +286,22 @@
 
 [data-theme="light"] .engine-status-text {
   color: #475569;
+}
+
+[data-theme="light"] .engine-ver-local {
+  color: #64748b;
+}
+
+[data-theme="light"] .engine-ver-arrow {
+  color: #94a3b8;
+}
+
+[data-theme="light"] .engine-ver-target {
+  color: #0f172a;
+}
+
+[data-theme="light"] .engine-ver-size {
+  color: #94a3b8;
 }
 
 [data-theme="light"] .engine-header-hub-btn .engine-kbd {

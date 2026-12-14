@@ -426,6 +426,9 @@ pub(crate) struct AppConfig {
     /// 用户选定的 CUDA 版本偏好（如 "13"、"13.4"、"12" 等）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) llama_cuda_version: Option<String>,
+    /// llama.cpp 更新通道：nightly（默认，最新构建版 bXXXX）| stable（官方正式版 vX.Y.Z）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) llama_release_channel: Option<String>,
     /// 全局快捷键自定义配置
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shortcuts: Option<ShortcutsConfig>,
@@ -666,6 +669,7 @@ impl Default for AppConfig {
             minimize_to_tray_on_close: None,
             llama_backend: None,
             llama_cuda_version: None,
+            llama_release_channel: None,
             shortcuts: Some(ShortcutsConfig::default()),
             ninfer_converter_repo: None,
             ninfer_converter_dir: None,
@@ -1773,6 +1777,7 @@ mod tests {
             minimize_to_tray_on_close: None,
             llama_backend: None,
             llama_cuda_version: None,
+            llama_release_channel: None,
             shortcuts: None,
             ninfer_converter_repo: None,
             ninfer_converter_dir: None,

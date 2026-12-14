@@ -298,6 +298,7 @@ export function mergeImportedConfig(
         minimizeToTrayOnClose: incoming.minimizeToTrayOnClose ?? current.minimizeToTrayOnClose,
         llamaBackend: incoming.llamaBackend ?? current.llamaBackend,
         llamaCudaVersion: incoming.llamaCudaVersion ?? current.llamaCudaVersion,
+        llamaReleaseChannel: incoming.llamaReleaseChannel ?? current.llamaReleaseChannel,
         shortcuts: incoming.shortcuts
           ? { ...DEFAULT_SHORTCUTS, ...incoming.shortcuts }
           : current.shortcuts,
@@ -418,6 +419,9 @@ export function mergeImportedConfig(
     }
     if (incoming.llamaCudaVersion && !current.llamaCudaVersion) {
       mergedConfig.llamaCudaVersion = incoming.llamaCudaVersion;
+    }
+    if (incoming.llamaReleaseChannel && !current.llamaReleaseChannel) {
+      mergedConfig.llamaReleaseChannel = incoming.llamaReleaseChannel;
     }
     if (incoming.modelsDir && !current.modelsDir) {
       mergedConfig.modelsDir = incoming.modelsDir;

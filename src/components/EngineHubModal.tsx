@@ -25,6 +25,7 @@ import type {
   LlamaBackend,
   LlamaEngine,
   LlamaLogPayload,
+  LlamaReleaseChannel,
   OfficialManagedEngineType,
 } from "../types";
 import { useI18n } from "../i18n";
@@ -32,9 +33,11 @@ import {
   cn,
   formatBytes,
   formatEngineBackend,
+  formatLlamaReleaseTag,
   formatMB,
   detectEngineType,
   getEngineTypeDisplay,
+  isLlamaVersionUpToDate,
 } from "../utils";
 import {
   cancelLlamaCppUpdate,
@@ -63,6 +66,9 @@ import {
 
 interface EngineUpdateInfo {
   tag: string;
+  displayTag?: string;
+  buildTag?: string | null;
+  channel?: LlamaReleaseChannel;
   localVersion?: string;
   sizeBytes?: number;
   hasUpdate: boolean;
@@ -88,6 +94,8 @@ interface EngineHubModalProps {
   engines: LlamaEngine[];
   defaultLlamaBackend?: LlamaBackend;
   defaultLlamaCudaVersion?: string;
+  llamaReleaseChannel?: LlamaReleaseChannel;
+  onChangeLlamaReleaseChannel?: (channel: LlamaReleaseChannel) => void;
   onSelectActiveEngine: (engine: LlamaEngine) => void;
   onSaveEngine: (engine: LlamaEngine) => void;
   onDeleteEngine: (engineId: string) => void;
@@ -103,6 +111,8 @@ export default function EngineHubModal({
   engines,
   defaultLlamaBackend,
   defaultLlamaCudaVersion,
+  llamaReleaseChannel = "nightly",
+  onChangeLlamaReleaseChannel,
   onSelectActiveEngine,
   onSaveEngine,
   onDeleteEngine,
@@ -131,6 +141,12 @@ export default function EngineHubModal({
   // PolyStrata 后端与 HIP 架构选择（按选中引擎同步）
   const [polyBackend, setPolyBackend] = useState<"cuda" | "hip">("cuda");
   const [polyHipFamily, setPolyHipFamily] = useState<string>("rdna3");
+  const [localChannel, setLocalChannel] = useState<LlamaReleaseChannel>(llamaReleaseChannel);
+  const checkSeqRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    setLocalChannel(llamaReleaseChannel);
+  }, [llamaReleaseChannel]);
 
   // 详情编辑表单状态
   const [draftName, setDraftName] = useState("");
@@ -276,12 +292,14 @@ export default function EngineHubModal({
 
   const checkSingleEngine = async (
     eng: LlamaEngine,
-    opts?: { backend?: "cuda" | "hip"; hipFamily?: string; silent?: boolean },
+    opts?: { backend?: "cuda" | "hip"; hipFamily?: string; channel?: LlamaReleaseChannel; silent?: boolean },
   ): Promise<EngineUpdateInfo | null> => {
     const key = getEngineTypeDisplay(eng.engineType, eng.path).key;
     if (key !== "llamacpp" && key !== "basalt" && key !== "polystrata") {
       return null;
     }
+    const seq = (checkSeqRef.current[eng.id] || 0) + 1;
+    checkSeqRef.current[eng.id] = seq;
     if (!opts?.silent) {
       setCheckingId(eng.id);
       setUpdateError(null);
@@ -290,15 +308,21 @@ export default function EngineHubModal({
       if (key === "llamacpp") {
         const useBackend = (eng.backend || defaultLlamaBackend || "cuda").toLowerCase();
         const useCuda = eng.cudaVersion?.split(".")[0] || defaultLlamaCudaVersion || "12";
+        const useChannel = opts?.channel ?? localChannel;
         const [st, rel] = await Promise.all([
           getLlamaCppStatus(eng.path).catch(() => null),
-          checkLlamaCppUpdate(useBackend, useCuda),
+          checkLlamaCppUpdate(useBackend, useCuda, useChannel),
         ]);
+        if (checkSeqRef.current[eng.id] !== seq) return null;
         const local = st?.localVersion || eng.version || "";
         const sameBackend = st?.localBackend ? st.localBackend === useBackend : true;
-        const upToDate = !!local && sameBackend && rel.tag.toLowerCase().endsWith(local.toLowerCase());
+        const upToDate = sameBackend && isLlamaVersionUpToDate(local, rel);
+        const displayTag = formatLlamaReleaseTag(rel.tag, rel.buildTag);
         const info: EngineUpdateInfo = {
           tag: rel.tag,
+          displayTag,
+          buildTag: rel.buildTag,
+          channel: rel.channel,
           localVersion: local || undefined,
           sizeBytes: rel.matchAsset?.size,
           hasUpdate: !upToDate,
@@ -315,8 +339,10 @@ export default function EngineHubModal({
         backend: key === "polystrata" ? opts?.backend : "cuda",
         hipFamily: key === "polystrata" && opts?.backend === "hip" ? opts?.hipFamily : undefined,
       });
+      if (checkSeqRef.current[eng.id] !== seq) return null;
       const info: EngineUpdateInfo = {
         tag: rel.tag,
+        displayTag: rel.tag,
         localVersion: rel.localVersion || undefined,
         sizeBytes: rel.matchAsset?.size,
         hasUpdate: !rel.upToDate,
@@ -336,11 +362,12 @@ export default function EngineHubModal({
       }
       return info;
     } catch (err) {
+      if (checkSeqRef.current[eng.id] !== seq) return null;
       const msg = err instanceof Error ? err.message : String(err);
       if (!opts?.silent) setUpdateError(msg);
       return null;
     } finally {
-      if (!opts?.silent) setCheckingId(null);
+      if (!opts?.silent && checkSeqRef.current[eng.id] === seq) setCheckingId(null);
     }
   };
 
@@ -389,6 +416,7 @@ export default function EngineHubModal({
         const newPath = await downloadLlamaCpp({
           backend: useBackend,
           cudaVersion: useCuda,
+          channel: localChannel,
           tag: info?.tag,
           targetDir: selectedEngine.path,
           engineId: selectedEngine.id,
@@ -399,7 +427,7 @@ export default function EngineHubModal({
           path: newPath,
           backend: newStatus?.localBackend || useBackend,
           cudaVersion: newStatus?.cudaVersion || selectedEngine.cudaVersion,
-          version: newStatus?.localVersion || info?.tag || selectedEngine.version,
+          version: newStatus?.localVersion || info?.displayTag || info?.tag || selectedEngine.version,
           engineType: "llamacpp",
         };
         onSaveEngine(updatedEng);
@@ -776,8 +804,8 @@ export default function EngineHubModal({
                             {selectedUpdateInfo ? (
                               <>
                                 <span className="engine-hub-update-ver-text">
-                                  {t("llama.remoteVersionLabel")} {selectedUpdateInfo.tag}
-                                  {selectedUpdateInfo.sizeBytes ? ` (${formatMB(selectedUpdateInfo.sizeBytes)})` : ""}
+                                  {t("llama.remoteVersionLabel")} {selectedUpdateInfo.displayTag || selectedUpdateInfo.tag}
+                                  {selectedUpdateInfo.sizeBytes ? ` · ${formatMB(selectedUpdateInfo.sizeBytes)}` : ""}
                                 </span>
                                 {selectedUpdateInfo.upToDate && (
                                   <span className="engine-hub-inline-ok">
@@ -799,6 +827,30 @@ export default function EngineHubModal({
                           </div>
 
                           <div className="engine-hub-update-actions">
+                            {selectedDetKey === "llamacpp" && (
+                              <select
+                                className="engine-hub-mini-select"
+                                value={localChannel}
+                                disabled={isUpdatingCurrent}
+                                aria-label={t("llama.releaseChannelTitle")}
+                                title={t("llama.channelSwitchTitle")}
+                                onChange={(e) => {
+                                  const next: LlamaReleaseChannel = e.target.value === "stable" ? "stable" : "nightly";
+                                  setLocalChannel(next);
+                                  onChangeLlamaReleaseChannel?.(next);
+                                  setUpdateMap((prev) => {
+                                    const copy = { ...prev };
+                                    delete copy[selectedEngine.id];
+                                    return copy;
+                                  });
+                                  void checkSingleEngine(selectedEngine, { channel: next });
+                                }}
+                              >
+                                <option value="stable">{t("llama.channelStable")}</option>
+                                <option value="nightly">{t("llama.channelNightly")}</option>
+                              </select>
+                            )}
+
                             {selectedDetKey === "polystrata" && (
                               <div className="engine-hub-poly-selects">
                                 <select

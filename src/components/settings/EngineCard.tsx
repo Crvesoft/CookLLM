@@ -22,10 +22,19 @@ import type {
   LlamaBackend,
   LlamaEngine,
   LlamaLogPayload,
+  LlamaReleaseChannel,
   OfficialEngineRelease,
   OfficialManagedEngineType,
 } from "../../types";
-import { cn, formatBytes, formatEngineBackend, formatMB, getEngineTypeDisplay } from "../../utils";
+import {
+  cn,
+  formatBytes,
+  formatEngineBackend,
+  formatLlamaReleaseTag,
+  formatMB,
+  getEngineTypeDisplay,
+  isLlamaVersionUpToDate,
+} from "../../utils";
 import EngineEnvInitModal from "../EngineEnvInitModal";
 
 interface Props {
@@ -62,8 +71,13 @@ export default function EngineCard({
   const [checking, setChecking] = useState(false);
   const [backend, setBackend] = useState<LlamaBackend>(config.llamaBackend || "cuda");
   const [cudaVersion, setCudaVersion] = useState(config.llamaCudaVersion || "12");
+  const [releaseChannel, setReleaseChannel] = useState<LlamaReleaseChannel>(config.llamaReleaseChannel || "nightly");
+  const [channelMenuOpen, setChannelMenuOpen] = useState(false);
+  const channelMenuRef = useRef<HTMLDivElement>(null);
   const [cudaMenuOpen, setCudaMenuOpen] = useState(false);
   const cudaMenuRef = useRef<HTMLDivElement>(null);
+  const remoteCheckSeqRef = useRef(0);
+  const lastCheckedChannelRef = useRef<LlamaReleaseChannel>(config.llamaReleaseChannel || "nightly");
 
   // PolyStrata 后端与 AMD HIP 架构家族选择
   const [polyBackend, setPolyBackend] = useState<"cuda" | "hip">("cuda");
@@ -99,6 +113,15 @@ export default function EngineCard({
   }, [config.llamaBackend, config.llamaCudaVersion]);
 
   useEffect(() => {
+    const nextChannel: LlamaReleaseChannel = config.llamaReleaseChannel || "nightly";
+    setReleaseChannel(nextChannel);
+    if (isLlamaCppEngine && nextChannel !== lastCheckedChannelRef.current) {
+      void ensureRemote(undefined, undefined, true, nextChannel);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config.llamaReleaseChannel]);
+
+  useEffect(() => {
     if (!cudaMenuOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
       if (cudaMenuRef.current && !cudaMenuRef.current.contains(e.target as Node)) {
@@ -115,6 +138,24 @@ export default function EngineCard({
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [cudaMenuOpen]);
+
+  useEffect(() => {
+    if (!channelMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (channelMenuRef.current && !channelMenuRef.current.contains(e.target as Node)) {
+        setChannelMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setChannelMenuOpen(false);
+    };
+    window.addEventListener("mousedown", handleClickOutside);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handleClickOutside);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [channelMenuOpen]);
 
   useEffect(() => {
     if (!hipMenuOpen) return;
@@ -170,25 +211,33 @@ export default function EngineCard({
     overrideBackend?: LlamaBackend,
     overrideCuda?: string,
     silent = false,
+    overrideChannel?: LlamaReleaseChannel,
   ): Promise<LlamaCppRelease | null> => {
     const useBackend = overrideBackend ?? backend;
     const useCuda = overrideCuda ?? cudaVersion;
+    const useChannel = overrideChannel ?? releaseChannel;
+    const seq = ++remoteCheckSeqRef.current;
+    lastCheckedChannelRef.current = useChannel;
     setChecking(true);
     if (!silent) setEngineError(null);
     try {
-      const result = await checkLlamaCppUpdate(useBackend, useCuda);
+      const result = await checkLlamaCppUpdate(useBackend, useCuda, useChannel);
+      if (seq !== remoteCheckSeqRef.current) return null;
       const local = activeEngine?.version || engineStatus?.localVersion || "";
       const isSameBackend = engineStatus?.localBackend ? engineStatus.localBackend === useBackend : true;
-      const upToDate = !!local && isSameBackend && result.tag.toLowerCase().endsWith(local.toLowerCase());
+      const upToDate = isSameBackend && isLlamaVersionUpToDate(local, result);
       const next = { ...result, upToDate };
       setRemote(next);
       return next;
     } catch (error) {
+      if (seq !== remoteCheckSeqRef.current) return null;
       if (!silent) setEngineError(error instanceof Error ? error.message : String(error));
       setRemote(null);
       return null;
     } finally {
-      setChecking(false);
+      if (seq === remoteCheckSeqRef.current) {
+        setChecking(false);
+      }
     }
   };
 
@@ -329,11 +378,16 @@ export default function EngineCard({
     setProgress({ phase: "download", percent: 0, downloaded: 0, total: 0, speedBps: 0, message: "" });
     let cancelled = false;
     try {
-      const path = await downloadLlamaCpp({ backend: useBackend, cudaVersion, tag: remote?.tag });
+      const path = await downloadLlamaCpp({
+        backend: useBackend,
+        cudaVersion,
+        channel: releaseChannel,
+        tag: remote?.tag,
+      });
       const parentDir = path.replace(/[/\\][^/\\]+$/, "");
       const newStatus = await getLlamaCppStatus(parentDir).catch(() => null);
       const installedCuda = newStatus?.cudaVersion || (useBackend === "cuda" ? getCudaDisplayShort() : undefined);
-      const installedVer = newStatus?.localVersion || remote?.tag;
+      const installedVer = newStatus?.localVersion || (remote ? formatLlamaReleaseTag(remote.tag, remote.buildTag) : undefined);
 
       const nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
       if (config.activeEngineId && nextEngines.length > 0) {
@@ -362,6 +416,7 @@ export default function EngineCard({
           serverPath: path,
           llamaBackend: useBackend,
           llamaCudaVersion: cudaVersion,
+          llamaReleaseChannel: releaseChannel,
           engines: nextEngines,
         },
         "",
@@ -496,6 +551,9 @@ export default function EngineCard({
     : officialEngineKey !== null && officialRemote !== null && officialRemote.upToDate === true;
 
   const activeRemoteTag = isLlamaCppEngine ? remote?.tag : officialRemote?.tag;
+  const activeRemoteDisplayTag = isLlamaCppEngine
+    ? (remote ? formatLlamaReleaseTag(remote.tag, remote.buildTag) : undefined)
+    : officialRemote?.tag;
   const activeRemoteSize = isLlamaCppEngine
     ? remote?.matchAsset?.size
     : officialRemote?.matchAsset?.size;
@@ -517,7 +575,7 @@ export default function EngineCard({
     : t("llama.officialUpdateModalTitle", { engine: officialEngineKey === "basalt" ? "Basalt" : "PolyStrata" });
 
   const activeModalTagLabel = isLlamaCppEngine
-    ? `${backend.toUpperCase()}${backend === "cuda" && cudaVersion && cudaVersion !== "auto" ? ` · CUDA ${cudaVersion}` : ""}`
+    ? `${releaseChannel === "stable" ? t("llama.channelStable") : t("llama.channelNightly")} · ${backend.toUpperCase()}${backend === "cuda" && cudaVersion && cudaVersion !== "auto" ? ` · CUDA ${cudaVersion}` : ""}`
     : officialEngineKey === "polystrata"
       ? polyBackend === "hip"
         ? `HIP · ${polyHipFamily.toUpperCase()}`
@@ -781,17 +839,88 @@ export default function EngineCard({
             </div>
           </div>
 
-          {/* 行 2：版本状态 */}
+          {/* 行 2：版本状态（llama.cpp 在左侧内联紧凑通道下拉，严格保持两行） */}
           <div className="engine-card-row">
             <span className="engine-row-label">{t("llama.versionStatusTitle")}</span>
             <div className="engine-row-main">
+              {isLlamaCppEngine && (
+                <div className="engine-channel-dropdown-wrap" ref={channelMenuRef}>
+                  <button
+                    type="button"
+                    className={cn("engine-channel-trigger", channelMenuOpen && "open")}
+                    disabled={updating}
+                    aria-haspopup="listbox"
+                    aria-expanded={channelMenuOpen}
+                    title={t("llama.channelSwitchTitle")}
+                    onClick={() => setChannelMenuOpen((prev) => !prev)}
+                  >
+                    <span>
+                      {releaseChannel === "stable"
+                        ? t("llama.channelStable")
+                        : t("llama.channelNightly")}
+                    </span>
+                    <ChevronDown size={11} className={cn("cuda-chevron", channelMenuOpen && "open")} />
+                  </button>
+
+                  {channelMenuOpen && (
+                    <div
+                      className="cuda-version-dropdown-menu engine-channel-menu"
+                      role="listbox"
+                      aria-label={t("llama.releaseChannelTitle")}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="cuda-dropdown-list">
+                        {(["stable", "nightly"] as const).map((opt) => {
+                          const isSelected = releaseChannel === opt;
+                          return (
+                            <button
+                              key={opt}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              className={cn("cuda-dropdown-item engine-channel-option", isSelected && "selected")}
+                              onClick={() => {
+                                setChannelMenuOpen(false);
+                                if (releaseChannel === opt) return;
+                                setReleaseChannel(opt);
+                                setRemote(null);
+                                void onPersist({ ...config, llamaReleaseChannel: opt }, "");
+                                void ensureRemote(backend, cudaVersion, false, opt);
+                              }}
+                            >
+                              <span className="engine-channel-option-copy">
+                                <span className="opt-label">
+                                  {opt === "stable" ? t("llama.channelStable") : t("llama.channelNightly")}
+                                </span>
+                                <span className="engine-channel-option-desc">
+                                  {opt === "stable" ? t("llama.channelStableHint") : t("llama.channelNightlyHint")}
+                                </span>
+                              </span>
+                              {isSelected && <Check size={13} className="opt-check" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
               {isLlamaCppEngine || officialEngineKey ? (
-                <span className="engine-status-text engine-status-single-line">
+                <div
+                  className="engine-status-text engine-status-single-line"
+                  title={
+                    activeRemoteTag
+                      ? `${t("llama.localVersionLabel")} ${displayLocalVersion || t("llama.localVersionNone")} → ${t("llama.remoteVersionLabel")} ${activeRemoteDisplayTag || activeRemoteTag}${activeRemoteSize && activeRemoteSize > 0 ? ` (${formatMB(activeRemoteSize)})` : ""}`
+                      : undefined
+                  }
+                >
                   {isUpToDate && activeRemoteTag ? (
                     <>
-                      <span>
-                        {displayLocalVersion || activeRemoteTag}
-                        {activeRemoteSize && activeRemoteSize > 0 ? ` (${formatMB(activeRemoteSize)})` : ""}
+                      <span className="engine-ver-summary">
+                        <span className="engine-ver-target">{displayLocalVersion || activeRemoteDisplayTag || activeRemoteTag}</span>
+                        {activeRemoteSize && activeRemoteSize > 0 && (
+                          <span className="engine-ver-size"> · {formatMB(activeRemoteSize)}</span>
+                        )}
                       </span>
                       <span className="engine-ver-status-pill latest inline">
                         <Check size={10} />
@@ -800,24 +929,25 @@ export default function EngineCard({
                     </>
                   ) : activeRemoteTag ? (
                     <>
-                      <span>
-                        {t("llama.localVersionLabel")} {displayLocalVersion || t("llama.localVersionNone")}
-                        {"  →  "}
-                        {t("llama.remoteVersionLabel")} {activeRemoteTag}
-                        {activeRemoteSize && activeRemoteSize > 0 ? ` (${formatMB(activeRemoteSize)})` : ""}
+                      <span className="engine-ver-summary">
+                        <span className="engine-ver-local">{displayLocalVersion || t("llama.localVersionNone")}</span>
+                        <span className="engine-ver-arrow">→</span>
+                        <span className="engine-ver-target">{activeRemoteDisplayTag || activeRemoteTag}</span>
+                        {activeRemoteSize && activeRemoteSize > 0 && (
+                          <span className="engine-ver-size"> · {formatMB(activeRemoteSize)}</span>
+                        )}
                       </span>
                       <span className="engine-ver-status-pill updatable inline">
                         <span>{t("llama.updateAvailableBadge")}</span>
                       </span>
                     </>
                   ) : (
-                    <span>
-                      {t("llama.localVersionLabel")} {displayLocalVersion || t("llama.localVersionNone")}
-                      {"  ·  "}
-                      {t("llama.remoteVersionLabel")} {checking ? t("llama.checking") : "--"}
+                    <span className="engine-ver-summary">
+                      <span className="engine-ver-local">{displayLocalVersion || t("llama.localVersionNone")}</span>
+                      <span className="engine-ver-size"> · {checking ? t("llama.checking") : "--"}</span>
                     </span>
                   )}
-                </span>
+                </div>
               ) : (
                 <span className="engine-status-text">
                   {t("llama.localVersionLabel")} {displayLocalVersion || t("llama.localVersionNone")}
@@ -880,7 +1010,7 @@ export default function EngineCard({
               <div className="update-modal-title">
                 <Cpu size={17} className="update-modal-icon" />
                 <h2>{activeModalTitle}</h2>
-                {activeRemoteTag && <span className="update-modal-tag">{activeRemoteTag}</span>}
+                {activeRemoteTag && <span className="update-modal-tag">{activeRemoteDisplayTag || activeRemoteTag}</span>}
               </div>
               {updating && progress.phase !== "done" && (
                 <button className="ghost-icon" onClick={() => void cancelUpdate()} title={t("llama.cancelUpdate")}>
@@ -897,7 +1027,7 @@ export default function EngineCard({
                   </div>
                   <div className="download-done-info">
                     <h3>{t("llama.updateDoneTitle", { engine: isLlamaCppEngine ? "llama.cpp" : officialEngineKey === "basalt" ? "Basalt" : "PolyStrata" })}</h3>
-                    <p>{activeRemoteTag ? `${activeRemoteTag} · ` : ""}{t("llama.updateDoneDesc")}</p>
+                    <p>{activeRemoteDisplayTag ? `${activeRemoteDisplayTag} · ` : ""}{t("llama.updateDoneDesc")}</p>
                   </div>
                 </div>
               ) : (

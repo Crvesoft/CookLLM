@@ -114,9 +114,11 @@ export function useOfficialEngineInstall({
           const hw = await detectHardware().catch(() => null);
           const useBackend = latestBefore.llamaBackend || hw?.recommendedBackend || "cuda";
           const useCuda = latestBefore.llamaCudaVersion || "12";
+          const useChannel = latestBefore.llamaReleaseChannel || "nightly";
           const exePath = await downloadLlamaCpp({
             backend: useBackend,
             cudaVersion: useCuda,
+            channel: useChannel,
             targetDir: pickedDir,
           });
           const status = await getLlamaCppStatus(exePath).catch(() => null);
