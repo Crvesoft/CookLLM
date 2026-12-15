@@ -209,6 +209,10 @@ export interface Profile {
   polyKvOffload?: "off" | "resident" | "basinkv";
   /** 原版 PolyStrata 专属：显存常驻 KV Token 数（resident 对应 --kv-resident；basinkv 对应 --basinkv-resident） */
   polyKvResident?: number;
+  /** 原版 PolyStrata v0.2.20-poly.12+ 专属：精选草稿词表预设或文件路径（--draft-vocab-file：auto / cjk / en / latin / fr / cyrillic / arabic / 自定义路径） */
+  polyDraftVocab?: string;
+  /** 原版 PolyStrata v0.2.20-poly.12+ 专属：4-bit Q4_0 草稿 LM Head（--draft-head-q4，CUDA/HIP，省 31%~47% 草稿头显存） */
+  polyDraftHeadQ4?: boolean;
   /** Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | dmtp | off 关闭） */
   basaltDrafter?: "auto" | "dflash2" | "mtp" | "dmtp" | "off";
   /** Basalt 专属：投机验证窗口大小（--spec N；缺省跟随模型默认） */

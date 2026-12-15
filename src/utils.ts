@@ -339,9 +339,9 @@ export function parseInferenceLogFragments(line: string): LogTimingFragment[] {
       }
 
       // 草稿接受率（done 行实时给出 176/287 (61.3%)）；后端名随 --spec 变化
-      // （mtp / dflash / dflash2，与 ngram 混合时是 mixed speculation），放在数据片段之后，
+      // （mtp / dmtp / dflash / dflash2，与 ngram 混合时是 mixed speculation），放在数据片段之后，
       // 让 tracker 能优先归属到本轮正在跟踪的数据行
-      const specMatch = line.match(/\b(mtp|dflash2?|mixed speculation)\s+accepted\s+(\d+)\s*\/\s*(\d+)\s*\(([0-9.]+)\s*%\)/i);
+      const specMatch = line.match(/\b(d?mtp|dflash2?|mixed speculation)\s+accepted\s+(\d+)\s*\/\s*(\d+)\s*\(([0-9.]+)\s*%\)/i);
       if (specMatch) {
         fragments.push({
           type: "mtp",
@@ -443,7 +443,7 @@ export function parseInferenceLogFragments(line: string): LogTimingFragment[] {
         if (offered > 0) {
           fragments.push({
             type: "mtp",
-            specBackend: "mtp",
+            // [strata] 汇总行不携带具体草稿后端名（MTP / DFlash 2 / DMTP），不写死 specBackend，交由分析页按当前运行预设展示
             mtpAcceptedTokens: accepted,
             mtpDraftTokens: offered,
             mtpAcceptRatio: Number(((accepted / offered) * 100).toFixed(1)),

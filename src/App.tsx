@@ -447,10 +447,12 @@ export default function App() {
     if (status.engineType === "ninfer" || status.engineType === "ninfer_kvmem") return activeProfile.ninferSpecType ?? "mtp";
     if (status.engineType === "basalt") {
       if (activeProfile.basaltDrafter === "mtp") return "mtp";
+      if (activeProfile.basaltDrafter === "dmtp") return "dmtp";
       return "dflash2";
     }
     if (status.engineType === "polystrata" || status.engineType === "polystrata_kvmem") {
       if (activeProfile.specType === "dmtp") return "dmtp";
+      if (activeProfile.specType === "dflash") return "dflash2";
       return activeProfile.specType === "draft" ? "draft" : "mtp";
     }
     if (activeProfile.ninferSpecType) return activeProfile.ninferSpecType;

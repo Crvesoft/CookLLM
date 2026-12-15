@@ -294,6 +294,12 @@ pub(crate) struct Profile {
     /// 原版 PolyStrata 专属：显存常驻 KV Token 数（resident 模式对应 --kv-resident；basinkv 模式对应 --basinkv-resident）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) poly_kv_resident: Option<u32>,
+    /// 原版 PolyStrata v0.2.20-poly.12+ 专属：精选草稿词表预设或文件路径（--draft-vocab-file：auto / cjk / en / latin / fr / cyrillic / arabic / 自定义路径）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poly_draft_vocab: Option<String>,
+    /// 原版 PolyStrata v0.2.20-poly.12+ 专属：4-bit Q4_0 草稿 LM Head（--draft-head-q4，CUDA/HIP，省 31%~47% 草稿头显存）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) poly_draft_head_q4: Option<bool>,
     /// Basalt 专属：草稿器选择（auto 自动 | dflash2 | mtp | dmtp | off 关闭）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_drafter: Option<String>,
@@ -667,6 +673,8 @@ impl Default for AppConfig {
                 poly_defer_rank: None,
                 poly_kv_offload: None,
                 poly_kv_resident: None,
+                poly_draft_vocab: None,
+                poly_draft_head_q4: None,
                 basalt_drafter: None,
                 basalt_spec: None,
                 basalt_vision: None,

@@ -403,13 +403,12 @@ fn collect_polystrata_lib_dirs(terminal_dir: &std::path::Path, worker_dir: &std:
     dirs
 }
 
-/// 探测引擎可执行文件是否支持指定 CLI 参数（仅在启用外置 PLE 时调用一次，避免旧版引擎因不识别参数崩溃报错）
-fn binary_supports_cli_flag(
+/// 运行引擎 `--help` 并返回原始输出（仅当输出含 `--model` 或 `usage` 时视为有效帮助文本，避免缺 DLL 等环境异常误判）
+fn read_binary_help_output(
     exe_path: &std::path::Path,
     work_dir: Option<&std::path::Path>,
     extra_lib_dirs: &[String],
-    flag: &str,
-) -> bool {
+) -> Option<String> {
     let mut probe = Command::new(exe_path);
     probe.arg("--help");
     if let Some(dir) = work_dir {
@@ -493,20 +492,176 @@ fn binary_supports_cli_flag(
     #[cfg(windows)]
     let _error_mode_guard = ThreadErrorModeGuard::suppress_dialogs();
 
-    let Ok(out) = probe.output() else {
-        return true;
-    };
+    let out = probe.output().ok()?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.stderr.is_empty() {
         text.push('\n');
         text.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    // 仅当 --help 确实输出了标准参数帮助（含 --model 或 usage）时才做精确判定，避免缺 DLL 等环境异常误杀
     let lower = text.to_ascii_lowercase();
     if !lower.contains("--model") && !lower.contains("usage") {
-        return true;
+        return None;
     }
-    text.contains(flag)
+    Some(text)
+}
+
+/// 探测引擎可执行文件是否支持指定 CLI 参数（避免旧版引擎因不识别参数崩溃报错）
+fn binary_supports_cli_flag(
+    exe_path: &std::path::Path,
+    work_dir: Option<&std::path::Path>,
+    extra_lib_dirs: &[String],
+    flag: &str,
+) -> bool {
+    match read_binary_help_output(exe_path, work_dir, extra_lib_dirs) {
+        Some(text) => text.contains(flag),
+        None => true,
+    }
+}
+
+/// 解析原版 PolyStrata 精选草稿词表（`--draft-vocab-file`）：支持内置语种预设（cjk/en/latin/fr/cyrillic/arabic）或自定义文件路径。
+fn resolve_polystrata_draft_vocab_file(
+    terminal_dir: &std::path::Path,
+    spec: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auto" | "off" | "none") {
+        return Ok(None);
+    }
+    let preset_file = match lower.as_str() {
+        "cjk" => Some("draft_vocab.bin"),
+        "en" => Some("draft_vocab_en.bin"),
+        "latin" => Some("draft_vocab_latin.bin"),
+        "fr" => Some("draft_vocab_fr.bin"),
+        "cyrillic" => Some("draft_vocab_cyrillic.bin"),
+        "arabic" => Some("draft_vocab_arabic.bin"),
+        _ => None,
+    };
+    if let Some(fname) = preset_file {
+        let candidate = terminal_dir.join("data").join(fname);
+        if candidate.is_file() {
+            return Ok(Some(candidate.to_string_lossy().to_string()));
+        }
+        return Ok(None);
+    }
+    let custom_path = std::path::Path::new(raw);
+    if !custom_path.is_file() {
+        return Err(format!("草稿词表文件（--draft-vocab-file）不存在：{raw}"));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+/// 检查目录是否为有效的 DMTP 权重目录（包含 config.json 且含至少一个 .safetensors 文件）
+fn is_valid_dmtp_dir(dir: &std::path::Path) -> bool {
+    if !dir.is_dir() || !dir.join("config.json").is_file() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("safetensors"))
+            .unwrap_or(false)
+    })
+}
+
+/// 在模型同级/上级目录及 PolyStrata `terminal/models` 目录中自动发现 DMTP 权重目录（用于 `dmtpDir` 为空或 `auto` 时）
+fn find_polystrata_dmtp_dir(model_path: &str, terminal_dir: &std::path::Path) -> Option<String> {
+    let mut search_roots: Vec<std::path::PathBuf> = Vec::new();
+    let model_p = std::path::Path::new(model_path);
+    if let Some(parent) = model_p.parent() {
+        search_roots.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            search_roots.push(grand.to_path_buf());
+        }
+    }
+    search_roots.push(terminal_dir.join("models"));
+    for root in search_roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut candidates: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_ascii_lowercase().contains("dmtp"))
+                        .unwrap_or(false)
+                    && is_valid_dmtp_dir(p)
+            })
+            .collect();
+        candidates.sort();
+        if let Some(found) = candidates.into_iter().next() {
+            return Some(found.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// 构建原版 PolyStrata `strata-config.json` 的 `vision` 配置块及是否需要开启顶层 `vram_elastic`。
+/// 兼容 `v0.2.20-poly.13+` 按需弹性 GPU 视觉（`elastic` + `elastic_idle_s` + `vram_elastic`）以及旧版 `server.py`。
+#[allow(clippy::too_many_arguments)]
+fn build_polystrata_vision_config(
+    vision_worker: &str,
+    mmproj: &str,
+    model_path: &str,
+    vision_residency: Option<&str>,
+    no_mmproj_offload: bool,
+    vision_cpu: Option<bool>,
+    vision_max_merged: Option<u32>,
+    vision_idle_seconds: Option<u32>,
+    is_hip: bool,
+    supports_elastic_vision: bool,
+    parallel: u32,
+) -> (serde_json::Value, bool) {
+    let explicit_res = vision_residency
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let is_cpu = no_mmproj_offload
+        || vision_cpu.unwrap_or(false)
+        || explicit_res.as_deref() == Some("cpu");
+
+    let mut vis = serde_json::json!({
+        "exe": vision_worker,
+        "mmproj": mmproj,
+        "model": model_path,
+        "gpu": !is_cpu,
+    });
+    if let Some(max_tok) = vision_max_merged.filter(|&v| v > 0) {
+        vis["max_tokens"] = serde_json::json!(max_tok.min(16384));
+    }
+
+    if is_cpu || !supports_elastic_vision {
+        return (vis, false);
+    }
+
+    // 未显式指定时默认按需弹性（对齐 PolyStrata v0.2.20-poly.13+ CUDA 默认行为；HIP 下默认常驻）
+    let want_elastic = match explicit_res.as_deref() {
+        Some("resident") => false,
+        Some("overlay") => !is_hip,
+        _ => !is_hip,
+    };
+
+    if want_elastic {
+        vis["elastic"] = serde_json::json!(true);
+        if let Some(idle_s) = vision_idle_seconds.filter(|&v| v > 0) {
+            vis["elastic_idle_s"] = serde_json::json!(idle_s.min(3600));
+        }
+        let enable_vram_elastic = parallel <= 1;
+        (vis, enable_vram_elastic)
+    } else {
+        // 显式写入 elastic: false，防止新版 server.py 的 VISION_ON_DEMAND_BY_DEFAULT 覆盖用户的「常驻显存」选择
+        vis["elastic"] = serde_json::json!(false);
+        (vis, false)
+    }
 }
 
 /// 校验路径是否为纯 ASCII（KVMem PolyStrata 官方明确要求运行包与模型路径不含中文字符）
@@ -711,8 +866,23 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             "none"
         }
     });
-    let required_draft_path = if engine_type == "polystrata" || engine_type == "polystrata_kvmem" {
-        // PolyStrata / KVMem PolyStrata：仅在「外置草稿（draft）」模式下要求草稿 GGUF；内置 MTP（mtp）无需外置草稿
+    let required_draft_path = if engine_type == "polystrata" {
+        // 原版 PolyStrata：draft（--draft-model）与 dflash（--dflash2）都需要指定草稿文件或目录；内置 MTP 与 DMTP 不走 mtp_draft_path
+        if resolved_spec_mode == "draft" {
+            let draft = mtp_draft_path.ok_or_else(|| {
+                "已启用外置草稿模型（--draft-model），但未指定草稿模型路径".to_string()
+            })?;
+            Some(draft)
+        } else if resolved_spec_mode == "dflash" {
+            let draft = mtp_draft_path.ok_or_else(|| {
+                "已启用 DFlash 2 投机解码（--dflash2），但未指定 DFlash2 权重目录或文件路径".to_string()
+            })?;
+            Some(draft)
+        } else {
+            None
+        }
+    } else if engine_type == "polystrata_kvmem" {
+        // KVMem PolyStrata：仅在「外置草稿（draft）」模式下要求草稿 GGUF；内置 MTP / DMTP 无需 mtp_draft_path
         if resolved_spec_mode == "draft" {
             let draft = mtp_draft_path.ok_or_else(|| {
                 "已启用外置草稿模型（--draft-model），但未指定草稿模型 GGUF 路径".to_string()
@@ -1837,6 +2007,18 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
 
         // 2. 组装 worker_args（传递给 strata-poly.exe），提前收集动态库目录供 CLI 探测与 config.json 共用
         let lib_dirs = collect_polystrata_lib_dirs(&terminal_dir, worker_dir);
+        let is_hip = worker_dir.join("rocm").join("bin").join("amdhip64_7.dll").is_file()
+            || worker_dir.join("amdhip64_7.dll").is_file();
+        // 延迟单次执行 `strata-poly --help` 探测新特性支持，避免旧版引擎因不识别参数启动崩溃
+        let mut cached_poly_help: Option<Option<String>> = None;
+        let mut poly_supports = |flag: &str| -> bool {
+            let help_ref = cached_poly_help
+                .get_or_insert_with(|| read_binary_help_output(worker_path, Some(worker_dir), &lib_dirs));
+            match help_ref {
+                Some(text) => text.contains(flag),
+                None => true,
+            }
+        };
         let is_basinkv = profile.poly_kv_offload.as_deref().map(str::trim) == Some("basinkv")
             || has_extra_arg("--basinkv")
             || has_extra_arg("--kv-sparse");
@@ -1848,7 +2030,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         ];
         if let Some(ple) = ple_path {
             if !has_extra_arg("--ple-gguf") && !has_extra_arg("--shard") {
-                if !binary_supports_cli_flag(worker_path, Some(worker_dir), &lib_dirs, "--ple-gguf") {
+                if !poly_supports("--ple-gguf") {
                     return Err(
                         "当前 PolyStrata 引擎版本暂不支持外置 PLE 参数（--ple-gguf）。请升级支持该参数的引擎版本，或在「关联分卷」中切换为「硬链接补全分卷」模式。"
                             .into(),
@@ -1871,11 +2053,26 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 "f16" | "fp16" => "fp16",
                 "q8_0" => "q8_0",
                 "q4_0" => "q4_0",
+                "nvfp4" | "fp4" => "nvfp4",
                 "fp8" => "fp8",
                 "int8" => "int8",
                 "int8k" => "int8k",
                 _ => "q8_0",
             };
+            if kv_val == "nvfp4" {
+                if is_hip {
+                    return Err(
+                        "原版 PolyStrata 的 --kv nvfp4 目前仅支持 NVIDIA CUDA，AMD HIP 显卡请改用 q8_0 / q4_0 / int8 / fp16。"
+                            .into(),
+                    );
+                }
+                if !poly_supports("nvfp4") {
+                    return Err(
+                        "当前 PolyStrata 引擎版本暂不支持 --kv nvfp4（需 v0.2.20-poly.12 及以上）。请在引擎管理中升级 PolyStrata，或将 KV 缓存格式改回 q8_0。"
+                            .into(),
+                    );
+                }
+            }
             worker_args.push("--kv".into());
             worker_args.push(kv_val.into());
         }
@@ -1964,9 +2161,11 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 _ => {}
             }
         }
-        // 投机采样：none 关闭（--no-draft）；mtp 内置 MTP；draft 外置草稿/DFlash2（--draft-model）
-        // 启用时支持 --window（推测窗口，默认 8）与 --lookup（N-gram 重复匹配，默认 3，0 关闭）
-        if resolved_spec_mode == "mtp" || resolved_spec_mode == "draft" {
+        // 投机采样：none 关闭（--no-draft）；mtp 内置 MTP；dflash 原生 DFlash2（--dflash2）；
+        // dmtp 级联 DMTP（--dmtp + 可选权重格式/窗口上限）；draft 外置草稿（--draft-model）
+        // 启用时支持 --window（默认 8）与 --lookup（N-gram 匹配，默认 3，0 关闭）
+        let poly_spec_active = matches!(resolved_spec_mode, "mtp" | "dflash" | "dmtp" | "draft");
+        if poly_spec_active {
             if let Some(win) = profile.draft_tokens {
                 if win >= 1 && !has_extra_arg("--window") {
                     worker_args.push("--window".into());
@@ -1979,13 +2178,111 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                     worker_args.push(lookup.min(32).to_string());
                 }
             }
-            if resolved_spec_mode == "draft" {
-                if let Some(draft) = mtp_draft_path {
-                    if !has_extra_arg("--draft-model") && !has_extra_arg("--dflash2") {
-                        worker_args.push("--draft-model".into());
-                        worker_args.push(draft.to_string());
+            match resolved_spec_mode {
+                "dflash" => {
+                    if let Some(draft) = mtp_draft_path {
+                        if !has_extra_arg("--dflash2") && !has_extra_arg("--draft-model") {
+                            let flag = if poly_supports("--dflash2") { "--dflash2" } else { "--draft-model" };
+                            worker_args.push(flag.into());
+                            worker_args.push(draft.to_string());
+                        }
                     }
                 }
+                "dmtp" => {
+                    if !has_extra_arg("--dmtp") {
+                        if !poly_supports("--dmtp") {
+                            return Err(
+                                "当前 PolyStrata 引擎版本暂不支持原生 DMTP（--dmtp，需 v0.2.20-poly.13 及以上）。请在引擎管理中升级 PolyStrata，或切换回内置 MTP / DFlash 2。"
+                                    .into(),
+                            );
+                        }
+                        let raw_dmtp = profile.dmtp_dir.as_deref().map(str::trim).unwrap_or("");
+                        let resolved_dmtp = if raw_dmtp.is_empty() || raw_dmtp.eq_ignore_ascii_case("auto") {
+                            find_polystrata_dmtp_dir(&model_path, &terminal_dir).ok_or_else(|| {
+                                "已启用原生 DMTP 投机解码（--dmtp），未在模型同级目录自动找到 DMTP 权重目录，请手动选择包含 config.json 与 model.safetensors 的 DMTP 目录。"
+                                    .to_string()
+                            })?
+                        } else {
+                            let dp = std::path::Path::new(raw_dmtp);
+                            if !dp.is_dir() {
+                                return Err(format!("DMTP 权重目录不存在：{raw_dmtp}"));
+                            }
+                            raw_dmtp.to_string()
+                        };
+                        worker_args.push("--dmtp".into());
+                        worker_args.push(resolved_dmtp);
+                    }
+                    if !has_extra_arg("--dmtp-weights") {
+                        if let Some(w) = profile
+                            .dmtp_weights
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| matches!(*s, "nvfp4" | "q8" | "bf16"))
+                        {
+                            if poly_supports("--dmtp-weights") {
+                                worker_args.push("--dmtp-weights".into());
+                                worker_args.push(w.into());
+                            }
+                        }
+                    }
+                    if !has_extra_arg("--dmtp-full-window") {
+                        if let Some(fw) = profile
+                            .dmtp_full_window
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                        {
+                            if poly_supports("--dmtp-full-window") {
+                                worker_args.push("--dmtp-full-window".into());
+                                worker_args.push(fw.into());
+                            }
+                        }
+                    }
+                }
+                "draft" => {
+                    if let Some(draft) = mtp_draft_path {
+                        if !has_extra_arg("--draft-model") && !has_extra_arg("--dflash2") {
+                            worker_args.push("--draft-model".into());
+                            worker_args.push(draft.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            // Qwen4 106K 中英草稿词表（--draft-vocab-file）与 4-bit 草稿头（--draft-head-q4）：适用于 MTP 与 DFlash2
+            if matches!(resolved_spec_mode, "mtp" | "dflash") {
+                if !has_extra_arg("--draft-vocab-file") && !has_extra_arg("--draft-vocab") {
+                    if let Some(vocab_path) = resolve_polystrata_draft_vocab_file(
+                        &terminal_dir,
+                        profile.poly_draft_vocab.as_deref(),
+                    )? {
+                        if poly_supports("--draft-vocab-file") {
+                            worker_args.push("--draft-vocab-file".into());
+                            worker_args.push(vocab_path);
+                        }
+                    }
+                }
+                if profile.poly_draft_head_q4 == Some(true)
+                    && profile.draft_screen != Some(true)
+                    && !has_extra_arg("--draft-head-q4")
+                    && !has_extra_arg("--draft-screen")
+                    && poly_supports("--draft-head-q4")
+                {
+                    worker_args.push("--draft-head-q4".into());
+                }
+            }
+            if profile.draft_screen == Some(true)
+                && !has_extra_arg("--draft-screen")
+                && poly_supports("--draft-screen")
+            {
+                worker_args.push("--draft-screen".into());
+            }
+            if profile.leviathan == Some(true)
+                && !has_extra_arg("--leviathan")
+                && poly_supports("--leviathan")
+            {
+                worker_args.push("--leviathan".into());
             }
         } else if !has_extra_arg("--no-draft") {
             worker_args.push("--no-draft".into());
@@ -1995,8 +2292,6 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         }
 
         // 3. 写入临时 strata-config.json
-        let is_hip = worker_dir.join("rocm").join("bin").join("amdhip64_7.dll").is_file()
-            || worker_dir.join("amdhip64_7.dll").is_file();
         let gpu_index = profile.device_index.unwrap_or(0);
 
         let configs_dir = app_dir.join("polystrata_configs");
@@ -2074,7 +2369,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         if let Some(mmproj) = mmproj_path {
             let vision_cpu = profile.no_mmproj_offload
                 || profile.vision_cpu.unwrap_or(false)
-                || profile.vision_residency.as_deref().map(|s| s.trim() == "cpu").unwrap_or(false);
+                || profile.vision_residency.as_deref().map(|s| s.trim().eq_ignore_ascii_case("cpu")).unwrap_or(false);
             let vision_worker = if is_hip && !vision_cpu {
                 let hip_vis = worker_dir.join("strata-vision-hip.exe");
                 if hip_vis.is_file() { hip_vis } else { worker_dir.join("strata-vision.exe") }
@@ -2087,12 +2382,26 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                     vision_worker.display()
                 ));
             }
-            cfg_json["vision"] = serde_json::json!({
-                "exe": vision_worker.to_string_lossy().to_string(),
-                "mmproj": mmproj,
-                "model": model_path,
-                "gpu": !vision_cpu,
-            });
+            let serve_py_text = std::fs::read_to_string(&serve_py).unwrap_or_default();
+            let supports_elastic_vision =
+                serve_py_text.contains("elastic_idle_s") || serve_py_text.contains("vram_elastic");
+            let (vision_json, enable_vram_elastic) = build_polystrata_vision_config(
+                &vision_worker.to_string_lossy(),
+                mmproj,
+                &model_path,
+                profile.vision_residency.as_deref(),
+                profile.no_mmproj_offload,
+                profile.vision_cpu,
+                profile.vision_max_merged,
+                profile.vision_idle_seconds,
+                is_hip,
+                supports_elastic_vision,
+                profile.parallel,
+            );
+            cfg_json["vision"] = vision_json;
+            if enable_vram_elastic {
+                cfg_json["vram_elastic"] = serde_json::json!(true);
+            }
         }
 
         let serialized = serde_json::to_string_pretty(&cfg_json)
@@ -2719,7 +3028,9 @@ fn resolve_kvmem_poly_elastic_headroom(supports_dmtp: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_polystrata_lib_dirs, resolve_kvmem_poly_drafts, resolve_kvmem_poly_elastic_headroom,
+        build_polystrata_vision_config, collect_polystrata_lib_dirs, find_polystrata_dmtp_dir,
+        resolve_kvmem_poly_drafts, resolve_kvmem_poly_elastic_headroom,
+        resolve_polystrata_draft_vocab_file,
     };
     use std::fs;
 
@@ -2831,5 +3142,140 @@ mod tests {
         assert_eq!(dirs, vec![venv_cuda.to_string_lossy().to_string()]);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn polystrata_draft_vocab_preset_and_custom_resolution() {
+        let base = std::env::temp_dir().join(format!(
+            "cookllm_poly_vocab_{}_{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cjk_file = data_dir.join("draft_vocab.bin");
+        let custom_file = base.join("custom.bin");
+        fs::write(&cjk_file, b"\x01\x00\x00\x00").unwrap();
+        fs::write(&custom_file, b"\x02\x00\x00\x00").unwrap();
+
+        assert_eq!(resolve_polystrata_draft_vocab_file(&base, None).unwrap(), None);
+        assert_eq!(resolve_polystrata_draft_vocab_file(&base, Some("auto")).unwrap(), None);
+        assert_eq!(
+            resolve_polystrata_draft_vocab_file(&base, Some("cjk")).unwrap(),
+            Some(cjk_file.to_string_lossy().to_string())
+        );
+        // 未附带对应语种文件时优雅返回 None，不阻断启动
+        assert_eq!(resolve_polystrata_draft_vocab_file(&base, Some("fr")).unwrap(), None);
+        // 自定义存在文件返回原路径，缺失时返回明确错误
+        assert_eq!(
+            resolve_polystrata_draft_vocab_file(&base, Some(&custom_file.to_string_lossy())).unwrap(),
+            Some(custom_file.to_string_lossy().to_string())
+        );
+        assert!(resolve_polystrata_draft_vocab_file(&base, Some(&base.join("missing.bin").to_string_lossy())).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn polystrata_dmtp_auto_discovery_finds_sibling_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "cookllm_poly_dmtp_{}_{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let model_dir = base.join("models").join("qwen4");
+        let dmtp_dir = model_dir.join("Qwen4-35B-A3B-DMTP");
+        let term_dir = base.join("terminal");
+        fs::create_dir_all(&dmtp_dir).unwrap();
+        fs::create_dir_all(&term_dir).unwrap();
+        let model_file = model_dir.join("qwen4.gguf");
+        fs::write(&model_file, b"GGUF").unwrap();
+        fs::write(dmtp_dir.join("config.json"), b"{}").unwrap();
+        fs::write(dmtp_dir.join("model.safetensors"), b"sf").unwrap();
+
+        let found = find_polystrata_dmtp_dir(&model_file.to_string_lossy(), &term_dir);
+        assert_eq!(found, Some(dmtp_dir.to_string_lossy().to_string()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn polystrata_elastic_vision_config_modes() {
+        // 1. CUDA + 新版 server.py + overlay（或默认 None）-> elastic=true + vram_elastic=true + elastic_idle_s
+        let (vis, vram_elastic) = build_polystrata_vision_config(
+            "strata-vision.exe",
+            "mmproj.gguf",
+            "model.gguf",
+            Some("overlay"),
+            false,
+            None,
+            Some(1024),
+            Some(180),
+            false,
+            true,
+            1,
+        );
+        assert_eq!(vis["gpu"], serde_json::json!(true));
+        assert_eq!(vis["elastic"], serde_json::json!(true));
+        assert_eq!(vis["elastic_idle_s"], serde_json::json!(180));
+        assert_eq!(vis["max_tokens"], serde_json::json!(1024));
+        assert!(vram_elastic);
+
+        // 2. 显式选择常驻显存 -> elastic=false 防止被新版 server.py 默认弹性覆盖
+        let (vis_res, vram_res) = build_polystrata_vision_config(
+            "strata-vision.exe",
+            "mmproj.gguf",
+            "model.gguf",
+            Some("resident"),
+            false,
+            None,
+            None,
+            Some(180),
+            false,
+            true,
+            1,
+        );
+        assert_eq!(vis_res["gpu"], serde_json::json!(true));
+        assert_eq!(vis_res["elastic"], serde_json::json!(false));
+        assert!(vis_res.get("elastic_idle_s").is_none());
+        assert!(!vram_res);
+
+        // 3. CPU 模式 -> gpu=false，无 elastic 键
+        let (vis_cpu, vram_cpu) = build_polystrata_vision_config(
+            "strata-vision.exe",
+            "mmproj.gguf",
+            "model.gguf",
+            Some("cpu"),
+            true,
+            Some(true),
+            None,
+            None,
+            false,
+            true,
+            1,
+        );
+        assert_eq!(vis_cpu["gpu"], serde_json::json!(false));
+        assert!(vis_cpu.get("elastic").is_none());
+        assert!(!vram_cpu);
+
+        // 4. 旧版 server.py 不支持弹性 -> 不写入 elastic / vram_elastic
+        let (vis_old, vram_old) = build_polystrata_vision_config(
+            "strata-vision.exe",
+            "mmproj.gguf",
+            "model.gguf",
+            Some("overlay"),
+            false,
+            None,
+            None,
+            Some(120),
+            false,
+            false,
+            1,
+        );
+        assert_eq!(vis_old["gpu"], serde_json::json!(true));
+        assert!(vis_old.get("elastic").is_none());
+        assert!(!vram_old);
     }
 }

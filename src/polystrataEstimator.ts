@@ -26,6 +26,7 @@ const POLY_KV_ELEMENT_BYTES: Record<string, number> = {
   f16: 2,
   q8_0: 1.0625,
   q4_0: 0.5625,
+  nvfp4: 0.5625,
   fp8: 1,
   int8: 1,
   int8k: 1.5,

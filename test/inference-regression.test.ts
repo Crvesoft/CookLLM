@@ -112,10 +112,16 @@ check("B30 mixed 后端名", frag(lineMixed, "mtp")?.specBackend, "mixed specula
 
 // 接受率卡片标题：按后端显示算法名，未识别（mixed / llama.cpp 外部草稿）回退通用标题
 check("B31 标题 mtp", specAlgorithmLabel("mtp"), "MTP");
+check("B31b 标题 dmtp", specAlgorithmLabel("dmtp"), "DMTP");
 check("B32 标题 dflash", specAlgorithmLabel("dflash"), "DFlash");
 check("B33 标题 dflash2", specAlgorithmLabel("dflash2"), "DFlash 2");
 check("B34 标题 mixed 回退", specAlgorithmLabel("mixed speculation"), null);
 check("B35 标题缺省回退", specAlgorithmLabel(undefined), null);
+const lineDmtp = lineDflash2.replace("dflash2 accepted", "dmtp accepted");
+check("B36 dmtp 后端名解析", frag(lineDmtp, "mtp")?.specBackend, "dmtp");
+const lineStrataDrafts = "[strata] request prompt 1200 cached 800 output 200 prompt_read 80 ms total 1500 ms prefill 5000.0 tok/s decode 180.0 tok/s, drafts accepted 150 of 200";
+check("B37 PolyStrata 汇总行接受率", frag(lineStrataDrafts, "mtp")?.mtpAcceptRatio, 75);
+check("B38 PolyStrata 汇总行不写死 specBackend", frag(lineStrataDrafts, "mtp")?.specBackend, undefined);
 
 /* ============ C. InferenceTracker.processLine ============ */
 // 复合时长 done 行不应触发墙钟回填
@@ -541,7 +547,8 @@ check("B35 标题缺省回退", specAlgorithmLabel(undefined), null);
   check("K22 归档 MTP accepted", item.mtpAcceptedTokens, 1950);
   check("K23 归档 MTP draft", item.mtpDraftTokens, 2840);
   check("K24 归档 MTP 接受率", item.mtpAcceptRatio, 68.7);
-  check("K25 归档 specBackend", item.specBackend, "mtp");
+  // [strata] 汇总行不携带草稿算法名，specBackend 留空由实时卡片按当前运行预设（MTP / DFlash 2 / DMTP）展示
+  check("K25 归档 specBackend 不写死 mtp", item.specBackend, null);
 
   // 6. 边界与新增阶段回归：无 of 初始预热、工具调用、MCP 冒号工具名、首字过渡态、thinking budget、done 行不分裂
   const tEdge = new InferenceTracker();
