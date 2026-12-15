@@ -154,7 +154,31 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("cookllm.sidebar.collapsed") === "1");
   /** 会话沉浸模式（仅在会话页生效，隐藏侧边栏与会话顶栏，保留窗口标题栏） */
   const [zenMode, setZenMode] = useState(false);
-  const { appUpdate, appUpdateDialogOpen, setAppUpdateDialogOpen, appUpdateChecking, checkAppUpdate } = useAppUpdate(config, configReady);
+  const {
+    appUpdate,
+    updatePhase,
+    updateProgress,
+    updateError,
+    scheduledOnExit,
+    appUpdateDialogOpen,
+    setAppUpdateDialogOpen,
+    appUpdateChecking,
+    checkAppUpdate,
+    startDownloadUpdate,
+    cancelDownloadUpdate,
+    restartToUpdate,
+    toggleScheduleOnExit,
+  } = useAppUpdate(config, configReady);
+  const handleOpenUpdateDialog = useCallback(() => setAppUpdateDialogOpen(true), [setAppUpdateDialogOpen]);
+  const handleToggleScheduleOnExit = useCallback(async () => {
+    try {
+      const armed = await toggleScheduleOnExit();
+      setToast(t(armed ? "update.toastScheduledOnExit" : "update.toastCancelledOnExit"));
+      if (armed) setAppUpdateDialogOpen(false);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  }, [toggleScheduleOnExit, setToast, setAppUpdateDialogOpen, t]);
   const {
     downloads, modelProgress, diskUsage, justImportedIds,
     handleModelDownload, handlePauseTask, handleResumeTasks, handlePauseTasks,
@@ -534,7 +558,7 @@ export default function App() {
   const exploreProgress = exploreProgressBytes.total > 0 ? Math.min(100, Math.round((exploreProgressBytes.downloaded / exploreProgressBytes.total) * 100)) : 0;
 
   return <div className={cn("app-shell", sidebarCollapsed && "sidebar-collapsed", zenMode && "zen-mode")}>
-    <Sidebar page={page} onPage={setPage} downloadBadge={exploreBadge} badgeProgress={exploreActive > 0 ? exploreProgress : undefined} updateAvailable={appUpdate?.status === "available"} navOrder={sidebarNav.order} hiddenPages={sidebarNav.hidden} status={status} abnormal={serviceAbnormal} perfStats={perfStats} perfConfig={perfConfig} collapsed={sidebarCollapsed} onToggleCollapsed={handleToggleSidebarCollapsed} theme={theme} onToggleTheme={handleToggleTheme} />
+    <Sidebar page={page} onPage={setPage} downloadBadge={exploreBadge} badgeProgress={exploreActive > 0 ? exploreProgress : undefined} updateAvailable={appUpdate?.status === "available"} updatePhase={updatePhase} updateTag={appUpdate?.status === "available" ? appUpdate.latestTag : undefined} updatePercent={updateProgress?.percent} scheduledOnExit={scheduledOnExit} onOpenUpdateDialog={handleOpenUpdateDialog} navOrder={sidebarNav.order} hiddenPages={sidebarNav.hidden} status={status} abnormal={serviceAbnormal} perfStats={perfStats} perfConfig={perfConfig} collapsed={sidebarCollapsed} onToggleCollapsed={handleToggleSidebarCollapsed} theme={theme} onToggleTheme={handleToggleTheme} />
     <div className={cn("workspace", isDockPage && "dock-mode")}><Topbar page={page} status={status} abnormal={serviceAbnormal} busy={busy} serviceStarting={serviceStarting} onToggleService={status.running || serviceStarting ? handleStop : startQuick} models={config.models} modelId={quickModelId || config.preferredModelId || config.models[0]?.id || ""} onSelectModel={setQuickModelId} zenMode={zenMode} onToggleZenMode={handleToggleZenMode} /><main className="main-content">
       {page === "models" && <ModelsPage config={config} models={filteredModels} status={status} selectedProfiles={selectedProfiles} busy={busy} serviceStarting={serviceStarting} startingModelId={startingModelId} query={query} onQuery={setQuery} onAddModel={openImport} onSelectProfile={(modelId, profileId) => setSelectedProfiles((previous) => ({ ...previous, [modelId]: profileId }))} onStart={handleStart} onStop={handleStop} onEditProfile={(model, profile) => setProfileEditing({ modelId: model.id, profile })} onAddProfile={(model) => { const isN = model.path.toLowerCase().endsWith(".ninfer"); const baseP = isN ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]; setProfileEditing({ modelId: model.id, profile: { ...baseP, id: uid("profile"), name: t("newProfile") } }); }} onRenameModel={renameModel} onUpdateModelTags={updateModelTags} onSetDefaultModel={setDefaultModel} onLinkSplitShard={linkModelSplitShard} onUnlinkSplitShard={unlinkModelSplitShard} onSetModelPlePath={setModelPlePath} onOpenProfiles={handleOpenProfiles} menuModelId={menuModelId} onMenuModel={setMenuModelId} onRemoveModel={removeModel} onReorderModel={reorderModels} onDeleteMultipleModels={removeMultipleModels} justImportedIds={justImportedIds} onToast={setToast} />}
       <Suspense fallback={null}>
@@ -587,7 +611,7 @@ export default function App() {
             onClearHistory={ninferConvert.clearHistory}
           />
         )}
-        {settingsMounted && <SettingsPage visible={page === "settings"} config={config} activeEngine={activeAppEngine} engines={appEngines} onSelectActiveEngine={handleSelectActiveEngine} appUpdate={appUpdate} checkingUpdate={appUpdateChecking} onCheckUpdate={checkAppUpdate} onPersist={persist} onLog={appendLog} onOpenEngineHub={handleOpenEngineHub} onExportBackup={exportBackup} onImportBackup={importBackup} />}
+        {settingsMounted && <SettingsPage visible={page === "settings"} config={config} activeEngine={activeAppEngine} engines={appEngines} onSelectActiveEngine={handleSelectActiveEngine} appUpdate={appUpdate} updatePhase={updatePhase} updatePercent={updateProgress?.percent} scheduledOnExit={scheduledOnExit} checkingUpdate={appUpdateChecking} onCheckUpdate={checkAppUpdate} onOpenUpdateDialog={handleOpenUpdateDialog} onPersist={persist} onLog={appendLog} onOpenEngineHub={handleOpenEngineHub} onExportBackup={exportBackup} onImportBackup={importBackup} />}
       </Suspense>
     </main>
       {config.labEnabled !== false && ninferConvert.targetModel && ninferConvert.minimized && (
@@ -687,7 +711,22 @@ export default function App() {
           onClose={closeEnvInitModal}
         />
       )}
-      {appUpdateDialogOpen && <AppUpdateDialog open={appUpdateDialogOpen} update={appUpdate} onClose={() => setAppUpdateDialogOpen(false)} />}
+      {appUpdateDialogOpen && (
+        <AppUpdateDialog
+          open={appUpdateDialogOpen}
+          update={appUpdate}
+          phase={updatePhase}
+          progress={updateProgress}
+          error={updateError}
+          scheduledOnExit={scheduledOnExit}
+          serviceRunning={status.running}
+          onStartDownload={() => startDownloadUpdate()}
+          onCancelDownload={cancelDownloadUpdate}
+          onRestartToUpdate={restartToUpdate}
+          onToggleScheduleOnExit={handleToggleScheduleOnExit}
+          onClose={() => setAppUpdateDialogOpen(false)}
+        />
+      )}
       {orphanPids && orphanPids.length > 0 && (
         <OrphanServerModal
           pids={orphanPids}

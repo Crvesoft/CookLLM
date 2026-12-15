@@ -867,17 +867,20 @@
 .app-version-badge .version-new-badge {
   margin-left: 5px;
   padding: 1px 4px;
+  border: 0;
   border-radius: 4px;
   color: #fff;
   background: #b8471a;
   font-size: 9px;
   font-style: normal;
   font-weight: 700;
-  vertical-align: 1px
+  vertical-align: 1px;
+  cursor: pointer;
 }
 
 .ms-new-badge {
   padding: 1px 4px;
+  border: 0;
   border-radius: 4px;
   color: #fff;
   background: #b8471a;
@@ -886,6 +889,111 @@
   font-weight: 800;
   line-height: 1.2;
   animation: badge-pulse 1.6s ease-in-out infinite
+}
+
+/* 左下角版本号槽位可点击触发器（发现新版本但未下载时：v0.5.x + NEW 整体可点） */
+.ms-version-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  transition: opacity .15s ease;
+}
+
+.ms-version-trigger:hover .ms-version {
+  color: var(--ms-val);
+}
+
+.ms-version-trigger:hover .ms-new-badge {
+  filter: brightness(1.15);
+}
+
+/* 左下角版本号位置的紧凑热更新按钮（下载进度 / 重启更新 / 退出更新） */
+.ms-update-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  font-family: Inter, "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, color .16s ease;
+}
+
+.ms-update-btn svg {
+  flex: none;
+}
+
+.ms-update-btn.ready {
+  color: #ffe0ba;
+  border-color: rgba(255, 138, 66, .52);
+  background: rgba(255, 107, 40, .2);
+}
+
+.ms-update-btn.ready:hover {
+  color: #fff6ea;
+  border-color: rgba(255, 152, 82, .78);
+  background: rgba(255, 107, 40, .3);
+}
+
+.ms-update-btn.scheduled {
+  color: #79f0c2;
+  border-color: rgba(52, 211, 153, .45);
+  background: rgba(16, 185, 129, .18);
+}
+
+.ms-update-btn.scheduled:hover {
+  border-color: rgba(52, 211, 153, .68);
+  background: rgba(16, 185, 129, .26);
+}
+
+.ms-update-btn.downloading {
+  color: #f0c794;
+  border-color: rgba(216, 138, 29, .45);
+  background: rgba(216, 138, 29, .16);
+  font-family: JetBrains Mono, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+[data-theme="light"] .ms-update-btn.ready {
+  color: #b84208;
+  border-color: #eea470;
+  background: #fff3ea;
+}
+
+[data-theme="light"] .ms-update-btn.ready:hover {
+  color: #983304;
+  border-color: #e48440;
+  background: #ffe7d6;
+}
+
+[data-theme="light"] .ms-update-btn.scheduled {
+  color: #0b6e44;
+  border-color: #93d6b5;
+  background: #e6f6ee;
+}
+
+[data-theme="light"] .ms-update-btn.scheduled:hover {
+  border-color: #6cc498;
+  background: #d7f0e3;
+}
+
+[data-theme="light"] .ms-update-btn.downloading {
+  color: #9c530c;
+  border-color: #e7be86;
+  background: #fff6e8;
 }
 
 [data-theme="light"] .app-version-badge {

@@ -1,9 +1,9 @@
-import { Moon, Sun, Thermometer, Zap } from "lucide-react";
+import { Clock, Loader2, Moon, RotateCw, Sun, Thermometer, Zap } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import { APP_VERSION } from "../data";
 import { useI18n } from "../i18n";
 import { getAppVersion } from "../tauri";
-import type { PerfItemId, PerfMonitorConfig, PerformanceStats, ServerStatus } from "../types";
+import type { AppUpdatePhase, PerfItemId, PerfMonitorConfig, PerformanceStats, ServerStatus } from "../types";
 import { cn } from "../utils";
 
 /** 环形缓冲长度：2s 采样约覆盖 3 分钟，右对齐绘制让曲线从有数据处开始 */
@@ -79,6 +79,11 @@ interface MiniStatusBarProps {
   /** 当前主题与切换回调（左下角快捷切换） */
   theme: string;
   updateAvailable?: boolean;
+  updatePhase?: AppUpdatePhase;
+  updateTag?: string;
+  updatePercent?: number;
+  scheduledOnExit?: boolean;
+  onOpenUpdateDialog?: () => void;
   onToggleTheme: () => void;
 }
 
@@ -86,7 +91,7 @@ interface MiniStatusBarProps {
  * 左下角性能监测卡片：按 DIY 顺序渲染大图 / 中图 / 小图 / 文本，
  * 相邻的小图两两并排、落单时整行显示；功耗与温度固定为底栏文字，不参与配置。
  */
-const MiniStatusBar = memo(function MiniStatusBar({ status, abnormal, perfStats, perfConfig, theme, updateAvailable, onToggleTheme }: MiniStatusBarProps) {
+const MiniStatusBar = memo(function MiniStatusBar({ status, abnormal, perfStats, perfConfig, theme, updateAvailable, updatePhase, updateTag, updatePercent, scheduledOnExit, onOpenUpdateDialog, onToggleTheme }: MiniStatusBarProps) {
   const { t } = useI18n();
   const running = status.running;
   const gpu = perfStats?.gpu ?? null;
@@ -194,9 +199,60 @@ const MiniStatusBar = memo(function MiniStatusBar({ status, abnormal, perfStats,
     </button>
   );
 
+  const versionOrUpdate = (() => {
+    if (onOpenUpdateDialog && updatePhase === "ready") {
+      return (
+        <button
+          type="button"
+          className={cn("ms-update-btn", scheduledOnExit ? "scheduled" : "ready")}
+          onClick={onOpenUpdateDialog}
+          title={
+            updateTag
+              ? t(scheduledOnExit ? "update.pillScheduledTitle" : "update.pillRestartTitle", { tag: updateTag })
+              : t(scheduledOnExit ? "update.pillScheduled" : "update.pillRestart")
+          }
+        >
+          {scheduledOnExit ? <Clock size={11} /> : <RotateCw size={11} />}
+          <span>{scheduledOnExit ? t("update.miniScheduled") : t("update.miniRestart")}</span>
+        </button>
+      );
+    }
+    if (onOpenUpdateDialog && updatePhase === "downloading") {
+      return (
+        <button
+          type="button"
+          className="ms-update-btn downloading"
+          onClick={onOpenUpdateDialog}
+          title={updateTag ? t("update.pillDownloadingTitle", { tag: updateTag }) : t("update.downloadingTitle")}
+        >
+          <Loader2 size={11} className="spin" />
+          <span>{updatePercent != null ? `${updatePercent}%` : "…"}</span>
+        </button>
+      );
+    }
+    if (updateAvailable && onOpenUpdateDialog) {
+      return (
+        <button
+          type="button"
+          className="ms-version-trigger"
+          onClick={onOpenUpdateDialog}
+          title={updateTag ? t("update.pillAvailableTitle", { tag: updateTag }) : t("update.dialogTitle")}
+        >
+          <span className="ms-version">v{appVersion}</span>
+          <em className="ms-new-badge">NEW</em>
+        </button>
+      );
+    }
+    return (
+      <>
+        <span className="ms-version">v{appVersion}</span>
+        {updateAvailable && <em className="ms-new-badge">NEW</em>}
+      </>
+    );
+  })();
+
   const metaTail = (<>
-    <span className="ms-version">v{appVersion}</span>
-    {updateAvailable && <em className="ms-new-badge">NEW</em>}
+    {versionOrUpdate}
     {themeToggle}
   </>);
 
@@ -278,7 +334,7 @@ const MiniStatusBar = memo(function MiniStatusBar({ status, abnormal, perfStats,
         })}
         <div className="ms-bottom">
           {env}
-          <span className="ms-app-meta">{health}{metaTail}</span>
+          <span className="ms-app-meta">{metaTail}</span>
         </div>
       </>)}
     </div>

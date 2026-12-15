@@ -1,6 +1,6 @@
 import { memo } from "react";
 import type { UpdateCheckResult } from "../tauri";
-import type { AppConfig, LlamaEngine, LlamaLogPayload } from "../types";
+import type { AppConfig, AppUpdatePhase, LlamaEngine, LlamaLogPayload } from "../types";
 import AboutCard from "./settings/AboutCard";
 import EngineCard from "./settings/EngineCard";
 import HfTokenCard from "./settings/HfTokenCard";
@@ -17,8 +17,12 @@ interface Props {
   engines?: LlamaEngine[];
   onSelectActiveEngine?: (engine: LlamaEngine) => void;
   appUpdate: UpdateCheckResult | null;
+  updatePhase: AppUpdatePhase;
+  updatePercent?: number;
+  scheduledOnExit: boolean;
   checkingUpdate: boolean;
   onCheckUpdate: (openWhenAvailable?: boolean) => Promise<UpdateCheckResult>;
+  onOpenUpdateDialog: () => void;
   onPersist: (config: AppConfig, message?: string) => Promise<void>;
   onLog: (line: string, stream?: LlamaLogPayload["stream"]) => void;
   onOpenEngineHub?: () => void;
@@ -27,7 +31,7 @@ interface Props {
 }
 
 const SettingsPage = memo(
-  function SettingsPage({ visible, config, activeEngine, engines, onSelectActiveEngine, appUpdate, checkingUpdate, onCheckUpdate, onPersist, onLog, onOpenEngineHub, onExportBackup, onImportBackup }: Props) {
+  function SettingsPage({ visible, config, activeEngine, engines, onSelectActiveEngine, appUpdate, updatePhase, updatePercent, scheduledOnExit, checkingUpdate, onCheckUpdate, onOpenUpdateDialog, onPersist, onLog, onOpenEngineHub, onExportBackup, onImportBackup }: Props) {
     return (
       <div hidden={!visible}>
         <section className="settings-stack">
@@ -38,7 +42,7 @@ const SettingsPage = memo(
           <ShortcutsCard config={config} onPersist={onPersist} />
           <NetworkCard config={config} onPersist={onPersist} />
           <HfTokenCard config={config} onPersist={onPersist} />
-          <AboutCard config={config} appUpdate={appUpdate} checkingUpdate={checkingUpdate} onCheckUpdate={onCheckUpdate} onPersist={onPersist} onLog={onLog} />
+          <AboutCard config={config} appUpdate={appUpdate} updatePhase={updatePhase} updatePercent={updatePercent} scheduledOnExit={scheduledOnExit} checkingUpdate={checkingUpdate} onCheckUpdate={onCheckUpdate} onOpenUpdateDialog={onOpenUpdateDialog} onPersist={onPersist} onLog={onLog} />
         </section>
       </div>
     );

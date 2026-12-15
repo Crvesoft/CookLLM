@@ -464,6 +464,10 @@ export interface UpdateCheckResult {
   assetName?: string | null;
   assetSize?: number | null;
   assetSha256?: string | null;
+  /** 本次匹配的更新包类型：nsis（静默热更新）/ msi（无向导覆盖升级） */
+  installKind?: "nsis" | "msi" | string | null;
+  /** 若本地临时目录已缓存并通过校验，则直接返回路径 */
+  cachedInstallerPath?: string | null;
 }
 
 /** 通过 GitHub Releases 检查新版本（匿名访问，无需密钥）；仓库无已发布版本时抛 Error("no-releases") */
@@ -483,6 +487,8 @@ export async function checkForUpdate(currentVersion: string): Promise<UpdateChec
     assetName: null,
     assetSize: null,
     assetSha256: null,
+    installKind: "nsis",
+    cachedInstallerPath: null,
   };
 }
 
@@ -505,6 +511,24 @@ export async function cancelAppUpdate(): Promise<void> {
 export async function installAppUpdate(path: string): Promise<void> {
   if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
   await invoke("install_app_update", { path });
+}
+
+/** 预约在应用退出时自动静默应用更新（不重新打开窗口） */
+export async function scheduleAppUpdateOnExit(path: string): Promise<void> {
+  if (!isTauri()) throw new Error("仅 Tauri 桌面端可用");
+  await invoke("schedule_app_update_on_exit", { path });
+}
+
+/** 取消「退出时自动更新」预约 */
+export async function cancelScheduledAppUpdate(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cancel_scheduled_app_update");
+}
+
+/** 订阅应用自更新独立下载进度事件（不与引擎下载进度互相干扰） */
+export async function onAppUpdateProgress(handler: (payload: DownloadProgress) => void): Promise<UnlistenFn | undefined> {
+  if (!isTauri()) return undefined;
+  return listen<DownloadProgress>("app-update-progress", (event) => handler(event.payload));
 }
 
 /* ==================== 硬件探测（阶段一） ==================== */

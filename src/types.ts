@@ -776,5 +776,8 @@ export type EngineEnvInitMode =
   | "polystrata_update_bat"
   | "polystrata_venv_only";
 
+/** 应用静默热更新状态机 */
+export type AppUpdatePhase = "idle" | "available" | "downloading" | "ready" | "launching" | "error";
+
 
 

@@ -226,6 +226,30 @@
   font: 600 11px JetBrains Mono, monospace
 }
 
+.update-running-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(234, 166, 87, .35);
+  background: rgba(216, 138, 29, .1);
+  color: #eaa657;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.update-running-warn svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+[data-theme="light"] .update-running-warn {
+  background: #fff7ed;
+  border-color: #f6cfa0;
+  color: #9a520c;
+}
+
 .update-changelog-wrap {
   display: grid;
   gap: 6px;

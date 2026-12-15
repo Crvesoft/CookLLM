@@ -3,7 +3,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -16,6 +19,12 @@ use crate::system::{
 use crate::now_ms;
 
 const APP_GITHUB_REPO: &str = "Crvesoft/CookLLM";
+const APP_UPDATE_PROGRESS_EVENT: &str = "app-update-progress";
+const ENGINE_DOWNLOAD_PROGRESS_EVENT: &str = "download-progress";
+
+/// 已预约在应用真正退出时静默执行的安装包路径（用户选择「退出时自动更新」时写入）
+#[derive(Default)]
+pub(crate) struct PendingUpdateState(pub(crate) Mutex<Option<PathBuf>>);
 
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,6 +38,10 @@ pub(crate) struct AppUpdateInfo {
     asset_name: Option<String>,
     asset_size: Option<u64>,
     asset_sha256: Option<String>,
+    /// 本次匹配的更新包类型："nsis"（静默热更新）或 "msi"（无向导覆盖升级）
+    install_kind: String,
+    /// 若临时目录已存在通过校验的安装包，直接返回其路径，前端可跳过下载直接进入就绪态
+    cached_installer_path: Option<String>,
 }
 
 fn fetch_github_release(client: &reqwest::blocking::Client, url: &str) -> Result<serde_json::Value, String> {
@@ -171,8 +184,69 @@ fn app_installer_from_value(value: &serde_json::Value) -> Option<(String, String
     }).min_by_key(|(rank, _)| *rank).map(|(_, item)| item)
 }
 
+/// 清理临时目录里不高于当前版本的历史更新安装包与残留 `.part` 文件，避免长期占用空间。
+fn cleanup_stale_installers(current_version: &str) {
+    let directory = std::env::temp_dir().join("CookLLM");
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if !lower.starts_with("cookllm") {
+            continue;
+        }
+        // 避免误删 60 秒内刚刚写入/正在下载的文件
+        let recently_modified = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() < 60)
+            .unwrap_or(false);
+        if recently_modified {
+            continue;
+        }
+        if lower.contains(".part.") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if lower.ends_with(".exe") || lower.ends_with(".msi") {
+            // 文件名形如 CookLLM_0.5.9_x64-setup.exe，提取第一段版本号与当前版本对比
+            if let Some(ver_part) = name.split('_').nth(1) {
+                let parsed = version_number(ver_part);
+                if !parsed.is_empty() && !is_newer_version(ver_part, current_version) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+fn find_cached_installer(file_name: Option<&str>, expected_size: Option<u64>, expected_sha256: Option<&str>) -> Option<String> {
+    let safe_name = file_name?.trim();
+    let safe_self = Path::new(safe_name).file_name().and_then(|v| v.to_str()).unwrap_or("");
+    if safe_name.is_empty() || safe_name != safe_self {
+        return None;
+    }
+    let destination = std::env::temp_dir().join("CookLLM").join(safe_name);
+    if destination.is_file() && verify_app_installer(&destination, expected_size, expected_sha256).is_ok() {
+        Some(destination.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn check_app_update_impl(app: &AppHandle) -> Result<AppUpdateInfo, String> {
     let current_version = app.package_info().version.to_string();
+    cleanup_stale_installers(&current_version);
     let config = read_config(app)?;
     let client = build_net_client(&config.network.clone().unwrap_or_default())?;
     let url = format!("https://api.github.com/repos/{APP_GITHUB_REPO}/releases/latest");
@@ -183,12 +257,28 @@ pub(crate) fn check_app_update_impl(app: &AppHandle) -> Result<AppUpdateInfo, St
     let (asset_url, asset_name, asset_size, asset_sha256) = installer
         .map(|(url, name, size, digest)| (Some(url), Some(name), Some(size), digest))
         .unwrap_or((None, None, None, None));
+    let install_kind = match asset_name.as_deref() {
+        Some(name) if name.to_lowercase().ends_with(".msi") => "msi".to_string(),
+        Some(_) => "nsis".to_string(),
+        None => match detect_app_install_kind() {
+            AppInstallKind::Msi => "msi".to_string(),
+            AppInstallKind::Nsis => "nsis".to_string(),
+        },
+    };
+    let available = is_newer_version(&latest_tag, &current_version);
+    let cached_installer_path = if available {
+        find_cached_installer(asset_name.as_deref(), asset_size, asset_sha256.as_deref())
+    } else {
+        None
+    };
     Ok(AppUpdateInfo {
-        status: if is_newer_version(&latest_tag, &current_version) { "available".into() } else { "latest".into() },
+        status: if available { "available".into() } else { "latest".into() },
         latest_tag,
         release_url: release.get("html_url").and_then(serde_json::Value::as_str).unwrap_or("https://github.com/Crvesoft/CookLLM/releases").to_string(),
         release_notes: release.get("body").and_then(serde_json::Value::as_str).map(str::to_string).filter(|text| !text.trim().is_empty()),
         asset_url, asset_name, asset_size, asset_sha256,
+        install_kind,
+        cached_installer_path,
     })
 }
 
@@ -232,7 +322,7 @@ pub(crate) fn download_app_update_impl(app: AppHandle, url: String, file_name: S
     fs::create_dir_all(&directory).map_err(|error| format!("创建更新临时目录失败：{}", error))?;
     let destination = directory.join(safe_name);
     if destination.exists() && verify_app_installer(&destination, expected_size, expected_sha256.as_deref()).is_ok() {
-        emit_download_progress(&app, "done", 100, expected_size.unwrap_or(0), expected_size.unwrap_or(0), 0, "安装包已就绪");
+        emit_progress_event(&app, APP_UPDATE_PROGRESS_EVENT, "done", 100, expected_size.unwrap_or(0), expected_size.unwrap_or(0), 0, "更新包已就绪");
         return Ok(destination.to_string_lossy().to_string());
     }
     let temporary = destination.with_extension(format!("part.{}", now_ms()));
@@ -240,7 +330,16 @@ pub(crate) fn download_app_update_impl(app: AppHandle, url: String, file_name: S
     let cancel = CancelFlag(&APP_UPDATE_CANCEL);
     let _guard = CancelGuard(cancel);
     let client = build_net_client(&read_config(&app)?.network.clone().unwrap_or_default())?;
-    let download_result = stream_download_with_fallback(cancel, &client, &normalized, &temporary, &app);
+    let download_result = stream_download_with_fallback_event(
+        APP_UPDATE_PROGRESS_EVENT,
+        cancel,
+        &client,
+        &normalized,
+        &temporary,
+        &app,
+        expected_size,
+        None,
+    );
     if let Err(error) = download_result {
         let _ = fs::remove_file(&temporary);
         return Err(error);
@@ -250,7 +349,7 @@ pub(crate) fn download_app_update_impl(app: AppHandle, url: String, file_name: S
         fs::remove_file(&destination).map_err(|error| format!("替换旧安装包失败：{}", error))?;
     }
     fs::rename(&temporary, &destination).map_err(|error| format!("保存安装包失败：{}", error))?;
-    emit_download_progress(&app, "done", 100, expected_size.unwrap_or(0), expected_size.unwrap_or(0), 0, "安装包已就绪");
+    emit_progress_event(&app, APP_UPDATE_PROGRESS_EVENT, "done", 100, expected_size.unwrap_or(0), expected_size.unwrap_or(0), 0, "更新包已就绪");
     Ok(destination.to_string_lossy().to_string())
 }
 
@@ -266,33 +365,118 @@ pub(crate) fn cancel_app_update() -> Result<(), String> {
     Ok(())
 }
 
+/// 校验待执行的安装包路径必须位于 `%TEMP%\CookLLM` 下、为非空 `.exe`/`.msi` 文件，防止越权执行任意文件。
+fn validate_installer_path(path: &str) -> Result<PathBuf, String> {
+    let installer = PathBuf::from(path);
+    let allowed_parent = std::env::temp_dir().join("CookLLM");
+    let lower = path.to_lowercase();
+    if !installer.starts_with(&allowed_parent)
+        || !installer.is_file()
+        || !(lower.ends_with(".exe") || lower.ends_with(".msi"))
+    {
+        return Err("更新安装包无效或已被移除".into());
+    }
+    if fs::metadata(&installer).map(|metadata| metadata.len()).unwrap_or(0) == 0 {
+        return Err("更新安装包为空".into());
+    }
+    Ok(installer)
+}
+
+/// 构建静默/无向导覆盖安装参数：
+/// - NSIS（currentUser，免 UAC）：`/S /UPDATE`（隐藏向导、跳过卸载与 WebView2 检查、保留快捷方式现状），`relaunch=true` 时追加 `/R` 自动重启；
+/// - MSI（perMachine）：`msiexec /i <path> /passive /norestart`（无向导进度条且正常弹 UAC），`relaunch=true` 时追加 `AUTOLAUNCHAPP=1` 自动重启。
+fn build_silent_installer_command(installer: &Path, relaunch: bool) -> (String, Vec<String>) {
+    let path_str = installer.to_string_lossy().to_string();
+    if path_str.to_lowercase().ends_with(".msi") {
+        let mut args = vec![
+            "/i".to_string(),
+            path_str,
+            "/passive".to_string(),
+            "/norestart".to_string(),
+        ];
+        if relaunch {
+            args.push("AUTOLAUNCHAPP=1".to_string());
+        }
+        ("msiexec".to_string(), args)
+    } else {
+        let mut args = vec!["/S".to_string(), "/UPDATE".to_string()];
+        if relaunch {
+            args.push("/R".to_string());
+        }
+        (path_str, args)
+    }
+}
+
+fn spawn_silent_installer(installer: &Path, relaunch: bool) -> Result<(), String> {
+    let (program, args) = build_silent_installer_command(installer, relaunch);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS (0x08) | CREATE_NEW_PROCESS_GROUP (0x200)：确保脱离主进程生命周期独立完成覆盖更新
+        Command::new(&program)
+            .args(&args)
+            .creation_flags(0x00000208)
+            .spawn()
+            .map_err(|error| format!("启动静默更新程序失败：{}", error))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new(&program).args(&args).spawn();
+    }
+    Ok(())
+}
+
+/// 预约「退出时自动静默更新」：不立即中断正在运行的模型服务，等用户关闭应用退出时由 `RunEvent::Exit` 触发无重启静默升级。
+#[tauri::command]
+pub(crate) fn schedule_app_update_on_exit(app: AppHandle, path: String) -> Result<(), String> {
+    let installer = validate_installer_path(&path)?;
+    let state = app.state::<PendingUpdateState>();
+    let mut guard = state.0.lock().map_err(|_| "更新状态锁异常".to_string())?;
+    *guard = Some(installer);
+    Ok(())
+}
+
+/// 取消已预约的「退出时自动静默更新」。
+#[tauri::command]
+pub(crate) fn cancel_scheduled_app_update(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<PendingUpdateState>();
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+/// 在应用真正退出（`RunEvent::Exit`）时检查并拉起已预约的静默更新（不重新打开主窗口）。
+pub(crate) fn run_pending_update_on_exit(app: &AppHandle) {
+    let pending = app
+        .state::<PendingUpdateState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(installer) = pending {
+        if installer.is_file() {
+            let _ = spawn_silent_installer(&installer, false);
+        }
+    }
+}
+
 #[tauri::command]
 pub(crate) fn install_app_update(app: AppHandle, path: String) -> Result<(), String> {
-    let installer = PathBuf::from(&path);
-    let allowed_parent = std::env::temp_dir().join("CookLLM");
-    if !installer.starts_with(&allowed_parent) || !installer.is_file() || !(path.to_lowercase().ends_with(".exe") || path.to_lowercase().ends_with(".msi")) {
-        return Err("安装包无效".into());
+    let installer = validate_installer_path(&path)?;
+    // 立即重启更新前清除退出预约，防止 RunEvent::Exit 重复拉起安装程序
+    if let Ok(mut pending) = app.state::<PendingUpdateState>().0.lock() {
+        *pending = None;
     }
-    if fs::metadata(&installer).map(|metadata| metadata.len()).unwrap_or(0) == 0 { return Err("安装包为空".into()); }
-    // 升级退出前确保杀死当前运行中的 llama-server，防止更新后残留进程占用显存
+    // 升级退出前确保杀死当前运行中的推理引擎，防止更新后残留进程占用显存
     let state = app.state::<ProcessState>();
     if let Ok(mut guard) = state.0.lock() {
         if let Some(mut managed) = guard.take() {
             kill_managed_child(&mut managed);
         }
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        if path.to_lowercase().ends_with(".msi") {
-            Command::new("msiexec").arg("/i").arg(&installer).creation_flags(0x00000208).spawn().map_err(|error| format!("启动安装程序失败：{}", error))?;
-        } else {
-            Command::new(&installer).creation_flags(0x00000208).spawn().map_err(|error| format!("启动安装程序失败：{}", error))?;
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = Command::new(&installer).spawn();
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    spawn_silent_installer(&installer, true)?;
+    // 立即退出释放旧 exe 文件锁，使静默安装程序无缝覆盖并按 /R（或 AUTOLAUNCHAPP=1）自动拉起新版
     app.cleanup_before_exit();
     app.exit(0);
     Ok(())
@@ -309,8 +493,8 @@ struct DownloadProgress {
     message: String,
 }
 
-pub(crate) fn emit_download_progress(app: &AppHandle, phase: &str, percent: u32, downloaded: u64, total: u64, speed_bps: u64, message: impl Into<String>) {
-    let _ = app.emit("download-progress", DownloadProgress {
+fn emit_progress_event(app: &AppHandle, event_name: &str, phase: &str, percent: u32, downloaded: u64, total: u64, speed_bps: u64, message: impl Into<String>) {
+    let _ = app.emit(event_name, DownloadProgress {
         phase: phase.into(),
         percent: percent.min(100),
         downloaded,
@@ -320,8 +504,13 @@ pub(crate) fn emit_download_progress(app: &AppHandle, phase: &str, percent: u32,
     });
 }
 
-/// 流式下载并实时发送进度事件（download-progress），返回最终字节数。
+pub(crate) fn emit_download_progress(app: &AppHandle, phase: &str, percent: u32, downloaded: u64, total: u64, speed_bps: u64, message: impl Into<String>) {
+    emit_progress_event(app, ENGINE_DOWNLOAD_PROGRESS_EVENT, phase, percent, downloaded, total, speed_bps, message);
+}
+
+/// 流式下载并实时发送进度事件，返回最终字节数。
 fn stream_download(
+    event_name: &str,
     cancel: CancelFlag,
     client: &reqwest::blocking::Client,
     url: &str,
@@ -334,7 +523,7 @@ fn stream_download(
     use std::io::Write as _;
     let initial_total = expected_total.unwrap_or(0);
     let initial_msg = label.unwrap_or("开始下载");
-    emit_download_progress(app, "download", 0, 0, initial_total, 0, initial_msg);
+    emit_progress_event(app, event_name, "download", 0, 0, initial_total, 0, initial_msg);
     let mut response = client.get(url).timeout(std::time::Duration::from_secs(3600)).send().map_err(|error| format!("下载失败：{}", error))?;
     if !response.status().is_success() {
         return Err(format!("下载失败：HTTP {}", response.status()));
@@ -385,13 +574,63 @@ fn stream_download(
                     format!("{:.1} MB", downloaded_mb)
                 }
             };
-            emit_download_progress(app, "download", percent, downloaded, total, current_speed, msg);
+            emit_progress_event(app, event_name, "download", percent, downloaded, total, current_speed, msg);
             last_emit_ms = now;
         }
     }
     file.flush().map_err(|error| error.to_string())?;
-    emit_download_progress(app, "download", 100, downloaded, total.max(downloaded), 0, label.unwrap_or("下载完成"));
+    emit_progress_event(app, event_name, "download", 100, downloaded, total.max(downloaded), 0, label.unwrap_or("下载完成"));
     Ok(downloaded)
+}
+
+fn stream_download_with_fallback_event(
+    event_name: &str,
+    cancel: CancelFlag,
+    client: &reqwest::blocking::Client,
+    url: &str,
+    dest: &Path,
+    app: &AppHandle,
+    expected_total: Option<u64>,
+    label: Option<&str>,
+) -> Result<u64, String> {
+    let mut errors: Vec<String> = Vec::new();
+    match stream_download(event_name, cancel, client, url, dest, app, expected_total, label) {
+        Ok(size) => return Ok(size),
+        Err(error) => {
+            if cancel.cancelled() {
+                return Err(error);
+            }
+            errors.push(format!("配置代理通道：{}", error));
+        }
+    }
+    emit_progress_event(app, event_name, "download", 0, 0, expected_total.unwrap_or(0), 0, "代理通道失败，切换直连重试");
+    match stream_download(event_name, cancel, direct_client(), url, dest, app, expected_total, label) {
+        Ok(size) => return Ok(size),
+        Err(error) => {
+            if cancel.cancelled() {
+                return Err(error);
+            }
+            errors.push(format!("直连：{}", error));
+        }
+    }
+    if let Some(proxy_url) = probe_local_proxy() {
+        match proxied_client(&proxy_url) {
+            Ok(proxied) => {
+                emit_progress_event(app, event_name, "download", 0, 0, expected_total.unwrap_or(0), 0, format!("切换本地代理 {} 重试", proxy_url));
+                match stream_download(event_name, cancel, &proxied, url, dest, app, expected_total, label) {
+                    Ok(size) => return Ok(size),
+                    Err(error) => {
+                        if cancel.cancelled() {
+                            return Err(error);
+                        }
+                        errors.push(format!("本地代理 {}：{}", proxy_url, error));
+                    }
+                }
+            }
+            Err(error) => errors.push(format!("初始化本地代理 {} 失败：{}", proxy_url, error)),
+        }
+    }
+    Err(format!("下载失败（{}）", errors.join("；")))
 }
 
 /// 流式下载多通道兜底（支持指定已知总大小与自定义步骤文案）：配置代理 → 直连 → 本机探测代理端口。
@@ -404,29 +643,7 @@ pub(crate) fn stream_download_with_fallback_ex(
     expected_total: Option<u64>,
     label: Option<&str>,
 ) -> Result<u64, String> {
-    let mut errors: Vec<String> = Vec::new();
-    match stream_download(cancel, client, url, dest, app, expected_total, label) {
-        Ok(size) => return Ok(size),
-        Err(error) => errors.push(format!("配置代理通道：{}", error)),
-    }
-    emit_download_progress(app, "download", 0, 0, expected_total.unwrap_or(0), 0, "代理通道失败，切换直连重试");
-    match stream_download(cancel, direct_client(), url, dest, app, expected_total, label) {
-        Ok(size) => return Ok(size),
-        Err(error) => errors.push(format!("直连：{}", error)),
-    }
-    if let Some(proxy_url) = probe_local_proxy() {
-        match proxied_client(&proxy_url) {
-            Ok(proxied) => {
-                emit_download_progress(app, "download", 0, 0, expected_total.unwrap_or(0), 0, format!("切换本地代理 {} 重试", proxy_url));
-                match stream_download(cancel, &proxied, url, dest, app, expected_total, label) {
-                    Ok(size) => return Ok(size),
-                    Err(error) => errors.push(format!("本地代理 {}：{}", proxy_url, error)),
-                }
-            }
-            Err(error) => errors.push(format!("初始化本地代理 {} 失败：{}", proxy_url, error)),
-        }
-    }
-    Err(format!("下载失败（{}）", errors.join("；")))
+    stream_download_with_fallback_event(ENGINE_DOWNLOAD_PROGRESS_EVENT, cancel, client, url, dest, app, expected_total, label)
 }
 
 /// 流式下载多通道兜底：配置代理 → 直连 → 本机探测代理端口；失败时汇总各通道原因。
@@ -452,5 +669,56 @@ impl CancelFlag {
 pub(crate) struct CancelGuard(pub(crate) CancelFlag);
 impl Drop for CancelGuard {
     fn drop(&mut self) { self.0.reset(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_installer_args_for_nsis_and_msi() {
+        let exe = Path::new(r"C:\Temp\CookLLM\CookLLM_0.6.0_x64-setup.exe");
+        let (prog, args) = build_silent_installer_command(exe, true);
+        assert_eq!(prog, r"C:\Temp\CookLLM\CookLLM_0.6.0_x64-setup.exe");
+        assert_eq!(args, vec!["/S", "/UPDATE", "/R"]);
+
+        let (_, exit_args) = build_silent_installer_command(exe, false);
+        assert_eq!(exit_args, vec!["/S", "/UPDATE"]);
+
+        let msi = Path::new(r"C:\Temp\CookLLM\CookLLM_0.6.0_x64_en-US.msi");
+        let (msi_prog, msi_args) = build_silent_installer_command(msi, true);
+        assert_eq!(msi_prog, "msiexec");
+        assert_eq!(
+            msi_args,
+            vec!["/i", r"C:\Temp\CookLLM\CookLLM_0.6.0_x64_en-US.msi", "/passive", "/norestart", "AUTOLAUNCHAPP=1"]
+        );
+
+        let (_, msi_exit_args) = build_silent_installer_command(msi, false);
+        assert_eq!(
+            msi_exit_args,
+            vec!["/i", r"C:\Temp\CookLLM\CookLLM_0.6.0_x64_en-US.msi", "/passive", "/norestart"]
+        );
+    }
+
+    #[test]
+    fn validate_installer_path_checks_directory_and_extension() {
+        let dir = std::env::temp_dir().join("CookLLM");
+        let _ = fs::create_dir_all(&dir);
+        let valid = dir.join("CookLLM_test_valid.exe");
+        let empty = dir.join("CookLLM_test_empty.exe");
+        let bad_ext = dir.join("CookLLM_test_bad.txt");
+        let _ = fs::write(&valid, b"payload");
+        let _ = fs::write(&empty, b"");
+        let _ = fs::write(&bad_ext, b"payload");
+
+        assert!(validate_installer_path(&valid.to_string_lossy()).is_ok());
+        assert!(validate_installer_path(&empty.to_string_lossy()).is_err());
+        assert!(validate_installer_path(&bad_ext.to_string_lossy()).is_err());
+        assert!(validate_installer_path(r"C:\Windows\notepad.exe").is_err());
+
+        let _ = fs::remove_file(&valid);
+        let _ = fs::remove_file(&empty);
+        let _ = fs::remove_file(&bad_ext);
+    }
 }
 
