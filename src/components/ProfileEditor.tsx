@@ -904,8 +904,8 @@ export default function ProfileEditor({
                         >
                           {POLYSTRATA_KV_TYPES.map((v) => (
                             <option key={v} value={v} disabled={isPolyHip && v === "nvfp4"}>
-                              {v === "nvfp4"
-                                ? (isPolyHip ? t("f.polyNvfp4HipUnsupported") : "nvfp4 (Qwen4 CUDA · -45% KV)")
+                              {v === "nvfp4" && isPolyHip
+                                ? t("f.polyNvfp4HipUnsupported")
                                 : v}
                             </option>
                           ))}
@@ -1770,20 +1770,17 @@ export default function ProfileEditor({
                       {!isPolystrataKvmem && polySpec === "dflash" && (
                         <div className="form-grid">
                           <Field label={t("f.polyDflash2Path")} hint="--dflash2">
-                            <div className="picker-group">
-                              <div className="picker-display" title={draft.mtpDraftPath || ""}>
-                                {draft.mtpDraftPath?.trim() && <i className="picker-ready-dot" />}
-                                <input
-                                  type="text"
-                                  value={draft.mtpDraftPath ?? ""}
-                                  placeholder={t("f.polyDflash2Placeholder")}
-                                  onChange={(e) => update("mtpDraftPath", e.target.value)}
-                                />
-                              </div>
-                              <div className="picker-actions">
+                            <div className="file-path-input-shell" title={draft.mtpDraftPath || ""}>
+                              <input
+                                type="text"
+                                value={draft.mtpDraftPath ?? ""}
+                                placeholder={t("f.polyDflash2Placeholder")}
+                                onChange={(e) => update("mtpDraftPath", e.target.value)}
+                              />
+                              <div className="path-btns">
                                 <button
                                   type="button"
-                                  className="picker-icon-btn"
+                                  className="path-btn"
                                   onClick={() => void pickDflashDirectory()}
                                   title={t("f.polyDflash2PickDir")}
                                   aria-label={t("f.polyDflash2PickDir")}
@@ -1792,7 +1789,7 @@ export default function ProfileEditor({
                                 </button>
                                 <button
                                   type="button"
-                                  className="picker-icon-btn"
+                                  className="path-btn"
                                   onClick={() => void attachDflashFile()}
                                   title={t("f.polyDflash2PickFile")}
                                   aria-label={t("f.polyDflash2PickFile")}
@@ -1802,7 +1799,7 @@ export default function ProfileEditor({
                                 {draft.mtpDraftPath?.trim() && (
                                   <button
                                     type="button"
-                                    className="picker-icon-btn"
+                                    className="path-btn"
                                     onClick={() => {
                                       update("mtpDraftPath", undefined);
                                       setMtpDraftError(null);
@@ -1827,20 +1824,17 @@ export default function ProfileEditor({
                               hint={isPolystrataKvmem ? "--dmtp-dir" : "--dmtp"}
                               tooltip={isPolystrataKvmem ? t("f.dmtpDirTooltip") : t("f.polyDmtpDirTooltip")}
                             >
-                              <div className="picker-group">
-                                <div className="picker-display" title={draft.dmtpDir || "auto"}>
-                                  <i className="picker-ready-dot" />
-                                  <input
-                                    type="text"
-                                    value={draft.dmtpDir ?? "auto"}
-                                    placeholder="auto"
-                                    onChange={(e) => update("dmtpDir", e.target.value)}
-                                  />
-                                </div>
-                                <div className="picker-actions">
+                              <div className="file-path-input-shell" title={draft.dmtpDir || "auto"}>
+                                <input
+                                  type="text"
+                                  value={draft.dmtpDir ?? "auto"}
+                                  placeholder="auto"
+                                  onChange={(e) => update("dmtpDir", e.target.value)}
+                                />
+                                <div className="path-btns">
                                   <button
                                     type="button"
-                                    className="picker-icon-btn"
+                                    className="path-btn"
                                     onClick={() => void pickDmtpDirectory()}
                                     title={t("browse")}
                                     aria-label={t("browse")}
@@ -1850,7 +1844,7 @@ export default function ProfileEditor({
                                   {draft.dmtpDir && draft.dmtpDir.trim().toLowerCase() !== "auto" && (
                                     <button
                                       type="button"
-                                      className="picker-icon-btn"
+                                      className="path-btn"
                                       onClick={() => update("dmtpDir", "auto")}
                                       title={t("f.dmtpDirResetAuto")}
                                       aria-label={t("f.dmtpDirResetAuto")}
