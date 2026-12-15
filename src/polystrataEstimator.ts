@@ -51,6 +51,10 @@ export interface PolystrataTierEstimate {
   kvmemGenReserve: number;
   kvmemHostMib: number;
   kvmemSinkTokens: number;
+  kvmemRecentTokens: number;
+  kvmemCacheMinTokens: number;
+  kvmemSessions: number;
+  thinkingBudget: number;
   weightsMb: number;
   kvMb: number;
   /** 预估占用显存（MiB，按专家缓存动态填充至显存安全上限） */
@@ -173,6 +177,10 @@ function solveOriginalTier(
     kvmemGenReserve: 0,
     kvmemHostMib: 0,
     kvmemSinkTokens: 0,
+    kvmemRecentTokens: 0,
+    kvmemCacheMinTokens: 0,
+    kvmemSessions: 0,
+    thinkingBudget: 0,
     weightsMb: Math.round(weightsMb),
     kvMb: Math.round(kvMb),
     totalMb,
@@ -198,11 +206,17 @@ function solveKvmemTier(
   if (usableVramMb <= 2048) return null;
 
   const tightSixGb = vramMb <= 6656;
-  // KVMem 历史分页驻留 Host 内存，256K 上下文不额外占显存；三档全部拉满上下文，在 TPS 与 KV 精度 / 召回质量间取舍
+  // KVMem v0.20.poly2 历史分页驻留 Host 内存，256K 上下文不额外占显存：
+  // 极速档：16K/2K + Prefill 1024 + MTP=3 + 8K 思考预算 + 2 会话；
+  // 均衡/质量档：32K/4K + 8K 首尾保留(sink+recent) + CacheMin=2048 + 3 会话 + 16K 思考预算（质量档 Prefill 2048）
   const contextSize = clamp(Math.min(262144, nativeContext), MIN_CONTEXT, nativeContext);
   const kvmemBudget = tier === "fast" ? 16384 : 32768;
   const kvmemGenReserve = tier === "fast" ? 2048 : 4096;
-  const kvmemSinkTokens = tier === "fast" ? 0 : 10240;
+  const kvmemSinkTokens = tier === "fast" ? 0 : 8192;
+  const kvmemRecentTokens = tier === "fast" ? 0 : 8192;
+  const kvmemCacheMinTokens = tier === "fast" ? 0 : 2048;
+  const kvmemSessions = tier === "fast" ? 2 : 3;
+  const thinkingBudget = tier === "fast" ? 8192 : 16384;
 
   // 质量档按真实 GGUF KV 体积评估：F16 仅占用 <= 25% 可用显存（16GB+ 放宽至 35%）且留足专家空间时直接上无损 F16
   let kvDtype = "q8_0";
@@ -214,7 +228,9 @@ function solveKvmemTier(
     }
   }
 
-  const prefillChunk = tightSixGb ? 256 : 512;
+  const prefillChunk = tightSixGb
+    ? (tier === "quality" ? 1024 : 512)
+    : (tier === "quality" ? 2048 : 1024);
   const sysRamMb = hardware.systemRamMb && hardware.systemRamMb > 0 ? hardware.systemRamMb : 32768;
   const maxSafeHost = Math.max(8192, Math.floor((sysRamMb * 0.45) / 1024) * 1024);
   const rawHostMib = tier === "fast" ? (tightSixGb ? 8192 : 12288) : tier === "balanced" ? 16384 : 24576;
@@ -248,12 +264,16 @@ function solveKvmemTier(
     polyCacheBias: useExpertTuning ? cacheBias : 0,
     polyTailSkip: useExpertTuning ? tailSkip : 0,
     polyDeferRank: useExpertTuning ? deferRank : -1,
-    draftTokens: tier === "fast" ? 3 : 2,
+    draftTokens: 3,
     ngramDraftTokens: 0,
     kvmemBudget,
     kvmemGenReserve,
     kvmemHostMib,
     kvmemSinkTokens,
+    kvmemRecentTokens,
+    kvmemCacheMinTokens,
+    kvmemSessions,
+    thinkingBudget,
     weightsMb: Math.round(weightsMb),
     kvMb: Math.round(kvMb),
     totalMb,
@@ -327,7 +347,11 @@ export function applyPolystrataEstimate(
         kvmemGenReserve: estimate.kvmemGenReserve,
         kvmemHostMib: estimate.kvmemHostMib,
         kvmemSinkTokens: estimate.kvmemSinkTokens > 0 ? estimate.kvmemSinkTokens : undefined,
-        kvmemSessions: 2,
+        kvmemRecentTokens: estimate.kvmemRecentTokens > 0 ? estimate.kvmemRecentTokens : undefined,
+        kvmemCacheMinTokens: estimate.kvmemCacheMinTokens > 0 ? estimate.kvmemCacheMinTokens : undefined,
+        kvmemSessions: estimate.kvmemSessions > 0 ? estimate.kvmemSessions : 2,
+        reasoningBudget: estimate.thinkingBudget > 0 ? estimate.thinkingBudget : base.reasoningBudget,
+        reasoningCloseRetry: true,
         defaultMaxTokens: 0,
       }
       : {}),

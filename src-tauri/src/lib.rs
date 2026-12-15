@@ -635,6 +635,29 @@ pub(crate) fn find_split_group_impl(path: &Path) -> Option<DetectedSplitGroup> {
     })
 }
 
+/// 聚合分卷信息并把外置挂载的 PLE / N-gram 文件字节数计入 total_bytes（自动去重避免重复统计）
+pub(crate) fn find_split_group_with_ple(path: &Path, ple_path: Option<&Path>) -> Option<DetectedSplitGroup> {
+    let mut group = find_split_group_impl(path)?;
+    if let Some(ple) = ple_path {
+        if ple.is_file() {
+            let norm = |p: &Path| {
+                p.to_string_lossy()
+                    .trim()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+            };
+            let ple_key = norm(ple);
+            let already_counted = group.parts.iter().any(|part| norm(Path::new(part)) == ple_key);
+            if !already_counted {
+                if let Ok(meta) = fs::metadata(ple) {
+                    group.total_bytes = group.total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    Some(group)
+}
+
 fn read_gguf_meta(path: &str) -> GgufMeta {
     let empty = GgufMeta {
         architecture: String::new(),
@@ -1349,11 +1372,18 @@ fn ninfer_text_weights(value: &serde_json::Value) -> u64 {
 }
 
 #[tauri::command]
-async fn find_split_group(path: String) -> Option<DetectedSplitGroup> {
-    tauri::async_runtime::spawn_blocking(move || find_split_group_impl(Path::new(&path)))
-        .await
-        .ok()
-        .flatten()
+async fn find_split_group(path: String, ple_path: Option<String>) -> Option<DetectedSplitGroup> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed_ple = ple_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        find_split_group_with_ple(Path::new(&path), trimmed_ple.as_deref())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// 读取 .basalt 单容器头部与 `meta` JSON 段（魔数 BASALTMF，64 KiB 头，返回 `(meta_json, section_sizes)`）。

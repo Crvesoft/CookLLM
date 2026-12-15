@@ -282,10 +282,13 @@ export function splitInfoFromGroup(group: DetectedSplitGroup): ModelSplitInfo {
   };
 }
 
-/** 探测指定路径是否为分卷 GGUF 模型，并自动收集同目录下所有分卷文件与缺失情况 */
-export async function findSplitGroup(path: string): Promise<DetectedSplitGroup | null> {
+/** 探测指定路径是否为分卷 GGUF 模型，并自动收集同目录下所有分卷文件与缺失情况（传入 plePath 时将外置 PLE 文件体积并入 totalBytes） */
+export async function findSplitGroup(path: string, plePath?: string | null): Promise<DetectedSplitGroup | null> {
   if (!isTauri()) return null;
-  return invoke<DetectedSplitGroup | null>("find_split_group", { path });
+  return invoke<DetectedSplitGroup | null>("find_split_group", {
+    path,
+    plePath: plePath?.trim() || null,
+  });
 }
 
 export interface LinkSplitShardResult {
@@ -327,6 +330,7 @@ export async function linkSplitShard(input: {
 export interface PreparePleMountResult {
   removedHardlink?: string | null;
   hasStandaloneTrailingShard: boolean;
+  pleSizeBytes?: number;
   group?: DetectedSplitGroup | null;
 }
 

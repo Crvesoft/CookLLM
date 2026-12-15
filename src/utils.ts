@@ -1862,6 +1862,7 @@ export function matchesInferenceFilter(
 export function specAlgorithmLabel(backend?: string | null): string | null {
   switch (backend) {
     case "mtp": return "MTP";
+    case "dmtp": return "DMTP";
     case "dflash": return "DFlash";
     case "dflash2": return "DFlash 2";
     default: return null;

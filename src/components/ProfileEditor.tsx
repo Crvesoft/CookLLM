@@ -1,7 +1,7 @@
 import { Check, Copy, Cpu, Eye, EyeOff, FolderOpen, HelpCircle, KeyRound, Save, SlidersHorizontal, Star, X, Zap } from "lucide-react";
 import { useI18n } from "../i18n";
 import { useRef, useState, type ChangeEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { pickFiles } from "../tauri";
+import { pickDirectory, pickFiles } from "../tauri";
 import type { LlamaEngine, ModelAsset, Profile } from "../types";
 import { fileName, cn, copyTextToClipboard, detectEngineType } from "../utils";
 
@@ -183,7 +183,7 @@ export default function ProfileEditor({
   const update = <K extends keyof Profile>(key: K, value: Profile[K]) => setDraft((current) => ({ ...current, [key]: value }));
   const number = (key: keyof Profile) => (event: ChangeEvent<HTMLInputElement>) => update(key, Number(event.target.value) as never);
   const select = (key: keyof Profile) => (event: ChangeEvent<HTMLSelectElement>) => update(key, event.target.value as never);
-  const specMode: "none" | "mtp" | "dflash" | "draft" = draft.specType ?? (
+  const specMode: "none" | "mtp" | "dmtp" | "dflash" | "draft" = draft.specType ?? (
     draft.mtp ? "mtp" : draft.mtpDraftPath !== undefined && draft.mtpDraftPath !== null ? "draft" : "none"
   );
   const ninferSpecHint =
@@ -192,12 +192,28 @@ export default function ProfileEditor({
         : draft.ninferSpecType === "dflash" ? "--spec dflash"
           : "--spec mtp";
 
-  const changeSpecMode = (next: "none" | "mtp" | "dflash" | "draft") => {
+  const changeSpecMode = (next: "none" | "mtp" | "dmtp" | "dflash" | "draft") => {
     setMtpDraftError(null);
     if (next === "none") {
       setDraft((cur) => ({ ...cur, specType: "none", mtp: false, mtpDraftPath: undefined }));
     } else if (next === "mtp") {
-      setDraft((cur) => ({ ...cur, specType: "mtp", mtp: true, mtpDraftPath: undefined }));
+      setDraft((cur) => ({
+        ...cur,
+        specType: "mtp",
+        mtp: true,
+        mtpDraftPath: undefined,
+        ...(isPolystrataKvmem ? { draftTokens: Math.min(3, Math.max(1, cur.draftTokens ?? 3)) } : {}),
+      }));
+    } else if (next === "dmtp") {
+      setDraft((cur) => ({
+        ...cur,
+        specType: "dmtp",
+        mtp: false,
+        mtpDraftPath: undefined,
+        dmtpDir: cur.dmtpDir?.trim() || "auto",
+        dmtpWeights: cur.dmtpWeights || "auto",
+        draftTokens: cur.draftTokens && cur.draftTokens >= 1 && cur.draftTokens <= 7 ? cur.draftTokens : 7,
+      }));
     } else if (next === "dflash") {
       setDraft((cur) => ({
         ...cur,
@@ -213,7 +229,18 @@ export default function ProfileEditor({
         mtp: false,
         mtpDraftPath: cur.mtpDraftPath ?? "",
         specDraftNMax: cur.specDraftNMax && cur.specDraftNMax > 0 ? cur.specDraftNMax : 3,
+        ...(isPolystrataKvmem ? { draftTokens: Math.min(3, Math.max(1, cur.draftTokens ?? 3)) } : {}),
       }));
+    }
+  };
+
+  const pickDmtpDirectory = async () => {
+    setMtpDraftError(null);
+    try {
+      const dir = await pickDirectory();
+      if (dir) update("dmtpDir", dir);
+    } catch (error) {
+      setMtpDraftError(error instanceof Error ? error.message : String(error));
     }
   };
 
@@ -761,6 +788,36 @@ export default function ProfileEditor({
                       }}
                     />
                   </Field>
+                  <Field label={t("f.kvmemRecentTokens")} hint="--recent" tooltip={t("f.kvmemRecentTokensTooltip")}>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1024"
+                      value={draft.kvmemRecentTokens && draft.kvmemRecentTokens > 0 ? draft.kvmemRecentTokens : ""}
+                      placeholder="auto"
+                      onChange={(e) => {
+                        const val = e.target.value.trim();
+                        if (val === "") { update("kvmemRecentTokens", undefined); return; }
+                        const num = Number(val);
+                        if (Number.isFinite(num)) update("kvmemRecentTokens", num > 0 ? Math.trunc(num) : undefined);
+                      }}
+                    />
+                  </Field>
+                  <Field label={t("f.kvmemCacheMinTokens")} hint="--cache-min-tokens" tooltip={t("f.kvmemCacheMinTokensTooltip")}>
+                    <input
+                      type="number"
+                      min="0"
+                      step="512"
+                      value={draft.kvmemCacheMinTokens && draft.kvmemCacheMinTokens > 0 ? draft.kvmemCacheMinTokens : ""}
+                      placeholder="0"
+                      onChange={(e) => {
+                        const val = e.target.value.trim();
+                        if (val === "") { update("kvmemCacheMinTokens", undefined); return; }
+                        const num = Number(val);
+                        if (Number.isFinite(num)) update("kvmemCacheMinTokens", num > 0 ? Math.trunc(num) : undefined);
+                      }}
+                    />
+                  </Field>
                   <Field label={t("f.kvmemHostMib")} hint="--host-mib">
                     <input type="number" min="1024" step="1024" value={draft.kvmemHostMib ?? 12288} onChange={number("kvmemHostMib")} />
                   </Field>
@@ -1175,6 +1232,15 @@ export default function ProfileEditor({
                     inactiveLabel={t("f.toggleDisabled")}
                   />
                 </Field>
+                <Field label={t("f.reasoningCloseRetry")} hint="--reasoning-close-retry" tooltip={t("f.reasoningCloseRetryTooltip")}>
+                  <ToggleBox
+                    checked={draft.reasoningCloseRetry ?? true}
+                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
+                    onChange={(next) => update("reasoningCloseRetry", next)}
+                    activeLabel={t("f.toggleEnabled")}
+                    inactiveLabel={t("f.toggleDisabled")}
+                  />
+                </Field>
               </div>
             ) : (
               <div className="form-grid three">
@@ -1438,7 +1504,7 @@ export default function ProfileEditor({
                     {visionError && <p className="import-error">{visionError}</p>}
                   </Field>
                 </div>
-                <div className="form-grid two">
+                <div className="form-grid three">
                   <Field label={t("f.visionResidency")} hint="--vision-device / --vision-elastic" tooltip={t("f.polyVisionResidencyTooltip")}>
                     {(() => {
                       const rawPlacement = (draft.noMmprojOffload || draft.visionCpu || draft.visionResidency === "cpu")
@@ -1483,6 +1549,23 @@ export default function ProfileEditor({
                         if (val === "") { update("visionMaxMerged", undefined); return; }
                         const num = Number(val);
                         if (Number.isFinite(num)) update("visionMaxMerged", Math.min(16384, Math.max(1, Math.trunc(num))));
+                      }}
+                    />
+                  </Field>
+                  <Field label={t("f.visionIdleSeconds")} hint="--vision-idle-s" tooltip={t("f.visionIdleSecondsTooltip")}>
+                    <input
+                      type="number"
+                      min="0"
+                      max="3600"
+                      step="15"
+                      disabled={!draft.mmprojPath?.trim() || draft.visionResidency === "resident"}
+                      value={draft.visionIdleSeconds && draft.visionIdleSeconds > 0 ? draft.visionIdleSeconds : ""}
+                      placeholder="120"
+                      onChange={(e) => {
+                        const val = e.target.value.trim();
+                        if (val === "") { update("visionIdleSeconds", undefined); return; }
+                        const num = Number(val);
+                        if (Number.isFinite(num)) update("visionIdleSeconds", num > 0 ? Math.min(3600, Math.trunc(num)) : undefined);
                       }}
                     />
                   </Field>
@@ -1562,37 +1645,42 @@ export default function ProfileEditor({
             ) : isPolystrata ? (
               <div className="section-grid-stack">
                 {(() => {
-                  const polySpec: "none" | "mtp" | "draft" =
-                    specMode === "draft" || specMode === "dflash"
-                      ? "draft"
-                      : specMode === "mtp"
-                        ? "mtp"
-                        : "none";
+                  const polySpec: "none" | "mtp" | "dmtp" | "draft" =
+                    specMode === "dmtp" && isPolystrataKvmem
+                      ? "dmtp"
+                      : specMode === "draft" || specMode === "dflash"
+                        ? "draft"
+                        : specMode === "mtp"
+                          ? "mtp"
+                          : "none";
+                  const maxKvmemDrafts = polySpec === "dmtp" ? 7 : 3;
+                  const defaultKvmemDrafts = polySpec === "dmtp" ? 7 : 3;
                   return (
                     <>
                       <div className={polySpec !== "none" ? (isPolystrataKvmem ? "form-grid two" : "form-grid three") : "form-grid"}>
-                        <Field label={t("f.specMode")} hint={isPolystrataKvmem ? "--mtp-drafts" : "--draft-model / --no-draft"}>
+                        <Field label={t("f.specMode")} hint={isPolystrataKvmem ? "--draft-method / --mtp-drafts" : "--draft-model / --no-draft"}>
                           <select
                             value={polySpec}
                             onChange={(e) => {
-                              const next = e.target.value as "none" | "mtp" | "draft";
+                              const next = e.target.value as "none" | "mtp" | "dmtp" | "draft";
                               changeSpecMode(next);
                               update("specMtp", next !== "none");
                             }}
                           >
                             <option value="none">{t("spec.off")}</option>
                             <option value="mtp">{t("spec.builtin")}</option>
-                            <option value="draft">{t("spec.external")}</option>
+                            {isPolystrataKvmem && <option value="dmtp">{t("spec.dmtp")}</option>}
+                            <option value="draft">{isPolystrataKvmem ? t("spec.externalOrMtp") : t("spec.external")}</option>
                           </select>
                         </Field>
                         {isPolystrataKvmem && polySpec !== "none" && (
-                          <Field label={t("f.draftTokens")} hint="--mtp-drafts (1-3)">
+                          <Field label={t("f.draftTokens")} hint={`--mtp-drafts (1-${maxKvmemDrafts})`}>
                             <input
                               type="number"
                               min="1"
-                              max="3"
+                              max={maxKvmemDrafts}
                               step="1"
-                              value={Math.min(3, Math.max(1, draft.draftTokens ?? 2))}
+                              value={Math.min(maxKvmemDrafts, Math.max(1, draft.draftTokens ?? defaultKvmemDrafts))}
                               onChange={number("draftTokens")}
                             />
                           </Field>
@@ -1622,9 +1710,72 @@ export default function ProfileEditor({
                           </>
                         )}
                       </div>
+                      {isPolystrataKvmem && polySpec === "dmtp" && (
+                        <>
+                          <div className="form-grid">
+                            <Field label={t("f.dmtpDir")} hint="--dmtp-dir" tooltip={t("f.dmtpDirTooltip")}>
+                              <div className="picker-group">
+                                <div className="picker-display" title={draft.dmtpDir || "auto"}>
+                                  <i className="picker-ready-dot" />
+                                  <input
+                                    type="text"
+                                    value={draft.dmtpDir ?? "auto"}
+                                    placeholder="auto"
+                                    onChange={(e) => update("dmtpDir", e.target.value)}
+                                  />
+                                </div>
+                                <div className="picker-actions">
+                                  <button
+                                    type="button"
+                                    className="picker-icon-btn"
+                                    onClick={() => void pickDmtpDirectory()}
+                                    title={t("browse")}
+                                    aria-label={t("browse")}
+                                  >
+                                    <FolderOpen size={15} />
+                                  </button>
+                                  {draft.dmtpDir && draft.dmtpDir.trim().toLowerCase() !== "auto" && (
+                                    <button
+                                      type="button"
+                                      className="picker-icon-btn"
+                                      onClick={() => update("dmtpDir", "auto")}
+                                      title={t("f.dmtpDirResetAuto")}
+                                      aria-label={t("f.dmtpDirResetAuto")}
+                                    >
+                                      <X size={15} />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              {mtpDraftError && <p className="import-error">{mtpDraftError}</p>}
+                            </Field>
+                          </div>
+                          <div className="form-grid two">
+                            <Field label={t("f.dmtpWeights")} hint="--dmtp-weights" tooltip={t("f.dmtpWeightsTooltip")}>
+                              <select
+                                value={draft.dmtpWeights || "auto"}
+                                onChange={(e) => update("dmtpWeights", e.target.value as Profile["dmtpWeights"])}
+                              >
+                                <option value="auto">{t("f.dmtpWeightsAuto")}</option>
+                                <option value="nvfp4">nvfp4 (RTX 50 / Blackwell)</option>
+                                <option value="q8">q8 (RTX 30/40 · AMD HIP)</option>
+                                <option value="bf16">bf16</option>
+                              </select>
+                            </Field>
+                            <Field label={t("f.dmtpFullWindow")} hint="--dmtp-full-window" tooltip={t("f.dmtpFullWindowTooltip")}>
+                              <input
+                                type="text"
+                                value={draft.dmtpFullWindow ?? ""}
+                                placeholder="auto"
+                                onChange={(e) => update("dmtpFullWindow", e.target.value.trim() || undefined)}
+                              />
+                            </Field>
+                          </div>
+                        </>
+                      )}
                       {polySpec === "draft" && (
                         <div className="form-grid">
-                          <Field label={t("f.draftModelPath")} hint="--draft-model">
+                          <Field label={isPolystrataKvmem ? t("f.externalMtpOrDraftPath") : t("f.draftModelPath")} hint="--draft-model">
                             <PickerGroup
                               value={draft.mtpDraftPath ?? ""}
                               placeholder={t("filePicker.externalPlaceholder")}
@@ -1638,6 +1789,26 @@ export default function ProfileEditor({
                               }}
                             />
                             {mtpDraftError && <p className="import-error">{mtpDraftError}</p>}
+                          </Field>
+                        </div>
+                      )}
+                      {isPolystrataKvmem && polySpec !== "none" && (
+                        <div className="form-grid two">
+                          <Field label={t("f.draftScreen")} hint="--draft-screen" tooltip={t("f.draftScreenTooltip")}>
+                            <ToggleBox
+                              checked={Boolean(draft.draftScreen)}
+                              onChange={(next) => update("draftScreen", next)}
+                              activeLabel={t("f.toggleEnabled")}
+                              inactiveLabel={t("f.toggleDisabled")}
+                            />
+                          </Field>
+                          <Field label={t("f.leviathan")} hint="--leviathan" tooltip={t("f.leviathanTooltip")}>
+                            <ToggleBox
+                              checked={Boolean(draft.leviathan)}
+                              onChange={(next) => update("leviathan", next)}
+                              activeLabel={t("f.toggleEnabled")}
+                              inactiveLabel={t("f.toggleDisabled")}
+                            />
                           </Field>
                         </div>
                       )}
@@ -1877,7 +2048,7 @@ export default function ProfileEditor({
                         kvDtype: (isPolystrataKvmem ? POLYSTRATA_KVMEM_KV_TYPES : POLYSTRATA_KV_TYPES).includes((draft.kvDtype || "").toLowerCase())
                           ? (draft.kvDtype || "q8_0").toLowerCase()
                           : "q8_0",
-                        prefillChunk: draft.prefillChunk ?? 512,
+                        prefillChunk: draft.prefillChunk ?? (isPolystrataKvmem ? 1024 : 512),
                         deviceIndex: draft.deviceIndex ?? 0,
                         vramReserveMib: typeof draft.vramReserveMib === "number" && Number.isFinite(draft.vramReserveMib)
                           ? Math.max(isPolystrataKvmem ? 256 : 0, Math.trunc(draft.vramReserveMib))
@@ -1899,14 +2070,40 @@ export default function ProfileEditor({
                         kvmemSinkTokens: typeof draft.kvmemSinkTokens === "number" && Number.isFinite(draft.kvmemSinkTokens) && draft.kvmemSinkTokens > 0
                           ? Math.trunc(draft.kvmemSinkTokens)
                           : undefined,
+                        kvmemRecentTokens: isPolystrataKvmem && typeof draft.kvmemRecentTokens === "number" && Number.isFinite(draft.kvmemRecentTokens) && draft.kvmemRecentTokens > 0
+                          ? Math.trunc(draft.kvmemRecentTokens)
+                          : undefined,
+                        kvmemCacheMinTokens: isPolystrataKvmem && typeof draft.kvmemCacheMinTokens === "number" && Number.isFinite(draft.kvmemCacheMinTokens) && draft.kvmemCacheMinTokens > 0
+                          ? Math.trunc(draft.kvmemCacheMinTokens)
+                          : undefined,
                         kvmemHostMib: draft.kvmemHostMib ?? 12288,
                         kvmemSessions: Math.min(16, Math.max(1, Math.trunc(draft.kvmemSessions ?? 2))),
-                        specType: specMode === "draft" || specMode === "dflash" ? "draft" : specMode === "mtp" ? "mtp" : "none",
+                        specType:
+                          isPolystrataKvmem && specMode === "dmtp"
+                            ? "dmtp"
+                            : specMode === "draft" || specMode === "dflash"
+                              ? "draft"
+                              : specMode === "mtp"
+                                ? "mtp"
+                                : "none",
                         specMtp: specMode !== "none",
                         mtp: specMode === "mtp",
                         draftTokens: isPolystrataKvmem
-                          ? Math.min(3, Math.max(1, Math.trunc(draft.draftTokens ?? 2)))
+                          ? (specMode === "dmtp"
+                            ? Math.min(7, Math.max(1, Math.trunc(draft.draftTokens ?? 7)))
+                            : Math.min(3, Math.max(1, Math.trunc(draft.draftTokens ?? 3))))
                           : Math.min(32, Math.max(1, Math.trunc(draft.draftTokens ?? 8))),
+                        dmtpDir: isPolystrataKvmem && specMode === "dmtp"
+                          ? (draft.dmtpDir?.trim() || "auto")
+                          : undefined,
+                        dmtpWeights: isPolystrataKvmem && specMode === "dmtp"
+                          ? (draft.dmtpWeights || "auto")
+                          : undefined,
+                        dmtpFullWindow: isPolystrataKvmem && specMode === "dmtp"
+                          ? (draft.dmtpFullWindow?.trim() || undefined)
+                          : undefined,
+                        draftScreen: isPolystrataKvmem && specMode !== "none" ? Boolean(draft.draftScreen) : undefined,
+                        leviathan: isPolystrataKvmem && specMode !== "none" ? Boolean(draft.leviathan) : undefined,
                         ngramDraftTokens: isPolystrataKvmem
                           ? undefined
                           : Math.min(32, Math.max(0, Math.trunc(draft.ngramDraftTokens ?? 3))),
@@ -1916,6 +2113,7 @@ export default function ProfileEditor({
                             : 0)
                           : (draft.defaultMaxTokens && draft.defaultMaxTokens > 0 ? Math.trunc(draft.defaultMaxTokens) : 4096),
                         preserveThinking: draft.preserveThinking ?? true,
+                        reasoningCloseRetry: isPolystrataKvmem ? (draft.reasoningCloseRetry ?? true) : undefined,
                         ...(isPolystrataKvmem
                           ? (() => {
                             const residency = !draft.mmprojPath?.trim()
@@ -1932,6 +2130,10 @@ export default function ProfileEditor({
                               visionMaxMerged:
                                 draft.mmprojPath?.trim() && typeof draft.visionMaxMerged === "number" && Number.isFinite(draft.visionMaxMerged) && draft.visionMaxMerged > 0
                                   ? Math.min(16384, Math.trunc(draft.visionMaxMerged))
+                                  : undefined,
+                              visionIdleSeconds:
+                                draft.mmprojPath?.trim() && residency !== "resident" && typeof draft.visionIdleSeconds === "number" && Number.isFinite(draft.visionIdleSeconds) && draft.visionIdleSeconds > 0
+                                  ? Math.min(3600, Math.trunc(draft.visionIdleSeconds))
                                   : undefined,
                             };
                           })()

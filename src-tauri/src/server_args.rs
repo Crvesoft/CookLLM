@@ -1129,6 +1129,17 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         let device_index = profile.device_index.unwrap_or(0) as usize;
         let is_qwen4 = model.architecture.eq_ignore_ascii_case("qwen4exp")
             || model.architecture.to_ascii_lowercase().contains("qwen4");
+        // 读取一次 server.py 源码做能力探测，兼顾 v0.20.poly2+ 新特性与旧版 KVMem PolyStrata 兼容
+        let server_py_src = std::fs::read_to_string(&server_py).unwrap_or_default();
+        let supports_dmtp = server_py_src.contains("--dmtp-dir");
+        let supports_recent = server_py_src.contains("--recent");
+        let supports_cache_min = server_py_src.contains("--cache-min-tokens");
+        let supports_reasoning_close_retry = server_py_src.contains("--reasoning-close-retry");
+        let supports_draft_screen = server_py_src.contains("--draft-screen");
+        let supports_leviathan = server_py_src.contains("--leviathan");
+        let supports_external_mtp_gguf = server_py_src.contains("external_mtp_gguf");
+        let supports_vision_elastic = server_py_src.contains("--vision-elastic");
+        let supports_vision_idle = server_py_src.contains("--vision-idle-s");
 
         // 拆分 extra_args：首个 `--` 之前为 server.py wrapper 参数，之后为透传给 strata-poly 的原生 worker 参数
         let (wrapper_extra, worker_extra): (&[String], &[String]) =
@@ -1297,13 +1308,29 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         if !has_wrapper_arg("--reserve") {
             cmd.arg("--reserve").arg(aligned_reserve.to_string());
         }
+        let mut aligned_sink_val = 0u32;
         if !has_wrapper_arg("--sink") {
             if let Some(sink) = profile.kvmem_sink_tokens.filter(|&n| n > 0) {
                 let max_sink = aligned_budget.saturating_sub(32);
                 if max_sink >= 32 {
                     let aligned_sink = ((sink / 32) * 32).clamp(32, max_sink);
+                    aligned_sink_val = aligned_sink;
                     cmd.arg("--sink").arg(aligned_sink.to_string());
                 }
+            }
+        }
+        if supports_recent && !has_wrapper_arg("--recent") {
+            if let Some(recent) = profile.kvmem_recent_tokens.filter(|&n| n > 0) {
+                let max_recent = aligned_budget.saturating_sub(aligned_sink_val).saturating_sub(32);
+                if max_recent >= 32 {
+                    let aligned_recent = ((recent / 32) * 32).clamp(32, max_recent);
+                    cmd.arg("--recent").arg(aligned_recent.to_string());
+                }
+            }
+        }
+        if supports_cache_min && !has_wrapper_arg("--cache-min-tokens") {
+            if let Some(cache_min) = profile.kvmem_cache_min_tokens.filter(|&n| n > 0) {
+                cmd.arg("--cache-min-tokens").arg(cache_min.to_string());
             }
         }
         if !has_wrapper_arg("--host-mib") {
@@ -1312,7 +1339,13 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         }
         if !has_wrapper_arg("--prefill") {
             let prefill = profile.prefill_chunk.unwrap_or_else(|| {
-                if profile.batch_size > 0 { profile.batch_size } else { 512 }
+                if profile.batch_size > 0 {
+                    profile.batch_size
+                } else if supports_dmtp {
+                    1024
+                } else {
+                    512
+                }
             });
             cmd.arg("--prefill").arg(prefill.max(1).to_string());
         }
@@ -1356,30 +1389,122 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             cmd.arg("--kv-type").arg(kv_type);
         }
 
-        // 6. 投机采样（none 关闭 / mtp 内置 MTP / draft 外置草稿 dSpark，草稿上限 1..3）
-        if is_qwen4 && resolved_spec_mode == "draft" {
+        // 6. 投机采样（none 关闭 / mtp 内置 MTP 1..3 / dmtp Qwen4 DMTP 1..7 / draft 外置草稿或同架构外部 MTP GGUF）
+        if is_qwen4 && resolved_spec_mode == "draft" && !supports_external_mtp_gguf {
             return Err(
-                "Qwen4 在 KVMem PolyStrata 下使用内置 MTP 投机解码，不支持外置草稿模型（--draft-model）；请改选「内置 MTP」或「关闭」"
+                "当前 KVMem PolyStrata 版本暂不支持 Qwen4 外置 MTP GGUF 覆盖（需升级至 v0.20.poly2 及以上）；请升级引擎或改选「内置 MTP / DMTP」"
                     .into(),
             );
         }
-        let spec_enabled = resolved_spec_mode == "mtp" || resolved_spec_mode == "draft";
-        let mtp_drafts = if spec_enabled {
-            profile
-                .draft_tokens
-                .unwrap_or_else(|| if profile.spec_draft_n_max > 0 { profile.spec_draft_n_max } else { 2 })
-                .clamp(1, 3)
-        } else {
-            0
-        };
+        if resolved_spec_mode == "dmtp" {
+            if !supports_dmtp {
+                return Err(
+                    "当前 KVMem PolyStrata 版本暂不支持 DMTP 投机解码（需升级至 v0.20.poly2 及以上）；请升级引擎或改选「内置 MTP」"
+                        .into(),
+                );
+            }
+            if concurrency > 1 {
+                return Err(
+                    "DMTP 投机解码仅支持单并发模式，请将预设中的「并发槽位」调整为 1 后重试".into(),
+                );
+            }
+        }
+        let spec_enabled = resolved_spec_mode == "mtp"
+            || resolved_spec_mode == "dmtp"
+            || resolved_spec_mode == "draft";
+        let mtp_drafts = resolve_kvmem_poly_drafts(
+            resolved_spec_mode,
+            profile.draft_tokens,
+            profile.spec_draft_n_max,
+            supports_dmtp,
+        );
         if !has_wrapper_arg("--mtp-drafts") {
             cmd.arg("--mtp-drafts").arg(mtp_drafts.to_string());
+        }
+        if resolved_spec_mode == "dmtp" {
+            if !has_wrapper_arg("--draft-method") {
+                cmd.arg("--draft-method").arg("dmtp");
+            }
+            if !has_wrapper_arg("--dmtp-dir") {
+                let dmtp_raw = profile
+                    .dmtp_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("auto");
+                if dmtp_raw.eq_ignore_ascii_case("auto") {
+                    cmd.arg("--dmtp-dir").arg("auto");
+                } else {
+                    ensure_ascii_path("DMTP 草稿权重目录", dmtp_raw)?;
+                    let dmtp_path = std::path::Path::new(dmtp_raw);
+                    if !dmtp_path.is_dir() || !dmtp_path.join("config.json").is_file() {
+                        return Err(format!(
+                            "DMTP 权重目录无效（缺少 config.json）：{dmtp_raw}"
+                        ));
+                    }
+                    let has_safetensors = dmtp_path.join("model.safetensors").is_file()
+                        || std::fs::read_dir(dmtp_path)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|e| {
+                                let p = e.path();
+                                p.is_file()
+                                    && p.extension()
+                                        .and_then(|ext| ext.to_str())
+                                        .map(|ext| ext.eq_ignore_ascii_case("safetensors"))
+                                        .unwrap_or(false)
+                            });
+                    if !has_safetensors {
+                        return Err(format!(
+                            "DMTP 权重目录缺少 .safetensors 权重文件：{dmtp_raw}"
+                        ));
+                    }
+                    cmd.arg("--dmtp-dir").arg(dmtp_raw);
+                }
+            }
+            if !has_wrapper_arg("--dmtp-weights") {
+                if let Some(raw_w) = profile.dmtp_weights.as_deref().map(str::trim) {
+                    let w = raw_w.to_ascii_lowercase();
+                    if matches!(w.as_str(), "nvfp4" | "q8" | "bf16") {
+                        cmd.arg("--dmtp-weights").arg(w);
+                    }
+                }
+            }
+            if !has_wrapper_arg("--dmtp-full-window") {
+                if let Some(raw_fw) = profile
+                    .dmtp_full_window
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let fw = raw_fw.to_ascii_lowercase();
+                    if fw == "auto" || fw.chars().all(|c| c.is_ascii_digit()) {
+                        cmd.arg("--dmtp-full-window").arg(fw);
+                    }
+                }
+            }
         }
         if resolved_spec_mode == "draft" {
             if let Some(draft) = mtp_draft_path {
                 if !has_wrapper_arg("--draft-model") {
                     cmd.arg("--draft-model").arg(draft);
                 }
+            }
+        }
+        if spec_enabled && mtp_drafts > 0 {
+            if profile.draft_screen == Some(true)
+                && supports_draft_screen
+                && !has_wrapper_arg("--draft-screen")
+            {
+                cmd.arg("--draft-screen");
+            }
+            if profile.leviathan == Some(true)
+                && supports_leviathan
+                && !has_wrapper_arg("--leviathan")
+            {
+                cmd.arg("--leviathan");
             }
         }
 
@@ -1421,6 +1546,14 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                     cmd.arg("--no-preserve-thinking");
                 }
             }
+            if supports_reasoning_close_retry
+                && !has_wrapper_arg("--reasoning-close-retry")
+                && !has_wrapper_arg("--no-reasoning-close-retry")
+            {
+                if profile.reasoning_close_retry == Some(false) {
+                    cmd.arg("--no-reasoning-close-retry");
+                }
+            }
         }
 
         // 8. 自定义 Jinja 对话模板
@@ -1452,10 +1585,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                                 .into(),
                         );
                     }
-                    let supports_elastic = std::fs::read_to_string(&server_py)
-                        .map(|s| s.contains("--vision-elastic"))
-                        .unwrap_or(false);
-                    if !supports_elastic {
+                    if !supports_vision_elastic {
                         return Err(
                             "当前 KVMem PolyStrata 版本暂不支持 GPU Overlay 视觉（需升级至 v0.20.poly1 及以上），请升级引擎或改用 GPU 常驻 / CPU 模式"
                                 .into(),
@@ -1480,6 +1610,14 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                     .arg("--vision-device").arg(vision_device);
                 if vision_residency == "overlay" && !has_wrapper_arg("--vision-elastic") {
                     cmd.arg("--vision-elastic");
+                }
+                if supports_vision_idle
+                    && (vision_residency == "overlay" || vision_residency == "cpu")
+                    && !has_wrapper_arg("--vision-idle-s")
+                {
+                    if let Some(idle_s) = profile.vision_idle_seconds.filter(|&s| s > 0) {
+                        cmd.arg("--vision-idle-s").arg(idle_s.to_string());
+                    }
                 }
                 if let Some(max_tokens) = profile.vision_max_merged {
                     if max_tokens > 0 && !has_wrapper_arg("--vision-tokens") {
@@ -1568,7 +1706,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 }
             }
         }
-        // Windows CUDA 默认启用官方弹性专家显存借用（稳态 Decode 阶段将空闲 Prefill 工作区借给 GPU 专家缓存）
+        // Windows CUDA 默认启用官方弹性专家显存借用（v0.20.poly2+ 使用自适应 auto，旧版回退 128 MiB）
         if !is_hip
             && resolved_spec_mode != "draft"
             && !has_worker_arg("--elastic-experts")
@@ -1577,7 +1715,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             final_worker_args.push("--elastic-experts-headroom".into());
             if !has_worker_arg("--elastic-headroom-mib") {
                 final_worker_args.push("--elastic-headroom-mib".into());
-                final_worker_args.push("128".into());
+                final_worker_args.push(resolve_kvmem_poly_elastic_headroom(supports_dmtp).into());
             }
             if !has_worker_arg("--elastic-physical-reserve-mib") {
                 final_worker_args.push("--elastic-physical-reserve-mib".into());
@@ -2544,10 +2682,61 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
     })
 }
 
+/// 解析 KVMem PolyStrata 的有效草稿步数：
+/// - `dmtp`：1..7（默认 7）；
+/// - `mtp` / `draft`：1..3（v0.20.poly2+ 默认 3，旧版默认 2）；
+/// - `none`：0。
+fn resolve_kvmem_poly_drafts(
+    spec_mode: &str,
+    draft_tokens: Option<u32>,
+    spec_draft_n_max: u32,
+    supports_dmtp: bool,
+) -> u32 {
+    match spec_mode {
+        "dmtp" => draft_tokens
+            .unwrap_or_else(|| if spec_draft_n_max > 0 { spec_draft_n_max } else { 7 })
+            .clamp(1, 7),
+        "mtp" | "draft" => draft_tokens
+            .unwrap_or_else(|| {
+                if spec_draft_n_max > 0 {
+                    spec_draft_n_max
+                } else if supports_dmtp {
+                    3
+                } else {
+                    2
+                }
+            })
+            .clamp(1, 3),
+        _ => 0,
+    }
+}
+
+/// 解析 Windows CUDA 弹性显存借用预留策略：v0.20.poly2+ 使用官方自适应 `auto`，旧版回退 `128`。
+fn resolve_kvmem_poly_elastic_headroom(supports_dmtp: bool) -> &'static str {
+    if supports_dmtp { "auto" } else { "128" }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::collect_polystrata_lib_dirs;
+    use super::{
+        collect_polystrata_lib_dirs, resolve_kvmem_poly_drafts, resolve_kvmem_poly_elastic_headroom,
+    };
     use std::fs;
+
+    #[test]
+    fn kvmem_poly2_draft_bounds_and_elastic_headroom() {
+        assert_eq!(resolve_kvmem_poly_drafts("dmtp", None, 0, true), 7);
+        assert_eq!(resolve_kvmem_poly_drafts("dmtp", Some(5), 0, true), 5);
+        assert_eq!(resolve_kvmem_poly_drafts("dmtp", Some(12), 0, true), 7);
+        assert_eq!(resolve_kvmem_poly_drafts("mtp", None, 0, true), 3);
+        assert_eq!(resolve_kvmem_poly_drafts("mtp", None, 0, false), 2);
+        assert_eq!(resolve_kvmem_poly_drafts("mtp", Some(7), 0, true), 3);
+        assert_eq!(resolve_kvmem_poly_drafts("draft", Some(2), 0, true), 2);
+        assert_eq!(resolve_kvmem_poly_drafts("none", Some(7), 0, true), 0);
+
+        assert_eq!(resolve_kvmem_poly_elastic_headroom(true), "auto");
+        assert_eq!(resolve_kvmem_poly_elastic_headroom(false), "128");
+    }
 
     #[test]
     fn polystrata_lib_dirs_prefers_build_json_cuda_dirs_and_dedups() {

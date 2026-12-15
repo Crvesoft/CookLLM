@@ -301,26 +301,26 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   check("全常驻时 cache-bias 为 0", fullTiers[1]?.polyCacheBias, 0);
   check("全常驻时 tail-skip 为 0", fullTiers[1]?.polyTailSkip, 0);
 
-  // KVMem PolyStrata v0.20.poly1：6GB+ 极速档 (16K/2K) & 质量档 (32K/4K + 10K 前缀) 回归
+  // KVMem PolyStrata v0.20.poly2：6GB+ 极速档 (16K/2K, P=1024/512, MTP=3, 8K 思考) & 质量档 (32K/4K + 8K+8K 首尾保留 + CacheMin=2048 + 3 会话 + 16K 思考) 回归
   const host6g = { vramMb: 6000, cpuThreads: 12, systemRamMb: 32768 };
   const kv6gTiers = estimatePolystrataTiers(qwen4, host6g, "polystrata_kvmem");
   check("KVMem Poly 6GB 生成 3 档预设", kv6gTiers.length, 3);
   check("KVMem Poly 6GB 极速档 256K 上下文", kv6gTiers[0]?.contextSize, 262144);
   check("KVMem Poly 6GB 极速档 Q8_0 KV", kv6gTiers[0]?.kvDtype, "q8_0");
   check("KVMem Poly 6GB 极速档 16K/2K", `${kv6gTiers[0]?.kvmemBudget}/${kv6gTiers[0]?.kvmemGenReserve}`, "16384/2048");
-  check("KVMem Poly 6GB 极速档 Prefill=256", kv6gTiers[0]?.prefillChunk, 256);
+  check("KVMem Poly 6GB 极速档 Prefill=512", kv6gTiers[0]?.prefillChunk, 512);
   check("KVMem Poly 6GB 极速档 Host=8 GiB", kv6gTiers[0]?.kvmemHostMib, 8192);
   check("KVMem Poly 6GB 极速档自动前缀 (0)", kv6gTiers[0]?.kvmemSinkTokens, 0);
   check("KVMem Poly 6GB 均衡(质量)档 32K/4K", `${kv6gTiers[1]?.kvmemBudget}/${kv6gTiers[1]?.kvmemGenReserve}`, "32768/4096");
-  check("KVMem Poly 6GB 均衡(质量)档 10K 保留前缀", kv6gTiers[1]?.kvmemSinkTokens, 10240);
+  check("KVMem Poly 6GB 均衡(质量)档 8K+8K 首尾保留", `${kv6gTiers[1]?.kvmemSinkTokens}/${kv6gTiers[1]?.kvmemRecentTokens}`, "8192/8192");
 
   const kv16gTiers = estimatePolystrataTiers(qwen4, host, "polystrata_kvmem");
-  check("KVMem Poly 16GB 极速档 Prefill=512", kv16gTiers[0]?.prefillChunk, 512);
+  check("KVMem Poly 16GB 极速档 Prefill=1024", kv16gTiers[0]?.prefillChunk, 1024);
   check("KVMem Poly 16GB 极速档 Host=12 GiB", kv16gTiers[0]?.kvmemHostMib, 12288);
   check("KVMem Poly 16GB 极速档 MTP=3", kv16gTiers[0]?.draftTokens, 3);
   check("KVMem Poly 16GB 极速档开启专家调度加速", `${kv16gTiers[0]?.polyCacheBias}/${kv16gTiers[0]?.polyTailSkip}/${kv16gTiers[0]?.polyDeferRank}`, "0.5/4/4");
-  check("KVMem Poly 16GB 均衡档 MTP=2 + 专家加速", `${kv16gTiers[1]?.draftTokens}/${kv16gTiers[1]?.polyCacheBias}/${kv16gTiers[1]?.polyTailSkip}/${kv16gTiers[1]?.polyDeferRank}`, "2/0.5/4/4");
-  check("KVMem Poly 16GB 质量档 F16 KV + 10K 前缀", `${kv16gTiers[2]?.kvDtype}/${kv16gTiers[2]?.kvmemSinkTokens}`, "f16/10240");
+  check("KVMem Poly 16GB 均衡档 MTP=3 + 专家加速", `${kv16gTiers[1]?.draftTokens}/${kv16gTiers[1]?.polyCacheBias}/${kv16gTiers[1]?.polyTailSkip}/${kv16gTiers[1]?.polyDeferRank}`, "3/0.5/4/4");
+  check("KVMem Poly 16GB 质量档 F16 KV + 8K+8K 首尾 + Prefill=2048", `${kv16gTiers[2]?.kvDtype}/${kv16gTiers[2]?.kvmemSinkTokens}/${kv16gTiers[2]?.kvmemRecentTokens}/${kv16gTiers[2]?.prefillChunk}`, "f16/8192/8192/2048");
   check("KVMem Poly 16GB 质量档关闭专家跳过（严格无损）", `${kv16gTiers[2]?.polyCacheBias}/${kv16gTiers[2]?.polyTailSkip}/${kv16gTiers[2]?.polyDeferRank}`, "0/0/-1");
 
   const kv16gLossless = estimatePolystrataTiers(qwen4, host, "polystrata_kvmem", { enabled: false });
@@ -342,7 +342,8 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   check("KVMem Poly 无 API Key 自动回环 127.0.0.1", appliedKvSpeed.host, "127.0.0.1");
   check("KVMem Poly 极速档默认输出上限 0 (不限)", appliedKvSpeed.defaultMaxTokens, 0);
   check("KVMem Poly 极速档保留会话 2", appliedKvSpeed.kvmemSessions, 2);
-  check("KVMem Poly 极速档不固定 sink", appliedKvSpeed.kvmemSinkTokens, undefined);
+  check("KVMem Poly 极速档不固定 sink/recent", `${appliedKvSpeed.kvmemSinkTokens}/${appliedKvSpeed.kvmemRecentTokens}`, "undefined/undefined");
+  check("KVMem Poly 极速档写入 8K 思考预算", appliedKvSpeed.reasoningBudget, 8192);
   check("KVMem Poly 极速档写入专家加速参数", `${appliedKvSpeed.polyCacheBias}/${appliedKvSpeed.polyTailSkip}/${appliedKvSpeed.polyDeferRank}`, "0.5/4/4");
   check("KVMem Poly 极速档写入 MTP=3", appliedKvSpeed.draftTokens, 3);
 
@@ -355,7 +356,7 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
     polyKv.id,
   );
   check("KVMem Poly 有 API Key 保留原 host", appliedKvQuality.host, "0.0.0.0");
-  check("KVMem Poly 质量档写入 10K sink", appliedKvQuality.kvmemSinkTokens, 10240);
+  check("KVMem Poly 均衡/质量档写入 8K+8K 首尾、2048 缓存门槛、3 会话与 16K 思考预算", `${appliedKvQuality.kvmemSinkTokens}/${appliedKvQuality.kvmemRecentTokens}/${appliedKvQuality.kvmemCacheMinTokens}/${appliedKvQuality.kvmemSessions}/${appliedKvQuality.reasoningBudget}`, "8192/8192/2048/3/16384");
 }
 
 /* ============ Basalt 引擎识别与 3 档估算回归 ============ */

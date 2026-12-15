@@ -450,6 +450,7 @@ export default function App() {
       return "dflash2";
     }
     if (status.engineType === "polystrata" || status.engineType === "polystrata_kvmem") {
+      if (activeProfile.specType === "dmtp") return "dmtp";
       return activeProfile.specType === "draft" ? "draft" : "mtp";
     }
     if (activeProfile.ninferSpecType) return activeProfile.ninferSpecType;

@@ -36,13 +36,13 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
     splitRefreshRef.current = true;
     const candidates = config.models.filter((model) => {
       if (!model.path.toLowerCase().endsWith(".gguf")) return false;
-      return Boolean(model.splitInfo || parseSplitShardName(fileName(model.path)));
+      return Boolean(model.splitInfo || model.plePath || parseSplitShardName(fileName(model.path)));
     });
     if (!candidates.length) return;
     void (async () => {
       const checked = await Promise.all(
         candidates.map(async (model): Promise<ModelAsset | null> => {
-          const group = await findSplitGroup(model.path).catch(() => null);
+          const group = await findSplitGroup(model.path, model.plePath).catch(() => null);
           const splitInfo = group ? splitInfoFromGroup(group) : undefined;
           if (!group && !model.splitInfo) return null;
           const nextPath = group?.primaryPath ?? model.path;
@@ -133,11 +133,14 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
           (model.splitInfo?.parts || []).some((part) => partSet.has(part.toLowerCase()))
         );
         if (existingSplit && !mergedById.has(existingSplit.id)) {
+          const effectiveGroup = existingSplit.plePath
+            ? (await findSplitGroup(splitGroup.primaryPath, existingSplit.plePath).catch(() => null)) ?? splitGroup
+            : splitGroup;
           let merged: ModelAsset = {
             ...existingSplit,
-            path: splitGroup.primaryPath,
-            sizeBytes: splitGroup.totalBytes > 0 ? splitGroup.totalBytes : existingSplit.sizeBytes,
-            splitInfo: splitInfoFromGroup(splitGroup),
+            path: effectiveGroup.primaryPath,
+            sizeBytes: effectiveGroup.totalBytes > 0 ? effectiveGroup.totalBytes : existingSplit.sizeBytes,
+            splitInfo: splitInfoFromGroup(effectiveGroup),
           };
           // 之前可能先导入了非首卷（读不到 GGUF 头），分卷补齐后按首卷重新识别元数据
           if (!merged.splitInfo?.missingParts && existingSplit.metadataSource === "filename") {

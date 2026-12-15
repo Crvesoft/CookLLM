@@ -82,8 +82,8 @@ export interface Profile {
   mtp: boolean;
   mtpDraftPath?: string;
   specDraftNMax: number;
-  /** 投机采样模式（none 关闭，mtp 内置 MTP，dflash DFlash/DFlash2 并行草稿，draft 传统外置草稿模型） */
-  specType?: "none" | "mtp" | "dflash" | "draft";
+  /** 投机采样模式（none 关闭，mtp 内置 MTP，dmtp Qwen4 DMTP，dflash DFlash/DFlash2 并行草稿，draft 传统外置草稿/外部 MTP 模型） */
+  specType?: "none" | "mtp" | "dmtp" | "dflash" | "draft";
   cacheTypeK: string;
   cacheTypeV: string;
   jinja: boolean;
@@ -143,8 +143,26 @@ export interface Profile {
   kvmemHostMib?: number;
   /** ninfer-kvmem / polystrata-kvmem 专属：历史会话保持数量（--kvmem-sessions / --retained-sessions 1..16） */
   kvmemSessions?: number;
-  /** KVMem 专属：固定保留开头前缀 Token 数（--sink；留空或 0 为自动对称保留，PolyStrata 质量档推荐 10240） */
+  /** KVMem 专属：固定保留开头前缀 Token 数（--sink；留空或 0 为自动对称保留，PolyStrata 质量档推荐 8192） */
   kvmemSinkTokens?: number;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：固定保留尾部最近 Token 数（--recent；留空或 0 为自动，质量档推荐 8192） */
+  kvmemRecentTokens?: number;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：保留历史会话的最小完整 Token 门槛（--cache-min-tokens；0 关闭，质量档推荐 2048） */
+  kvmemCacheMinTokens?: number;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：Qwen4 DMTP 权重目录路径，或 "auto" 同级目录自动发现并回退 MTP-3（--dmtp-dir） */
+  dmtpDir?: string;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：DMTP 权重格式（--dmtp-weights：auto | nvfp4 | q8 | bf16） */
+  dmtpWeights?: "auto" | "nvfp4" | "q8" | "bf16";
+  /** KVMem PolyStrata v0.20.poly2+ 专属：DMTP 第 4 层全注意力窗口上限（--dmtp-full-window：auto 或非负整数） */
+  dmtpFullWindow?: string;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：共享 2-bit 短表草稿筛选（--draft-screen，+160 MiB 显存） */
+  draftScreen?: boolean;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：非贪婪采样精确 Leviathan 拒绝采样（--leviathan） */
+  leviathan?: boolean;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：回复停在 <think> 内未输出正文时自动闭合思考并续写（--reasoning-close-retry，默认开启） */
+  reasoningCloseRetry?: boolean;
+  /** KVMem PolyStrata v0.20.poly2+ 专属：GPU Overlay / CPU 视觉编码器空闲自动卸载秒数（--vision-idle-s，默认 120） */
+  visionIdleSeconds?: number;
   /** ninfer 专属：默认输出 Token 上限（--default-max-tokens；0 = 不限制生成到上下文耗尽，未设置按引擎默认 8192） */
   defaultMaxTokens?: number;
   /** top-k 采样（--top-k；NInfer 0..20，llama.cpp 0 = 关闭） */

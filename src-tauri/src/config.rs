@@ -194,9 +194,36 @@ pub(crate) struct Profile {
     /// ninfer-kvmem / polystrata-kvmem 专属：历史会话保持数量（--kvmem-sessions / --retained-sessions 1..16）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kvmem_sessions: Option<u32>,
-    /// KVMem 专属：固定保留开头前缀 Token 数（--sink；留空或 0 为自动对称保留，PolyStrata 质量档推荐 10240）
+    /// KVMem 专属：固定保留开头前缀 Token 数（--sink；留空或 0 为自动对称保留，PolyStrata 质量档推荐 8192）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kvmem_sink_tokens: Option<u32>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：固定保留尾部最近 Token 数（--recent；留空或 0 自动，质量档推荐 8192）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kvmem_recent_tokens: Option<u32>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：保留历史会话的最小完整 Token 门槛（--cache-min-tokens；0 关闭，质量档推荐 2048）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kvmem_cache_min_tokens: Option<u32>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：Qwen4 DMTP 权重目录路径或 "auto"（--dmtp-dir）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dmtp_dir: Option<String>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：DMTP 权重格式（--dmtp-weights：auto | nvfp4 | q8 | bf16）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dmtp_weights: Option<String>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：DMTP 第 4 层全注意力窗口上限（--dmtp-full-window：auto 或非负整数）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dmtp_full_window: Option<String>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：共享 2-bit 短表草稿筛选（--draft-screen）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) draft_screen: Option<bool>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：非贪婪采样精确 Leviathan 拒绝采样（--leviathan）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) leviathan: Option<bool>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：思考未收口自动闭合续写（--reasoning-close-retry，默认开启）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_close_retry: Option<bool>,
+    /// KVMem PolyStrata v0.20.poly2+ 专属：GPU Overlay / CPU 视觉空闲卸载秒数（--vision-idle-s，默认 120）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vision_idle_seconds: Option<u32>,
     /// ninfer 专属：默认输出 Token 上限（--default-max-tokens；0 = 不限制生成到上下文耗尽。
     /// 思考 token 计入输出上限，服务端默认 8192 会截断 xhigh 长思考；NInfer 官方模板即为 0）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -608,6 +635,15 @@ impl Default for AppConfig {
                 kvmem_host_mib: None,
                 kvmem_sessions: None,
                 kvmem_sink_tokens: None,
+                kvmem_recent_tokens: None,
+                kvmem_cache_min_tokens: None,
+                dmtp_dir: None,
+                dmtp_weights: None,
+                dmtp_full_window: None,
+                draft_screen: None,
+                leviathan: None,
+                reasoning_close_retry: None,
+                vision_idle_seconds: None,
                 default_max_tokens: None,
                 top_k: None,
                 seed: None,
@@ -1296,7 +1332,9 @@ pub(crate) struct PreparePleMountResult {
     pub(crate) removed_hardlink: Option<String>,
     /// 目录中是否存在非硬链接的独立尾卷文件（未自动删除以免误删唯一副本）
     pub(crate) has_standalone_trailing_shard: bool,
-    /// 清理后的最新分卷快照
+    /// 外置 PLE / N-gram 文件自身字节数（便于非分卷模型或前端校验展示）
+    pub(crate) ple_size_bytes: u64,
+    /// 清理后的最新分卷快照（total_bytes 已合并计入外置 PLE 文件体积）
     pub(crate) group: Option<DetectedSplitGroup>,
 }
 
@@ -1374,10 +1412,12 @@ pub(crate) fn prepare_ple_mount_impl(
         }
     }
 
-    let group = find_split_group_impl(primary_path);
+    let ple_size_bytes = fs::metadata(ple_path).map(|m| m.len()).unwrap_or(0);
+    let group = crate::find_split_group_with_ple(primary_path, Some(ple_path));
     Ok(PreparePleMountResult {
         removed_hardlink,
         has_standalone_trailing_shard,
+        ple_size_bytes,
         group,
     })
 }
@@ -1935,10 +1975,12 @@ mod tests {
         let part2 = model_dir.join("Qwen4-IQ3_S-00002-of-00002.gguf");
         assert!(part2.is_file());
 
-        // 切换为参数挂载 PLE：应自动解链硬链接第 2 卷，且原 ngram 文件保持完好
+        // 切换为参数挂载 PLE：应自动解链硬链接第 2 卷，且原 ngram 文件保持完好，总体积应计入外置 PLE
         let prep = prepare_ple_mount_impl(&part1, &ngram_q8).unwrap();
         assert_eq!(prep.removed_hardlink.as_deref(), Some("Qwen4-IQ3_S-00002-of-00002.gguf"));
         assert!(!prep.has_standalone_trailing_shard);
+        assert_eq!(prep.ple_size_bytes, valid.len() as u64);
+        assert_eq!(prep.group.as_ref().map(|g| g.total_bytes), Some(valid.len() as u64 * 2));
         assert!(!part2.exists());
         assert!(ngram_bf16.is_file());
         assert!(ngram_q8.is_file());
