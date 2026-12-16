@@ -2,6 +2,23 @@
 
 本文档是发布流程提取 Release Notes 的唯一数据源（`.github/workflows/release.yml` 会自动读取，请在每次发版前更新本文件）。
 
+## v0.6.0
+
+#### 🚀 应用热更新与通道切换
+
+- **静默热更新**：支持手动确认后台静默下载，提供「立即重启更新」与「退出时自动更新」，左下角版本号位一键触发。
+- **llama.cpp 通道切换**：支持稳定版（Release）与每日构建（Nightly）自由切换及在线升级。
+
+#### ⚡ 引擎新版本全面适配
+
+- **Basalt v0.8.0**：环境初始化与依赖检测迁移至 `uv` / `pyproject.toml`，适配 `data/flags.toml`，Qwen4 / Flash-Next 的 `--kv q4_0` 自动映射为 `nvfp4`。
+- **原版 PolyStrata v0.2.20-poly.14**：新增原生 `--kv nvfp4`、`--dflash2`、`--dmtp`、精选草稿词表、4-bit 草稿头及按需弹性 GPU 视觉。
+- **KVMem PolyStrata v0.20.poly2**：适配 1–7 步 DMTP、短表预筛、Leviathan 采样、WDDM 自适应预留及新缓存/视觉空闲卸载参数。
+
+#### 🛠️ 修复与优化
+
+- **体积与监控修复**：修复外置 PLE 关联分卷仅统计首卷体积的问题，修复日志分析页 DMTP / DFlash 2 标签误显，优化草稿路径栏布局。
+
 ## v0.5.9
 
 #### 🚀 Basalt 与 PolyStrata 官方更新
