@@ -146,7 +146,7 @@ export function quantBitsOfFile(name: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-/** 从文件名提取量化标签（如 Q4_K_M / IQ3_M / NVFP4 / PQ2） */
+/** 从文件名提取量化标签（如 Q4_K_M / IQ3_S / NVFP4 / PQ2）；优先精准量化位，避免 GSQ 等方法名遮蔽具体量化 */
 export function quantBadge(name: string): string {
   const upper = name.toUpperCase();
   if (upper.includes("MXFP8")) return "MXFP8";
@@ -155,13 +155,22 @@ export function quantBadge(name: string): string {
   if (upper.includes("W4A4")) return "W4A4";
   if (upper.includes("NF4")) return "NF4";
   if (upper.includes("PQ2_0") || upper.includes("PQ2")) return "PQ2";
+  const match = name.match(/(?:^|[-_./])(I?Q\d(?:_[A-Z0-9]+)+)/i);
+  if (match) return match[1].toUpperCase();
+  if (upper.includes("BF16")) return "BF16";
+  if (/(?:^|[-_./])F(?:P)?16(?:[-_./]|$)/i.test(name)) return "FP16";
   if (upper.includes("GSQ")) return "GSQ";
   if (upper.includes("TERNARY")) return "Ternary";
   if (upper.includes("BONSAI")) return "Bonsai";
-  if (upper.includes("BF16")) return "BF16";
-  if (/(?:^|[-_./])F(?:P)?16(?:[-_./]|$)/i.test(name)) return "FP16";
-  const match = name.match(/(?:^|[-_./])(I?Q\d(?:_[A-Z0-9]+)+)/i);
-  return match ? match[1].toUpperCase() : "";
+  return "";
+}
+
+/** 按量化精度返回轻量视觉分级（low: 1~2bit/超压缩 · mid: 3~6bit 主力 · high: 8~16bit 高精度） */
+export function quantBadgeTier(quant: string): "low" | "mid" | "high" {
+  const upper = quant.toUpperCase();
+  if (/^(?:IQ1|IQ2|Q1|Q2|PQ2|TERNARY|BONSAI)|XXS$/.test(upper)) return "low";
+  if (/^(?:Q8|IQ8|FP8|MXFP8|INT8|BF16|FP16|F16|F32)/.test(upper)) return "high";
+  return "mid";
 }
 
 export function openHf(id: string) {
@@ -186,4 +195,25 @@ export function formatCount(value: number) {
 export function hfLicenseUrl(repo: string): string {
   const id = repo.trim().replace(/\/+$/, "");
   return `https://huggingface.co/${id}`;
+}
+
+/** 格式化仓库文件的最后更新日期：返回本地 YYYY-MM-DD 短日期与含时分的完整悬停文案 */
+export function formatFileUpdatedDate(raw?: string | null): { date: string; full: string } | null {
+  const text = raw?.trim();
+  if (!text) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    return { date: text, full: text };
+  }
+  const parsed = new Date(text);
+  if (!Number.isNaN(parsed.getTime())) {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const date = `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
+    const full = `${date} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+    return { date, full };
+  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(text)) {
+    const date = text.slice(0, 10);
+    return { date, full: date };
+  }
+  return null;
 }

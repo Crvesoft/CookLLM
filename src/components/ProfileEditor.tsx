@@ -1223,68 +1223,72 @@ export default function ProfileEditor({
                 </Field>
               </div>
             ) : isPolystrataKvmem ? (
-              <div className="form-grid two">
-                <Field label={t("f.reasoningMode")} hint="--thinking-mode">
-                  <select value={draft.reasoning === "none" ? "off" : draft.reasoning || "auto"} onChange={select("reasoning")}>
-                    {REASONING_MODES.map((value) => (
-                      <option key={value} value={value}>
-                        {value}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label={t("f.reasoningEffort")} hint="--reasoning-effort">
-                  <select
-                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
-                    value={POLYSTRATA_KVMEM_REASONING_EFFORTS.includes((draft.reasoningEffort || "auto").toLowerCase()) ? (draft.reasoningEffort || "auto").toLowerCase() : "auto"}
-                    onChange={select("reasoningEffort")}
-                  >
-                    {POLYSTRATA_KVMEM_REASONING_EFFORTS.map((value) => (
-                      <option key={value} value={value}>
-                        {value}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label={t("f.reasoningBudget")} hint="--thinking-budget">
-                  <input
-                    type="number"
-                    min="0"
-                    step="256"
-                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
-                    value={typeof draft.reasoningBudget === "number" && draft.reasoningBudget >= 0 ? draft.reasoningBudget : ""}
-                    onChange={(e) => {
-                      const val = e.target.value.trim();
-                      if (val === "" || val === "-") {
-                        update("reasoningBudget", undefined);
-                        return;
-                      }
-                      const num = Number(val);
-                      if (Number.isFinite(num)) {
-                        update("reasoningBudget", Math.max(0, Math.trunc(num)));
-                      }
-                    }}
-                    placeholder={t("f.reasoningBudgetPlaceholder")}
-                  />
-                </Field>
-                <Field label={t("f.preserveThinking")} hint="--preserve-thinking" tooltip={t("f.preserveThinkingTooltip")}>
-                  <ToggleBox
-                    checked={draft.preserveThinking ?? true}
-                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
-                    onChange={(next) => update("preserveThinking", next)}
-                    activeLabel={t("f.toggleEnabled")}
-                    inactiveLabel={t("f.toggleDisabled")}
-                  />
-                </Field>
-                <Field label={t("f.reasoningCloseRetry")} hint="--reasoning-close-retry" tooltip={t("f.reasoningCloseRetryTooltip")}>
-                  <ToggleBox
-                    checked={draft.reasoningCloseRetry ?? true}
-                    disabled={draft.reasoning === "off" || draft.reasoning === "none"}
-                    onChange={(next) => update("reasoningCloseRetry", next)}
-                    activeLabel={t("f.toggleEnabled")}
-                    inactiveLabel={t("f.toggleDisabled")}
-                  />
-                </Field>
+              <div className="section-grid-stack">
+                <div className="form-grid three">
+                  <Field label={t("f.reasoningMode")} hint="--thinking-mode">
+                    <select value={draft.reasoning === "none" ? "off" : draft.reasoning || "auto"} onChange={select("reasoning")}>
+                      {REASONING_MODES.map((value) => (
+                        <option key={value} value={value}>
+                          {value}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label={t("f.reasoningEffort")} hint="--reasoning-effort">
+                    <select
+                      disabled={draft.reasoning === "off" || draft.reasoning === "none"}
+                      value={POLYSTRATA_KVMEM_REASONING_EFFORTS.includes((draft.reasoningEffort || "auto").toLowerCase()) ? (draft.reasoningEffort || "auto").toLowerCase() : "auto"}
+                      onChange={select("reasoningEffort")}
+                    >
+                      {POLYSTRATA_KVMEM_REASONING_EFFORTS.map((value) => (
+                        <option key={value} value={value}>
+                          {value}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label={t("f.reasoningBudget")} hint="--thinking-budget">
+                    <input
+                      type="number"
+                      min="0"
+                      step="256"
+                      disabled={draft.reasoning === "off" || draft.reasoning === "none"}
+                      value={typeof draft.reasoningBudget === "number" && draft.reasoningBudget >= 0 ? draft.reasoningBudget : ""}
+                      onChange={(e) => {
+                        const val = e.target.value.trim();
+                        if (val === "" || val === "-") {
+                          update("reasoningBudget", undefined);
+                          return;
+                        }
+                        const num = Number(val);
+                        if (Number.isFinite(num)) {
+                          update("reasoningBudget", Math.max(0, Math.trunc(num)));
+                        }
+                      }}
+                      placeholder={t("f.reasoningBudgetPlaceholder")}
+                    />
+                  </Field>
+                </div>
+                <div className="form-grid two">
+                  <Field label={t("f.preserveThinking")} hint="--preserve-thinking" tooltip={t("f.preserveThinkingTooltip")}>
+                    <ToggleBox
+                      checked={draft.preserveThinking ?? true}
+                      disabled={draft.reasoning === "off" || draft.reasoning === "none"}
+                      onChange={(next) => update("preserveThinking", next)}
+                      activeLabel={t("f.toggleEnabled")}
+                      inactiveLabel={t("f.toggleDisabled")}
+                    />
+                  </Field>
+                  <Field label={t("f.reasoningCloseRetry")} hint="--reasoning-close-retry" tooltip={t("f.reasoningCloseRetryTooltip")}>
+                    <ToggleBox
+                      checked={draft.reasoningCloseRetry ?? true}
+                      disabled={draft.reasoning === "off" || draft.reasoning === "none"}
+                      onChange={(next) => update("reasoningCloseRetry", next)}
+                      activeLabel={t("f.toggleEnabled")}
+                      inactiveLabel={t("f.toggleDisabled")}
+                    />
+                  </Field>
+                </div>
               </div>
             ) : (
               <div className="form-grid three">

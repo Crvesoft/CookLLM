@@ -4,6 +4,12 @@ import type { HfFile } from "../../types";
 
 export type ExploreVramLevel = "fit" | "tight" | "partial" | "exceed" | "aux";
 
+export interface ExploreAuxBadge {
+  level: "vision" | "aux";
+  label: string;
+  title: string;
+}
+
 export interface ExploreVramAssessment {
   level: ExploreVramLevel;
   label: string;
@@ -67,16 +73,32 @@ export function isNgramAuxFile(name: string): boolean {
   return stem.split(/[-_.\s]+/).some((tok) => tok === "ngram" || tok === "engram");
 }
 
-function isRunnableModelFile(name: string): boolean {
+/** 识别多模态视觉投影文件（mmproj） */
+export function isMmprojAuxFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return /(^|[-_./])mmproj/i.test(lower);
+}
+
+/** 识别独立附属投机解码草稿权重（mtp-* / dspark-* / dflash-* / draft-*） */
+export function isDraftAuxFile(name: string): boolean {
   const lower = name.toLowerCase();
   if (!lower.endsWith(".gguf") && !lower.endsWith(".ninfer") && !lower.endsWith(".basalt")) return false;
   const base = lower.split(/[\\/]/).pop() || lower;
-  // 排除多模态视觉投影文件（mmproj）、独立 N-gram/Engram 嵌入表及独立附属投机草稿权重（mtp-* / dspark-* / dflash-* / draft-*）
-  // 注意：仅按文件名前缀排除独立草稿文件，不误杀含内置 MTP 的主模型（如 *-MTP-Q4_K_M.gguf）
-  if (/(^|[-_./])mmproj/i.test(lower)) return false;
-  if (isNgramAuxFile(base)) return false;
-  if (/^(mtp|dspark|dflash\d?|draft)[-_]/i.test(base)) return false;
+  return /^(mtp|dspark|dflash\d?|draft)[-_]/i.test(base);
+}
+
+/** 判断是否为可直接加载的主模型权重文件（用于弹窗内「主权重 / 附属组件」分组） */
+export function isMainModelWeightFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (!lower.endsWith(".gguf") && !lower.endsWith(".ninfer") && !lower.endsWith(".basalt")) return false;
+  if (isMmprojAuxFile(lower)) return false;
+  if (isNgramAuxFile(lower)) return false;
+  if (isDraftAuxFile(lower)) return false;
   return true;
+}
+
+function isRunnableModelFile(name: string): boolean {
+  return isMainModelWeightFile(name);
 }
 
 /** 识别稀疏 MoE 架构模型（如 35B-A3B / 26B-A4B / 8x7B / Inkling-2 / DeepSeek-V3 等） */
@@ -92,6 +114,31 @@ export function isMoeExploreModel(fileName: string, modelId?: string | null): bo
 }
 
 const fmtGb = (mb: number): string => (mb / 1024).toFixed(1);
+
+/** 为多模态视觉投影（mmproj）与独立草稿模型提供展示用辅助标签（不影响 assessExploreFileVram 的显存评估语义）。 */
+export function resolveExploreAuxBadge(
+  file: HfFile,
+  t: TranslateFn,
+): ExploreAuxBadge | null {
+  if (!file.sizeBytes || file.sizeBytes <= 0) return null;
+  if (isMmprojAuxFile(file.name)) {
+    const sizeGb = (file.sizeBytes / GIB).toFixed(2);
+    return {
+      level: "vision",
+      label: t("explore.vramVisionAux"),
+      title: t("explore.vramTipVisionAux", { size: sizeGb }),
+    };
+  }
+  if (isDraftAuxFile(file.name)) {
+    const sizeGb = (file.sizeBytes / GIB).toFixed(2);
+    return {
+      level: "aux",
+      label: t("explore.vramDraftAux"),
+      title: t("explore.vramTipDraftAux", { size: sizeGb }),
+    };
+  }
+  return null;
+}
 
 /**
  * 结合本机实时显卡显存 / 系统内存评估社区模型文件的可运行性，返回分级徽标与详细提示。

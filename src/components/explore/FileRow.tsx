@@ -1,10 +1,10 @@
-import { Check, Loader2, Star, X } from "lucide-react";
+import { Check, Download, Loader2, Star, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { GpuVramStatus, HardwareInfo } from "../../tauri";
 import type { HfFile, ModelDownloadProgress } from "../../types";
 import { cn, fileName, formatBytes, humanSpeed } from "../../utils";
-import { quantBadge } from "./modelUtils";
-import { assessExploreFileVram } from "./vramFit";
+import { formatFileUpdatedDate, quantBadge, quantBadgeTier } from "./modelUtils";
+import { assessExploreFileVram, resolveExploreAuxBadge, type ExploreVramAssessment } from "./vramFit";
 
 interface FileRowProps {
   file: HfFile;
@@ -12,6 +12,9 @@ interface FileRowProps {
   allFiles?: HfFile[] | null;
   hardware?: HardwareInfo | null;
   vramStatus?: GpuVramStatus | null;
+  vramAssessment?: ExploreVramAssessment | null;
+  reserveDateSlot?: boolean;
+  reserveVramSlot?: boolean;
   progress?: ModelDownloadProgress;
   disabled: boolean;
   queued: boolean;
@@ -20,70 +23,69 @@ interface FileRowProps {
   onCancel?: (file: HfFile) => void;
 }
 
-function fileFormatBadge(name: string, t: ReturnType<typeof useI18n>["t"]) {
-  const lower = name.toLowerCase();
-  if (lower.endsWith(".gguf")) {
-    return {
-      className: "gguf",
-      text: "GGUF",
-      title: t("models.formatGgufTitle"),
-    };
-  }
-  if (lower.endsWith(".ninfer")) {
-    return {
-      className: "ninfer",
-      text: "NINFER",
-      title: t("models.formatNinferTitle"),
-    };
-  }
-  if (lower.endsWith(".basalt")) {
-    return {
-      className: "basalt",
-      text: "BASALT",
-      title: t("models.formatBasaltTitle"),
-    };
-  }
-  if (lower.endsWith(".safetensors")) {
-    return {
-      className: "safetensors",
-      text: "SAFE",
-      title: "Safetensors 权重文件",
-    };
-  }
-  const extMatch = lower.match(/\.([a-z0-9]{1,6})$/);
-  const ext = extMatch ? extMatch[1].toUpperCase() : "FILE";
-  return {
-    className: "other",
-    text: ext,
-    title: `${ext} 文件`,
-  };
-}
-
-export default function FileRow({ file, modelId, allFiles, hardware, vramStatus, progress, disabled, queued, preferred, onDownload, onCancel }: FileRowProps) {
+export default function FileRow({
+  file,
+  modelId,
+  allFiles,
+  hardware,
+  vramStatus,
+  vramAssessment,
+  reserveDateSlot,
+  reserveVramSlot,
+  progress,
+  disabled,
+  queued,
+  preferred,
+  onDownload,
+  onCancel,
+}: FileRowProps) {
   const { t } = useI18n();
   const active = progress !== undefined && progress.phase !== "paused" && progress.phase !== "cancelled" && progress.phase !== "error";
   const quant = quantBadge(file.name);
+  const quantTier = quant ? quantBadgeTier(quant) : null;
   const speed = active ? humanSpeed(progress.speedBps) : "";
-  const fmt = fileFormatBadge(file.name, t);
-  const vram = assessExploreFileVram(file, allFiles, hardware, vramStatus, t, modelId);
+  const vram = vramAssessment !== undefined ? vramAssessment : assessExploreFileVram(file, allFiles, hardware, vramStatus, t, modelId);
+  const statusTag = vram ?? resolveExploreAuxBadge(file, t);
+  const updated = formatFileUpdatedDate(file.updatedAt);
+  const showDateColumn = Boolean(speed || updated || reserveDateSlot);
+  const showVramColumn = Boolean(statusTag || reserveVramSlot);
 
   return (
     <div className={cn("hf-file-row", preferred && "hf-file-row-preferred", active && "downloading")}>
       <div className="hf-file-main">
         {preferred && <Star size={12} className="hf-file-star" fill="currentColor" />}
-        <span
-          className={cn("hf-file-format-badge", fmt.className)}
-          title={fmt.title}
-        >
-          {fmt.text}
-        </span>
-        {quant && <span className={cn("hf-quant-badge", preferred && "preferred")}>{quant}</span>}
+        {quant && (
+          <span className={cn("hf-quant-badge", preferred ? "preferred" : `tier-${quantTier}`)}>
+            {quant}
+          </span>
+        )}
         <span className="hf-file-quant" title={file.name}>{fileName(file.name)}</span>
       </div>
       <div className="hf-file-side">
-        <span className="hf-file-size">{formatBytes(file.sizeBytes)}</span>
-        {speed ? <span className="hf-file-speed">{speed}</span> : null}
-        {vram ? <span className={cn("hf-vram-tag", vram.level)} title={vram.title}>{vram.label}</span> : null}
+        <div className="hf-file-meta-group">
+          {showDateColumn ? (
+            speed ? (
+              <span className="hf-file-speed">{speed}</span>
+            ) : (
+              <span className="hf-file-date" title={updated ? t("explore.metaUpdated", { date: updated.full }) : undefined}>
+                {updated ? updated.date : ""}
+              </span>
+            )
+          ) : null}
+          {showDateColumn ? (
+            <span
+              className="hf-file-meta-sep"
+              aria-hidden="true"
+              style={speed || updated ? undefined : { visibility: "hidden" }}
+            />
+          ) : null}
+          <span className="hf-file-size">{formatBytes(file.sizeBytes)}</span>
+        </div>
+        {showVramColumn ? (
+          <span className="hf-file-vram-slot">
+            {statusTag ? <span className={cn("hf-vram-tag", statusTag.level)} title={statusTag.title}>{statusTag.label}</span> : null}
+          </span>
+        ) : null}
         {active ? (
           <button
             type="button"
@@ -121,8 +123,9 @@ export default function FileRow({ file, modelId, allFiles, hardware, vramStatus,
             </span>
           </button>
         ) : (
-          <button className="hf-download-btn" disabled={disabled} onClick={() => onDownload(file)}>
-            ⤓ {t("explore.downloadShort")}
+          <button type="button" className="hf-download-btn" disabled={disabled} onClick={() => onDownload(file)}>
+            <Download size={12} />
+            <span>{t("explore.downloadShort")}</span>
           </button>
         )}
       </div>

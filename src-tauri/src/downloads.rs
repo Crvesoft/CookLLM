@@ -55,6 +55,8 @@ pub(crate) struct HuggingFaceModel {
 pub(crate) struct HuggingFaceFile {
     name: String,
     size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,6 +111,73 @@ fn hf_response_json(response: reqwest::blocking::Response) -> Result<serde_json:
         return Err(message);
     }
     response.json().map_err(|error| format!("解析 HuggingFace API 响应失败：{}", error))
+}
+
+/// 从 HTTP `Link` 响应头中解析 `rel="next"` 的下一页 URL（若是 hf-mirror 镜像域名则还原为官方域名，便于下一页复用多通道兜底）。
+fn parse_link_next(header_value: &str) -> Option<String> {
+    for part in header_value.split(',') {
+        let mut segments = part.split(';');
+        let raw_url = segments.next()?.trim();
+        let is_next = segments.any(|seg| {
+            let trimmed = seg.trim();
+            trimmed.eq_ignore_ascii_case("rel=\"next\"") || trimmed.eq_ignore_ascii_case("rel=next")
+        });
+        if is_next {
+            let url = raw_url.strip_prefix('<')?.strip_suffix('>')?.trim();
+            if !url.is_empty() {
+                return Some(url.replace("hf-mirror.com", "huggingface.co"));
+            }
+        }
+    }
+    None
+}
+
+/// 将 Unix 秒级（或毫秒级）时间戳转为 ISO-8601 UTC 字符串（如 "2024-09-20T14:28:21Z"）。
+fn unix_ts_to_iso8601(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let secs = if ts > 10_000_000_000 { ts / 1000 } else { ts };
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, m, d, hour, minute, second
+    ))
+}
+
+/// 查询 HF API 并附带 `Link: rel="next"` 下一页地址：多通道自动兜底。
+fn fetch_hf_json_with_next(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<(serde_json::Value, Option<String>), String> {
+    with_net_fallback(client, url, true, |client, url| {
+        let response = hf_send(client, url).map_err(|error| error.to_string())?;
+        let next_url = response
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_link_next);
+        let json = hf_response_json(response)?;
+        Ok((json, next_url))
+    })
+    .map_err(|errors| format!("HuggingFace 连接失败（{}）。请在「设置 → 网络与代理」选择手动代理（Clash 端口 7897 / V2rayN 10809）后重试", errors.join("；")))
 }
 
 /// 查询 HF API：多通道自动兜底（配置代理 → 直连 → 本机代理端口 → hf-mirror 镜像）
@@ -704,43 +773,68 @@ pub(crate) async fn hf_list_files(
     tauri::async_runtime::spawn_blocking(move || {
         let client = build_net_client(&network)?;
         let base = hf_repo_id(&repo);
-        let url = format!("{}/models/{}/tree/main?recursive=true&expand=false", HF_API_BASE, base);
-        let value = fetch_hf_json(&client, &url)?;
-        let items = value.as_array().ok_or("HuggingFace API 返回格式异常")?;
         let filter_mode = format_filter.as_deref().unwrap_or("all").trim().to_lowercase();
-        let mut files: Vec<HuggingFaceFile> = items
-            .iter()
-            .filter_map(|item| {
+        let mut next_url = Some(format!(
+            "{}/models/{}/tree/main?recursive=true&expand=true&limit=100",
+            HF_API_BASE, base
+        ));
+        let mut seen = std::collections::HashSet::new();
+        let mut files: Vec<HuggingFaceFile> = Vec::new();
+        // expand=true 时 HF API 单页上限为 100，按 Link rel="next" 翻页（最多 20 页，覆盖 2000 项）避免大仓库截断。
+        for _ in 0..20 {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            let (value, page_next) = fetch_hf_json_with_next(&client, &url)?;
+            let items = value.as_array().ok_or("HuggingFace API 返回格式异常")?;
+            for item in items {
                 let kind = item.get("type").and_then(|value| value.as_str()).unwrap_or("");
                 if kind != "file" {
-                    return None;
+                    continue;
                 }
-                let name = item.get("path").and_then(|value| value.as_str())?;
+                let Some(name) = item.get("path").and_then(|value| value.as_str()) else {
+                    continue;
+                };
                 let lower = name.to_lowercase();
                 match filter_mode.as_str() {
                     "gguf" => {
                         if !lower.ends_with(".gguf") {
-                            return None;
+                            continue;
                         }
                     }
                     "ninfer" => {
                         if !lower.ends_with(".ninfer") {
-                            return None;
+                            continue;
                         }
                     }
                     "basalt" => {
                         if !lower.ends_with(".basalt") {
-                            return None;
+                            continue;
                         }
                     }
                     _ => {
                         // "all" 或其他：不过滤文件扩展名
                     }
                 }
+                if !seen.insert(name.to_string()) {
+                    continue;
+                }
                 let size = item.get("size").and_then(|value| value.as_u64()).unwrap_or(0);
-                Some(HuggingFaceFile { name: name.to_string(), size_bytes: size })
-            })
-            .collect();
+                let updated_at = item
+                    .get("lastCommit")
+                    .and_then(|commit| commit.get("date"))
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(String::from);
+                files.push(HuggingFaceFile {
+                    name: name.to_string(),
+                    size_bytes: size,
+                    updated_at,
+                });
+            }
+            next_url = page_next;
+        }
         files.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(files)
     })
@@ -847,9 +941,23 @@ pub(crate) async fn ms_list_files(
                     }
                 }
                 let size_bytes = item.get("Size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let updated_at = item
+                    .get("CommittedDate")
+                    .or_else(|| item.get("CommitDate"))
+                    .and_then(|v| {
+                        if let Some(ts) = v.as_i64() {
+                            unix_ts_to_iso8601(ts)
+                        } else {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(String::from)
+                        }
+                    });
                 Some(HuggingFaceFile {
                     name: path.to_string(),
                     size_bytes,
+                    updated_at,
                 })
             })
             .collect();
@@ -1146,6 +1254,26 @@ mod download_error_tests {
         assert_eq!(parse_content_range_total("bytes 100-199/1024"), Some(1024));
         assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converts_unix_timestamp_to_iso8601_and_parses_link_next() {
+        use super::{parse_link_next, unix_ts_to_iso8601};
+        assert_eq!(unix_ts_to_iso8601(0), None);
+        assert_eq!(unix_ts_to_iso8601(-1), None);
+        // 2024-02-29T00:00:00Z (leap day)
+        assert_eq!(unix_ts_to_iso8601(1_709_164_800).as_deref(), Some("2024-02-29T00:00:00Z"));
+        // 2024-09-20T14:28:21Z (ModelScope sample CommittedDate)
+        assert_eq!(unix_ts_to_iso8601(1_726_842_501).as_deref(), Some("2024-09-20T14:28:21Z"));
+        // Millisecond timestamp support
+        assert_eq!(unix_ts_to_iso8601(1_726_842_501_000).as_deref(), Some("2024-09-20T14:28:21Z"));
+
+        let link = r#"<https://hf-mirror.com/api/models/foo/bar/tree/main?expand=true&cursor=abc>; rel="next", <https://hf-mirror.com/api/models/foo/bar/tree/main?expand=true>; rel="prev""#;
+        assert_eq!(
+            parse_link_next(link).as_deref(),
+            Some("https://huggingface.co/api/models/foo/bar/tree/main?expand=true&cursor=abc")
+        );
+        assert_eq!(parse_link_next(r#"<https://huggingface.co/x>; rel="prev""#), None);
     }
 }
 

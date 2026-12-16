@@ -514,6 +514,8 @@ export interface HfModel {
 export interface HfFile {
   name: string;
   sizeBytes: number;
+  /** 文件最后一次提交更新的 ISO-8601 UTC 时间戳；API 未返回时为空 */
+  updatedAt?: string | null;
 }
 
 export interface HfDownloadResult {
