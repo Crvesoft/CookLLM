@@ -664,6 +664,43 @@ fn build_polystrata_vision_config(
     }
 }
 
+/// 判断 Basalt 模型是否属于已移除 `--kv q4_0`（统一改用 `nvfp4`）的架构（Qwen4-35B-A3B / Qwen3.8-Flash-Next）。
+fn is_basalt_q4_removed_model(model_arch: &str, model_path: &str) -> bool {
+    let hint = format!("{model_arch} {model_path}").to_ascii_lowercase();
+    hint.contains("qwen4")
+        || hint.contains("flash-next")
+        || hint.contains("flash_next")
+        || hint.contains("qwen3.8-flash")
+        || hint.contains("qwen38")
+}
+
+/// 规范化 Basalt `--kv` 格式：v0.8.0 起 Qwen4-35B-A3B 与 Flash-Next 移除 `q4_0`（原为 `nvfp4` 别名），自动映射为 `nvfp4` 防拒启。
+fn resolve_basalt_kv_type(raw_kv: Option<&str>, model_arch: &str, model_path: &str) -> String {
+    let normalized = raw_kv
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "int8".to_string());
+    if normalized == "q4_0" && is_basalt_q4_removed_model(model_arch, model_path) {
+        "nvfp4".to_string()
+    } else {
+        normalized
+    }
+}
+
+/// 探测 Basalt 安装目录是否支持指定服务端配置键：
+/// v0.8.0+ 所有参数集中声明于 `data/flags.toml`；旧版（<= v0.7.3）声明于 `serve/config.py`。
+fn basalt_supports_config_key(basalt_root: &std::path::Path, key: &str) -> bool {
+    if let Ok(flags_toml) = std::fs::read_to_string(basalt_root.join("data").join("flags.toml")) {
+        if flags_toml.contains(key) {
+            return true;
+        }
+    }
+    let serve_config_py =
+        std::fs::read_to_string(basalt_root.join("serve").join("config.py")).unwrap_or_default();
+    serve_config_py.contains(&format!("\"{key}\""))
+}
+
 /// 校验路径是否为纯 ASCII（KVMem PolyStrata 官方明确要求运行包与模型路径不含中文字符）
 fn ensure_ascii_path(label: &str, path: &str) -> Result<(), String> {
     if !path.is_ascii() {
@@ -947,7 +984,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         })?;
         let python_exe = find_basalt_python(&basalt_root).ok_or_else(|| {
             format!(
-                "未找到 Basalt 虚拟环境 Python 3.12+（期望位于 {}\\.venv），请先在 Basalt 目录创建 Python 3.12 虚拟环境并安装 requirements.txt",
+                "未找到 Basalt 虚拟环境 Python 3.12+（期望位于 {}\\.venv），请先在引擎管理中执行「初始化环境」或在目录内运行 uv sync",
                 basalt_root.display()
             )
         })?;
@@ -1019,12 +1056,7 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
                 ep_dir.join(format!("{model_hash}.prof")).to_string_lossy().to_string()
             });
 
-        let kv_val = profile
-            .kv_dtype
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("int8");
+        let kv_val = resolve_basalt_kv_type(profile.kv_dtype.as_deref(), &model.architecture, &model_path);
         let vision_val = profile
             .basalt_vision
             .as_deref()
@@ -1050,11 +1082,10 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
         let explicit_resident_experts = profile.basalt_resident_experts == Some(true);
         let media_cache_enabled = profile.basalt_media_cache.unwrap_or(true);
         let thinking_max_codeblocks = profile.basalt_thinking_max_codeblocks.filter(|&v| v > 0);
-        // 检测当前 Basalt 前端是否支持 v0.7.2 新增的服务端配置项（media-cache / thinking-max-codeblocks），
-        // 确保兼容仍停留在 v0.7.1 的本地引擎目录，不因未知键拒启。
-        let serve_config_py = std::fs::read_to_string(basalt_root.join("serve").join("config.py")).unwrap_or_default();
-        let supports_media_cache = serve_config_py.contains("\"media-cache\"");
-        let supports_thinking_max_codeblocks = serve_config_py.contains("\"thinking-max-codeblocks\"");
+        // 检测当前 Basalt 前端是否支持 media-cache / thinking-max-codeblocks（兼容 v0.8.0+ data/flags.toml 与旧版 serve/config.py）
+        let supports_media_cache = basalt_supports_config_key(&basalt_root, "media-cache");
+        let supports_thinking_max_codeblocks =
+            basalt_supports_config_key(&basalt_root, "thinking-max-codeblocks");
 
         let mut model_entry = serde_json::json!({
             "alias": model_display_name,
@@ -3028,9 +3059,9 @@ fn resolve_kvmem_poly_elastic_headroom(supports_dmtp: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_polystrata_vision_config, collect_polystrata_lib_dirs, find_polystrata_dmtp_dir,
-        resolve_kvmem_poly_drafts, resolve_kvmem_poly_elastic_headroom,
-        resolve_polystrata_draft_vocab_file,
+        basalt_supports_config_key, build_polystrata_vision_config, collect_polystrata_lib_dirs,
+        find_polystrata_dmtp_dir, resolve_basalt_kv_type, resolve_kvmem_poly_drafts,
+        resolve_kvmem_poly_elastic_headroom, resolve_polystrata_draft_vocab_file,
     };
     use std::fs;
 
@@ -3277,5 +3308,49 @@ mod tests {
         assert_eq!(vis_old["gpu"], serde_json::json!(true));
         assert!(vis_old.get("elastic").is_none());
         assert!(!vram_old);
+    }
+
+    #[test]
+    fn basalt_v080_kv_q4_mapping_and_flags_toml_detection() {
+        // Qwen4 / Flash-Next 的 q4_0 自动映射为 nvfp4；其他模型与非 q4_0 保持原值
+        assert_eq!(
+            resolve_basalt_kv_type(Some("q4_0"), "Qwen4Exp", "D:/models/Qwen4-35B-A3B.basalt"),
+            "nvfp4"
+        );
+        assert_eq!(
+            resolve_basalt_kv_type(Some("Q4_0"), "qwen35moe", "D:/models/Qwen3.8-Flash-Next.basalt"),
+            "nvfp4"
+        );
+        assert_eq!(
+            resolve_basalt_kv_type(Some("q4_0"), "Gemma4", "D:/models/Gemma4-27B.basalt"),
+            "q4_0"
+        );
+        assert_eq!(
+            resolve_basalt_kv_type(Some("int8"), "Qwen4Exp", "D:/models/Qwen4-35B-A3B.basalt"),
+            "int8"
+        );
+        assert_eq!(resolve_basalt_kv_type(None, "Qwen4Exp", ""), "int8");
+
+        // v0.8.0 data/flags.toml 检测
+        let base = std::env::temp_dir().join(format!(
+            "cookllm_basalt_flags_{}_{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data")).unwrap();
+        fs::create_dir_all(base.join("serve")).unwrap();
+        fs::write(base.join("serve").join("config.py"), b"SERVER_FLAGS = flag_table.load()['server']\n").unwrap();
+        fs::write(
+            base.join("data").join("flags.toml"),
+            b"[server.media-cache]\nscope = 'entry'\n[server.thinking-max-codeblocks]\nscope = 'entry'\n",
+        )
+        .unwrap();
+
+        assert!(basalt_supports_config_key(&base, "media-cache"));
+        assert!(basalt_supports_config_key(&base, "thinking-max-codeblocks"));
+        assert!(!basalt_supports_config_key(&base, "nonexistent-key"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -36,6 +36,22 @@ const NINFER_CUDA_POLICIES = ["default", "mixed", "strict"];
 const NINFER_REASONING_EFFORTS = ["high", "xhigh", "medium", "low", "minimal", "none"];
 const BASALT_KV_TYPES = ["int8", "fp16", "fp8", "k8v5", "k8v4", "q4_0", "nvfp4"];
 const BASALT_REASONING_EFFORTS = ["auto", "none", "low", "medium", "high", "xhigh", "max"];
+/** Basalt v0.8.0+ 已在 Qwen4-35B-A3B 与 Flash-Next 上移除 --kv q4_0，统一改用等价的 nvfp4 */
+function isBasaltQ4RemovedModel(model?: ModelAsset | null): boolean {
+  const hint = `${model?.architecture ?? ""} ${model?.name ?? ""} ${model?.path ?? ""}`.toLowerCase();
+  return (
+    hint.includes("qwen4")
+    || hint.includes("flash-next")
+    || hint.includes("flash_next")
+    || hint.includes("qwen3.8-flash")
+    || hint.includes("qwen38")
+  );
+}
+function normalizeBasaltKvType(raw: string | undefined, model?: ModelAsset | null): string {
+  const lower = (raw || "int8").trim().toLowerCase();
+  const mapped = lower === "q4_0" && isBasaltQ4RemovedModel(model) ? "nvfp4" : lower;
+  return BASALT_KV_TYPES.includes(mapped) ? mapped : "int8";
+}
 
 type ToggleBoxProps = {
   checked: boolean;
@@ -647,11 +663,12 @@ export default function ProfileEditor({
               <div className="form-grid three">
                 <Field label={t("f.kvDtype")} hint="--kv">
                   {(() => {
-                    const currentKv = (draft.kvDtype || "int8").toLowerCase();
-                    const normalized = BASALT_KV_TYPES.includes(currentKv) ? currentKv : "int8";
+                    const hideQ4 = isBasaltQ4RemovedModel(model);
+                    const kvOptions = hideQ4 ? BASALT_KV_TYPES.filter((v) => v !== "q4_0") : BASALT_KV_TYPES;
+                    const normalized = normalizeBasaltKvType(draft.kvDtype, model);
                     return (
                       <select value={normalized} onChange={select("kvDtype")}>
-                        {BASALT_KV_TYPES.map((v) => (
+                        {kvOptions.map((v) => (
                           <option key={v} value={v}>
                             {v}
                           </option>
@@ -2124,15 +2141,9 @@ export default function ProfileEditor({
                     noMmprojOffload: Boolean(draft.noMmprojOffload),
                     ...(isBasalt
                       ? {
-                        kvDtype: BASALT_KV_TYPES.includes((draft.kvDtype || "").toLowerCase())
-                          ? (draft.kvDtype || "int8").toLowerCase()
-                          : "int8",
-                        cacheTypeK: BASALT_KV_TYPES.includes((draft.kvDtype || "").toLowerCase())
-                          ? (draft.kvDtype || "int8").toLowerCase()
-                          : "int8",
-                        cacheTypeV: BASALT_KV_TYPES.includes((draft.kvDtype || "").toLowerCase())
-                          ? (draft.kvDtype || "int8").toLowerCase()
-                          : "int8",
+                        kvDtype: normalizeBasaltKvType(draft.kvDtype, model),
+                        cacheTypeK: normalizeBasaltKvType(draft.kvDtype, model),
+                        cacheTypeV: normalizeBasaltKvType(draft.kvDtype, model),
                         parallel: Math.min(64, Math.max(1, Math.trunc(draft.parallel || 1))),
                         deviceIndex: draft.deviceIndex ?? 0,
                         vramReserveMib:

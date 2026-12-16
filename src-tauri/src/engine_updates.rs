@@ -574,7 +574,9 @@ fn inspect_engine_env_impl(app: &AppHandle, engine_type: &str, path_str: &str) -
                 issues.push("未检测到本机 Python 3.12+（需先安装 Python 3.12）".into());
             }
             let (cuda_ready, cuda_source) = detect_cuda13_availability(exe.parent(), None, &config);
-            let req_path = root.join("requirements.txt");
+            let dep_manifest = [root.join("pyproject.toml"), root.join("uv.lock")]
+                .into_iter()
+                .find(|p| p.is_file());
             Ok(EngineEnvStatus {
                 engine_type: "basalt".into(),
                 root_dir: root.to_string_lossy().to_string(),
@@ -590,7 +592,7 @@ fn inspect_engine_env_impl(app: &AppHandle, engine_type: &str, path_str: &str) -
                 has_start_here_bat: false,
                 has_update_bat: false,
                 is_git_repo: root.join(".git").exists(),
-                requirements_path: req_path.is_file().then(|| req_path.to_string_lossy().to_string()),
+                requirements_path: dep_manifest.map(|p| p.to_string_lossy().to_string()),
                 ascii_path_ok: true,
                 issues,
             })
@@ -912,11 +914,19 @@ fn unwrap_single_root(extract_dir: &Path) -> PathBuf {
     }
 }
 
+/// 读取 Basalt v0.8.0+ 依赖清单快照（uv.lock / pyproject.toml），用于判定原地更新后是否需要同步 .venv。
+fn read_basalt_dep_snapshot(root: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    (
+        fs::read(root.join("uv.lock")).ok(),
+        fs::read(root.join("pyproject.toml")).ok(),
+    )
+}
+
 /// 安全覆盖 Basalt 目录：保留 .venv/、basalt_config*.json 及 bin/ 中用户放置的 CUDA/FFmpeg DLL。
 pub(crate) fn overlay_basalt_release(src_root: &Path, target_root: &Path) -> Result<bool, String> {
     fs::create_dir_all(target_root)
         .map_err(|e| format!("创建 Basalt 安装目录失败：{}", e))?;
-    let old_req = fs::read(target_root.join("requirements.txt")).ok();
+    let old_deps = read_basalt_dep_snapshot(target_root);
 
     for entry in fs::read_dir(src_root).map_err(|e| format!("读取解压目录失败：{}", e))? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -946,8 +956,8 @@ pub(crate) fn overlay_basalt_release(src_root: &Path, target_root: &Path) -> Res
         }
     }
 
-    let new_req = fs::read(target_root.join("requirements.txt")).ok();
-    Ok(old_req != new_req)
+    let new_deps = read_basalt_dep_snapshot(target_root);
+    Ok(old_deps != new_deps)
 }
 
 /// 安全同步 PolyStrata 仓库脚本文件（仅在首次安装或非 Git 目录下执行），保留 .venv、engine-poly、模型与用户配置。
@@ -1396,6 +1406,18 @@ echo   CookLLM - Basalt Official Python Environment Init\r\n\
 echo   Directory: {root}\r\n\
 echo ============================================================\r\n\
 echo.\r\n\
+where uv >nul 2>nul\r\n\
+if not errorlevel 1 (\r\n\
+  echo [uv] Syncing .venv via official command: uv sync --locked --inexact\r\n\
+  uv sync --locked --inexact\r\n\
+  if not errorlevel 1 (\r\n\
+    echo.\r\n\
+    echo [OK] Basalt Python environment is ready! You can return to CookLLM and click Re-check.\r\n\
+    pause\r\n\
+    exit /b 0\r\n\
+  )\r\n\
+  echo [WARN] uv sync failed, falling back to Python 3.12+ venv + pip...\r\n\
+)\r\n\
 set \"PY_CMD=\"\r\n\
 py -3.12 -c \"import sys; sys.exit(0 if sys.version_info >= (3, 12) and sys.maxsize > 2**32 else 1)\" >nul 2>nul && set \"PY_CMD=py -3.12\"\r\n\
 if not defined PY_CMD (py -3 -c \"import sys; sys.exit(0 if sys.version_info >= (3, 12) and sys.maxsize > 2**32 else 1)\" >nul 2>nul && set \"PY_CMD=py -3\")\r\n\
@@ -1410,7 +1432,7 @@ if not defined PY_CMD (\r\n\
   if not defined PY_CMD (if exist \"%LOCALAPPDATA%\\Programs\\Python\\Python312\\python.exe\" set \"PY_CMD=\\\"%LOCALAPPDATA%\\Programs\\Python\\Python312\\python.exe\\\"\")\r\n\
 )\r\n\
 if not defined PY_CMD (\r\n\
-  echo [FAILED] Please install 64-bit Python 3.12+ from https://www.python.org/downloads/ and re-run.\r\n\
+  echo [FAILED] Please install uv ^(https://docs.astral.sh/uv/^) or 64-bit Python 3.12+ and re-run.\r\n\
   pause\r\n\
   exit /b 1\r\n\
 )\r\n\
@@ -1425,11 +1447,11 @@ if not exist \".venv\\Scripts\\python.exe\" (\r\n\
 ) else (\r\n\
   echo [1/2] Found existing .venv, skipping creation.\r\n\
 )\r\n\
-echo [2/2] Installing dependencies: .venv\\Scripts\\pip install -r requirements.txt\r\n\
-\".venv\\Scripts\\python.exe\" -m pip install -r requirements.txt\r\n\
+echo [2/2] Installing dependencies from pyproject.toml...\r\n\
+\".venv\\Scripts\\python.exe\" -c \"import tomllib, subprocess, sys; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps])\"\r\n\
 if errorlevel 1 (\r\n\
   echo.\r\n\
-  echo [FAILED] pip install failed. Please check network/proxy and retry.\r\n\
+  echo [FAILED] Dependency install failed. Please check network/proxy and retry.\r\n\
   pause\r\n\
   exit /b 1\r\n\
 )\r\n\
@@ -1719,7 +1741,8 @@ mod tests {
         fs::create_dir_all(src.join("serve")).unwrap();
         fs::write(src.join("bin").join("basalt.exe"), b"new_exe").unwrap();
         fs::write(src.join("serve").join("server.py"), b"new_server").unwrap();
-        fs::write(src.join("requirements.txt"), b"numpy==2.5.3\n").unwrap();
+        fs::write(src.join("pyproject.toml"), b"[project]\ndependencies = [\"numpy==2.5.3\"]\n").unwrap();
+        fs::write(src.join("uv.lock"), b"version = 1\n# new\n").unwrap();
 
         fs::create_dir_all(dst.join("bin")).unwrap();
         fs::create_dir_all(dst.join(".venv").join("Scripts")).unwrap();
@@ -1729,7 +1752,8 @@ mod tests {
         fs::write(dst.join(".venv").join("Scripts").join("python.exe"), b"py").unwrap();
         fs::write(dst.join("basalt_config.json"), b"{}").unwrap();
         fs::write(dst.join("serve").join("stale.py"), b"stale").unwrap();
-        fs::write(dst.join("requirements.txt"), b"numpy==2.5.0\n").unwrap();
+        fs::write(dst.join("pyproject.toml"), b"[project]\ndependencies = [\"numpy==2.5.0\"]\n").unwrap();
+        fs::write(dst.join("uv.lock"), b"version = 1\n# old\n").unwrap();
 
         let req_changed = overlay_basalt_release(&src, &dst).unwrap();
         assert!(req_changed);

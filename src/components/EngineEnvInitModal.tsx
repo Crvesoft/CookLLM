@@ -101,7 +101,7 @@ export default function EngineEnvInitModal({
   const rootDir = status?.rootDir || "";
 
   const officialCommands = isBasalt
-    ? "py -3.12 -m venv .venv\n.venv\\Scripts\\pip install -r requirements.txt"
+    ? "uv sync --locked"
     : "cd terminal\npy -3.12 -m venv .venv\n.venv\\Scripts\\pip install -r requirements.txt\n.venv\\Scripts\\pip install nvidia-cublas==13.0.2.14 nvidia-cuda-runtime==13.0.96";
 
   const handleRecheck = async () => {
