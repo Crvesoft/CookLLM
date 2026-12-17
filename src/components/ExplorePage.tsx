@@ -49,7 +49,6 @@ interface Props {
   onToast: (message: string) => void;
   onLog: (line: string, stream?: "stdout" | "stderr" | "system") => void;
   diskUsage: DiskUsage | null;
-  onPickModelsDir: () => Promise<void>;
   onDownload: (repo: string, file: string, sizeBytes: number, source?: CommunitySource) => void;
   activeDownloads: ActiveDownload[];
   progressMap: Record<string, ModelDownloadProgress>;
@@ -890,7 +889,7 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
               <div className="tasks-batch-inline">
                 <button
                   type="button"
-                  className="task-inline-action"
+                  className="secondary-button compact settings-action-btn task-inline-action"
                   disabled={!canResumeSelected}
                   onClick={handleBatchResume}
                 >
@@ -899,7 +898,7 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
                 </button>
                 <button
                   type="button"
-                  className="task-inline-action"
+                  className="secondary-button compact settings-action-btn task-inline-action"
                   disabled={!canPauseSelected}
                   onClick={handleBatchPause}
                 >
@@ -908,7 +907,7 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
                 </button>
                 <button
                   type="button"
-                  className="task-inline-action danger"
+                  className="secondary-button compact settings-action-btn task-inline-action danger"
                   disabled={selectedTasks.length === 0}
                   onClick={() => setConfirmBatchDelete(true)}
                 >
@@ -918,7 +917,7 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
                 <span className="tasks-tools-sep" aria-hidden="true" />
                 <button
                   type="button"
-                  className="task-batch-exit-btn"
+                  className="secondary-button compact settings-action-btn task-batch-exit-btn"
                   title={t("explore.exitBatchManage")}
                   onClick={() => {
                     setBatchMode(false);
@@ -947,7 +946,7 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
               <div className="tasks-tools">
                 <button
                   type="button"
-                  className="task-batch-toggle-btn"
+                  className="secondary-button compact settings-action-btn task-batch-toggle-btn"
                   title={t("explore.batchManage")}
                   disabled={!shownTasks.length}
                   onClick={() => setBatchMode(true)}
@@ -1155,7 +1154,6 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
       queuedKeys={queuedKeys}
       onDownloadFile={(file) => downloadFile(modalModel, file)}
       onCancelDownloadFile={(file) => cancelDownloadFile(modalModel, file)}
-      onPickModelsDir={props.onPickModelsDir}
       onClose={() => setModalModel(null)}
     />
   )}

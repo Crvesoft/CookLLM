@@ -97,7 +97,7 @@ const ModelRow = memo(function ModelRow({ model, preferredQuant, rank, onViewFil
             <span title={model.downloads.toLocaleString()}><Download size={12} />{formatCount(model.downloads)}</span>
           </div>
           <div className="hf-model-actions">
-            <button className="secondary-button compact" onClick={() => onViewFiles(model)}><Download size={13} />{t("explore.viewFilesShort")}</button>
+            <button className="secondary-button compact settings-action-btn" onClick={() => onViewFiles(model)}><Download size={13} />{t("explore.viewFilesShort")}</button>
           </div>
         </div>
       </div>

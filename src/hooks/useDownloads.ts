@@ -3,7 +3,7 @@ import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
 import { isNgramAuxFile, parseSplitShardName } from "../components/explore/vramFit";
-import { findSplitGroup, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, pickModelsDir, removeLocalFile, revealInFolder } from "../tauri";
+import { findSplitGroup, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, removeLocalFile, revealInFolder } from "../tauri";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, DownloadErrorCode, DownloadErrorPayload, ModelAsset, ModelDownloadProgress } from "../types";
 import { ACCENTS, fileName, parseQuantization } from "../utils";
 import type { AppendLog, PersistConfig, Translate } from "./types";
@@ -591,24 +591,10 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
   const handleRetry = (task: ActiveDownload) => relaunchTask(task);
   const handleReveal = async (path: string) => { await revealInFolder(path); };
 
-  /** 设置页 / 社区探索共用：选择模型存储目录 */
-  const pickModelsDirFlow = async () => {
-    try {
-      const picked = await pickModelsDir();
-      if (!picked) return;
-      const nextConfig = { ...config, modelsDir: picked };
-      await persist(nextConfig, t("toast.dirChanged"));
-      const usage = await getModelsDir();
-      setDiskUsage(usage);
-    } catch (error) {
-      appendLog(t("explore.error", { error: error instanceof Error ? error.message : String(error) }), "stderr");
-    }
-  };
-
   return {
     downloads, modelProgress, diskUsage, justImportedIds,
     handleModelDownload, handlePauseTask, handleResumeTasks, handlePauseTasks,
     handleClearDone, handleCancelTask, handleDeleteTask, deleteTasksImpl,
-    handleRetry, handleReveal, pickModelsDirFlow,
+    handleRetry, handleReveal,
   };
 }

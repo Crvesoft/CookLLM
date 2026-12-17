@@ -1,7 +1,7 @@
 import { ChevronDown, Download, FolderOpen, Languages, Moon, SlidersHorizontal, Sun, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useI18n } from "../../i18n";
-import { getModelsDir, openConfigDir, pickModelsDir } from "../../tauri";
+import { getModelsDir, openConfigDir, pickModelsDir, revealInFolder } from "../../tauri";
 import type { AppConfig, DiskUsage, LlamaLogPayload } from "../../types";
 import { formatBytes } from "../../utils";
 
@@ -16,14 +16,14 @@ interface Props {
 export default function PreferencesCard({ config, onPersist, onLog, onExportBackup, onImportBackup }: Props) {
   const { t } = useI18n();
   const [modelsDisk, setModelsDisk] = useState<DiskUsage | null>(null);
-  const [backupMenuOpen, setBackupMenuOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<"backup" | "models" | null>(null);
 
   useEffect(() => {
-    if (!backupMenuOpen) return;
-    const close = () => setBackupMenuOpen(false);
+    if (!openMenu) return;
+    const close = () => setOpenMenu(null);
     window.addEventListener("click", close);
     return () => window.removeEventListener("click", close);
-  }, [backupMenuOpen]);
+  }, [openMenu]);
   useEffect(() => { void getModelsDir().then(setModelsDisk).catch(() => undefined); }, [config.modelsDir]);
 
   const chooseModelsDir = async () => {
@@ -33,6 +33,15 @@ export default function PreferencesCard({ config, onPersist, onLog, onExportBack
       await onPersist({ ...config, modelsDir: picked }, t("toast.dirChanged"));
       const usage = await getModelsDir();
       setModelsDisk(usage);
+    } catch (error) {
+      onLog(error instanceof Error ? error.message : String(error), "stderr");
+    }
+  };
+
+  const openModelsDir = async () => {
+    try {
+      const path = modelsDisk?.path || config.modelsDir || (await getModelsDir())?.path;
+      if (path) await revealInFolder(path);
     } catch (error) {
       onLog(error instanceof Error ? error.message : String(error), "stderr");
     }
@@ -72,11 +81,11 @@ export default function PreferencesCard({ config, onPersist, onLog, onExportBack
           <span className="settings-row-desc">{t("st.storageDesc")}</span>
           <div className="settings-control">
             <div className="backup-menu" onClick={(event) => event.stopPropagation()}>
-              <button className="secondary-button compact" onClick={() => setBackupMenuOpen((open) => !open)}><FolderOpen size={14} />{t("st.manageBackup")}<ChevronDown size={13} /></button>
-              {backupMenuOpen && <div className="context-menu backup-menu-list">
-                <button onClick={() => { setBackupMenuOpen(false); void onExportBackup(); }}><Download size={14} />{t("st.exportBackup")}</button>
-                <button onClick={() => { setBackupMenuOpen(false); void onImportBackup(); }}><Upload size={14} />{t("st.importBackup")}</button>
-                <button onClick={() => { setBackupMenuOpen(false); void openConfigDir().catch(() => undefined); }}><FolderOpen size={14} />{t("st.openConfigDir")}</button>
+              <button className="secondary-button compact settings-action-btn" onClick={() => setOpenMenu((menu) => (menu === "backup" ? null : "backup"))}><FolderOpen size={14} />{t("st.manageBackup")}<ChevronDown size={13} /></button>
+              {openMenu === "backup" && <div className="context-menu backup-menu-list">
+                <button onClick={() => { setOpenMenu(null); void onExportBackup(); }}><Download size={14} />{t("st.exportBackup")}</button>
+                <button onClick={() => { setOpenMenu(null); void onImportBackup(); }}><Upload size={14} />{t("st.importBackup")}</button>
+                <button onClick={() => { setOpenMenu(null); void openConfigDir().catch(() => undefined); }}><FolderOpen size={14} />{t("st.openConfigDir")}</button>
               </div>}
             </div>
           </div>
@@ -85,7 +94,13 @@ export default function PreferencesCard({ config, onPersist, onLog, onExportBack
           <span className="settings-row-label">{t("st.modelsDirTitle")}</span>
           <span className="settings-row-desc">{modelsDisk ? t("st.modelsDirDesc", { free: formatBytes(modelsDisk.freeBytes) }) : t("st.modelsDirDesc", { free: "--" })}</span>
           <div className="settings-control">
-            <button className="secondary-button compact" onClick={() => void chooseModelsDir()}><FolderOpen size={14} />{t("st.changeDir")}</button>
+            <div className="backup-menu" onClick={(event) => event.stopPropagation()}>
+              <button className="secondary-button compact settings-action-btn" onClick={() => setOpenMenu((menu) => (menu === "models" ? null : "models"))}><FolderOpen size={14} />{t("st.manageModelsDir")}<ChevronDown size={13} /></button>
+              {openMenu === "models" && <div className="context-menu backup-menu-list">
+                <button onClick={() => { setOpenMenu(null); void openModelsDir(); }}><FolderOpen size={14} />{t("st.openModelsDir")}</button>
+                <button onClick={() => { setOpenMenu(null); void chooseModelsDir(); }}><FolderOpen size={14} />{t("st.changeDir")}</button>
+              </div>}
+            </div>
           </div>
         </div>
         <div className="settings-row">

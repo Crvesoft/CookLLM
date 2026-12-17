@@ -91,7 +91,7 @@ export default function HfTokenCard({ config, onPersist }: { config: AppConfig; 
           <div className="auth-btn-group">
             <button
               type="button"
-              className="secondary-button compact auth-action-btn"
+              className="secondary-button compact settings-action-btn"
               onClick={() => void runHfTokenTest()}
               disabled={hfTesting}
             >
@@ -100,7 +100,7 @@ export default function HfTokenCard({ config, onPersist }: { config: AppConfig; 
             </button>
             <button
               type="button"
-              className="secondary-button compact auth-action-btn"
+              className="secondary-button compact settings-action-btn"
               onClick={saveHfToken}
               disabled={hfTesting}
             >

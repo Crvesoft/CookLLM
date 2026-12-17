@@ -1,4 +1,4 @@
-import { Download, ExternalLink, FolderOpen, HardDrive, Loader2, Search, Star, X } from "lucide-react";
+import { Download, ExternalLink, HardDrive, Loader2, Search, Star, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import type { GpuVramStatus, HardwareInfo } from "../../tauri";
@@ -22,7 +22,6 @@ interface FileModalProps {
   queuedKeys: Set<string>;
   onDownloadFile: (file: HfFile) => void;
   onCancelDownloadFile?: (file: HfFile) => void;
-  onPickModelsDir: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -43,7 +42,6 @@ export default function FileModal({
   queuedKeys,
   onDownloadFile,
   onCancelDownloadFile,
-  onPickModelsDir,
   onClose,
 }: FileModalProps) {
   const { t } = useI18n();
@@ -409,12 +407,8 @@ export default function FileModal({
                 ) : null}
               </span>
             ) : null}
-            <button type="button" className="file-modal-dir-btn" onClick={() => void onPickModelsDir()}>
-              <FolderOpen size={12} />
-              <span>{t("explore.changeDir")}</span>
-            </button>
           </div>
-          <button type="button" className="secondary-button compact" onClick={onClose}>{t("ariaClose")}</button>
+          <button type="button" className="secondary-button compact settings-action-btn" onClick={onClose}>{t("ariaClose")}</button>
         </footer>
       </section>
     </div>

@@ -368,9 +368,6 @@ export default function ProfilesPage({
         <span className={cn("card-select-check", isSelected && "checked")} aria-hidden="true">
           <Check size={13} strokeWidth={2.5} />
         </span>
-        <div className={cn("profile-number", ACCENTS[index % ACCENTS.length])}>
-          0{index + 1}
-        </div>
         <div className="profile-card-head">
           <div>
             <h3>{profile.name}</h3>
@@ -408,10 +405,10 @@ export default function ProfilesPage({
         </div>
         {renderProfileFlags(summary, false)}
         <div className="profile-card-actions" onClick={(event) => event.stopPropagation()}>
-          <button className="secondary-button" onClick={() => { setMenuProfileId(null); onEdit(owner.id, profile); }}>
+          <button className="secondary-button settings-action-btn" onClick={() => { setMenuProfileId(null); onEdit(owner.id, profile); }}>
             <Pencil size={14} />{t("editProfileAction")}
           </button>
-          <button className="secondary-button" onClick={() => { setMenuProfileId(null); onDuplicate(owner.id, profile); }}>
+          <button className="secondary-button settings-action-btn" onClick={() => { setMenuProfileId(null); onDuplicate(owner.id, profile); }}>
             <Copy size={14} />{t("duplicate")}
           </button>
         </div>
@@ -477,10 +474,10 @@ export default function ProfilesPage({
           {renderProfileFlags(summary, true)}
         </div>
         <div className="profile-row-actions" onClick={(event) => event.stopPropagation()}>
-          <button className="secondary-button compact" onClick={() => { setMenuProfileId(null); onEdit(owner.id, profile); }}>
+          <button className="secondary-button compact settings-action-btn" onClick={() => { setMenuProfileId(null); onEdit(owner.id, profile); }}>
             <Pencil size={13} />{t("editProfileAction")}
           </button>
-          <button className="secondary-button compact" onClick={() => { setMenuProfileId(null); onDuplicate(owner.id, profile); }} title={t("duplicate")}>
+          <button className="secondary-button compact settings-action-btn icon-only" onClick={() => { setMenuProfileId(null); onDuplicate(owner.id, profile); }} title={t("duplicate")}>
             <Copy size={13} />
           </button>
           <div className="model-menu-wrap">
@@ -586,10 +583,10 @@ export default function ProfilesPage({
               <List size={15} />
             </button>
           </div>
-          <button className={cn("secondary-button", selectMode && "active")} onClick={toggleSelectMode}>
+          <button className={cn("secondary-button settings-action-btn", selectMode && "active")} onClick={toggleSelectMode}>
             <ListChecks size={15} />{selectMode ? t("exitBulk") : t("bulkManage")}
           </button>
-          <button className="primary-button" onClick={startCreate} disabled={!models.length} title={!models.length ? t("needModelFirst") : undefined}>
+          <button className="primary-button settings-action-btn" onClick={startCreate} disabled={!models.length} title={!models.length ? t("needModelFirst") : undefined}>
             <Plus size={16} />{t("newProfile")}
           </button>
         </div>
@@ -600,8 +597,8 @@ export default function ProfilesPage({
           <span>{t("bulkSelectedPrefix")}<strong>{selectedKeys.size}</strong>{t("profiles.unit")}</span>
           <button className="text-button" onClick={selectAll}>{t("selectAll")}</button>
           <div className="bulk-spacer" />
-          <button className="secondary-button compact" disabled={!selectedKeys.size} onClick={() => setSelectedKeys(new Set())}>{t("clearSelection")}</button>
-          <button className="danger-button" disabled={!selectedKeys.size} onClick={() => setConfirmDelete(true)}><Trash2 size={14} />{t("deleteSelected", { count: selectedKeys.size })}</button>
+          <button className="secondary-button compact settings-action-btn" disabled={!selectedKeys.size} onClick={() => setSelectedKeys(new Set())}>{t("clearSelection")}</button>
+          <button className="danger-button settings-action-btn" disabled={!selectedKeys.size} onClick={() => setConfirmDelete(true)}><Trash2 size={14} />{t("deleteSelected", { count: selectedKeys.size })}</button>
         </div>
       )}
 
@@ -664,7 +661,7 @@ export default function ProfilesPage({
               <div><Plus size={26} /></div>
               <h3>{t("emptyModelTitle")}</h3>
               <p>{t("emptyModelDesc", { name: modelTitle(model) })}</p>
-              <button className="secondary-button" onClick={startCreate}>
+              <button className="secondary-button settings-action-btn" onClick={startCreate}>
                 <Plus size={16} />{t("newProfile")}
               </button>
             </div>

@@ -64,7 +64,7 @@ export default function NetworkCard({ config, onPersist }: { config: AppConfig; 
           ) : (
             <span className="net-status">{t("net.directHint")}</span>
           )}
-          <button className="secondary-button compact net-test" onClick={() => void runProxyTest()} disabled={netTesting}>
+          <button className="secondary-button compact settings-action-btn" onClick={() => void runProxyTest()} disabled={netTesting}>
             {netTesting ? <Loader2 size={14} className="spin" /> : <Wifi size={14} />}
             {netTesting ? t("net.testing") : t("net.test")}
           </button>

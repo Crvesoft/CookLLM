@@ -379,18 +379,6 @@
 }
 
 .task-batch-toggle-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 7px;
-  border: 1px solid #383838;
-  background: rgba(255, 255, 255, .04);
-  color: #8d97a9;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
   transition: .15s ease;
   user-select: none;
   white-space: nowrap
@@ -408,18 +396,6 @@
 }
 
 .task-batch-exit-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid #444444;
-  background: #262626;
-  color: #cbd5e1;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
   transition: .15s;
   white-space: nowrap
 }
@@ -886,17 +862,6 @@
 }
 
 .task-inline-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 7px;
-  color: #aeb7c7;
-  background: transparent;
-  font-size: 12px;
-  font-weight: 600;
   cursor: pointer;
   transition: .15s
 }
@@ -917,7 +882,6 @@
   color: #aeb7c7;
   background: transparent
 }
-
 .task-batch-count {
   font-weight: 600;
   color: #ffd3a0;

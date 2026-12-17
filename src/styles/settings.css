@@ -228,11 +228,6 @@
   white-space: nowrap
 }
 
-.net-test {
-  flex: none;
-  height: 32px;
-  font-size: 12px
-}
 
 .net-tag {
   display: inline-flex;
@@ -404,15 +399,6 @@
   flex-shrink: 0;
 }
 
-.auth-action-btn {
-  height: 36px !important;
-  padding: 0 16px !important;
-  font-size: 13px !important;
-  font-weight: 500 !important;
-  border-radius: 8px !important;
-  white-space: nowrap !important;
-}
-
 .hf-token-error {
   margin: 10px 0 0;
   color: #ef4444;
@@ -552,6 +538,58 @@
   align-items: center;
   justify-content: flex-end;
   min-width: 140px;
+}
+
+/* 统一动作按钮：设置页与运行预设页等操作按钮共享同一尺寸、圆角与排版 */
+.settings-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+}
+
+.secondary-button.settings-action-btn,
+.primary-button.settings-action-btn,
+.engine-primary-btn.settings-action-btn,
+.danger-button.settings-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.primary-button.settings-action-btn,
+.engine-primary-btn.settings-action-btn {
+  font-weight: 600;
+}
+
+.danger-button.settings-action-btn {
+  font-weight: 500;
+}
+
+.settings-action-btn.icon-only {
+  width: 32px;
+  padding: 0;
+}
+
+.settings-action-btn svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
 }
 
 .backup-menu {
@@ -1613,15 +1651,6 @@
   border: 1px solid rgba(255, 255, 255, 0.08);
   background: #1a1a1f;
   white-space: nowrap;
-}
-
-.nav-reset-btn {
-  height: 28px;
-  padding: 0 10px;
-  font-size: 12px;
-  gap: 5px;
-  display: inline-flex;
-  align-items: center;
 }
 
 .nav-scope-row {

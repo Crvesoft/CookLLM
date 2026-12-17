@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import type { AppConfig, LlamaEngine } from "../types";
 import { getEngineTypeDisplay } from "../utils";
 import type { PersistConfig, Translate } from "./types";
@@ -12,6 +12,9 @@ interface UseEnginesOptions {
 
 /** 引擎注册表：兼容旧版单 serverPath 配置，统一输出引擎列表与当前生效引擎 */
 export function useEngines({ config, persist, setToast, t }: UseEnginesOptions) {
+  const configRef = useRef(config);
+  configRef.current = config;
+
   const appEngines = useMemo<LlamaEngine[]>(() => {
     const raw =
       config.engines && config.engines.length > 0
@@ -51,22 +54,22 @@ export function useEngines({ config, persist, setToast, t }: UseEnginesOptions) 
   };
 
   const handleSaveEngine = async (engine: LlamaEngine) => {
-    const nextEngines = config.engines && config.engines.length > 0 ? [...config.engines] : [];
+    const current = configRef.current;
+    const nextEngines = current.engines && current.engines.length > 0 ? [...current.engines] : [];
     const idx = nextEngines.findIndex((e) => e.id === engine.id);
     if (idx >= 0) {
       nextEngines[idx] = engine;
     } else {
       nextEngines.push(engine);
     }
-    const isCurActive = engine.id === config.activeEngineId;
-    await persist(
-      {
-        ...config,
-        engines: nextEngines,
-        serverPath: isCurActive ? engine.path : config.serverPath,
-      },
-      t("toast.settingsSaved"),
-    );
+    const isCurActive = engine.id === current.activeEngineId;
+    const nextConfig: AppConfig = {
+      ...current,
+      engines: nextEngines,
+      serverPath: isCurActive ? engine.path : current.serverPath,
+    };
+    configRef.current = nextConfig;
+    await persist(nextConfig, t("toast.settingsSaved"));
   };
 
   const handleDeleteEngine = async (engineId: string) => {

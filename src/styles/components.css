@@ -805,21 +805,21 @@
 
 /* 弱化工具栏动作按钮亮色套 */
 [data-theme="light"] .models-toolbar-actions .secondary-button,
-[data-theme="light"] .profile-bar-actions .secondary-button {
+[data-theme="light"] .profile-bar-actions .secondary-button:not(.settings-action-btn) {
   background: #ffffff;
   border-color: #d8dfeb;
   color: #5f6a7d;
 }
 
 [data-theme="light"] .models-toolbar-actions .secondary-button:hover,
-[data-theme="light"] .profile-bar-actions .secondary-button:hover {
+[data-theme="light"] .profile-bar-actions .secondary-button:not(.settings-action-btn):hover {
   color: #1f2937;
   background: #f5f7fa;
   border-color: #cbd3e0;
 }
 
 [data-theme="light"] .models-toolbar-actions .primary-button,
-[data-theme="light"] .profile-bar-actions .primary-button,
+[data-theme="light"] .profile-bar-actions .primary-button:not(.settings-action-btn),
 [data-theme="light"] .profile-editor>footer .primary-button {
   height: 32px;
   padding: 0 14px;
@@ -831,7 +831,7 @@
 }
 
 [data-theme="light"] .models-toolbar-actions .primary-button:hover,
-[data-theme="light"] .profile-bar-actions .primary-button:hover,
+[data-theme="light"] .profile-bar-actions .primary-button:not(.settings-action-btn):hover,
 [data-theme="light"] .profile-editor>footer .primary-button:hover {
   background: #fce7cb;
   border-color: #e5be85;

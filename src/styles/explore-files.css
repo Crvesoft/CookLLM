@@ -462,28 +462,6 @@
   background: #ef4444
 }
 
-.file-modal-dir-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 10px;
-  border: 1px solid #573a1f;
-  border-radius: 7px;
-  background: #2b1d11;
-  color: #f0a454;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: .14s ease
-}
-
-.file-modal-dir-btn:hover {
-  border-color: #9a6230;
-  background: #352314
-}
-
 .file-modal>footer button {
   flex: none;
   flex-shrink: 0
@@ -721,45 +699,8 @@
 }
 
 .hf-download-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: none;
-  padding: 5px 11px;
-  border: 1px solid #3c3c3c;
-  border-radius: 999px;
-  color: #cbd2de;
-  background: #ffffff0d;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: .15s
-}
-
-.hf-download-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  flex: none;
   min-width: 82px;
-  height: 28px;
-  padding: 0 12px;
-  border: 1px solid #3c3c3c;
-  border-radius: 999px;
-  color: #cbd2de;
-  background: #ffffff0d;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: .15s;
   box-sizing: border-box
-}
-
-.hf-download-btn:hover {
-  color: #ffd3a0;
-  border-color: #9a6230;
-  background: #2b1c10
 }
 
 .hf-download-btn.queued {
@@ -793,9 +734,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  font-size: 11.5px;
-  font-weight: 600;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
   color: #f87171;
   background: rgba(239, 68, 68, .14);
   opacity: 0;
@@ -866,9 +807,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  font-size: 11.5px;
-  font-weight: 600;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
   color: #f87171;
   background: rgba(239, 68, 68, .16);
   opacity: 0;
@@ -934,12 +875,6 @@
 
 .hf-file-row:hover {
   background: #26231f
-}
-
-.hf-file-row:hover .hf-download-btn:not(.downloading):not(.queued) {
-  color: #ffd3a0;
-  border-color: #9a6230;
-  background: #2b1c10
 }
 
 .hf-file-row.downloading {
@@ -1390,12 +1325,6 @@
   background: #fffbf5
 }
 
-[data-theme="light"] .hf-file-row:hover .hf-download-btn:not(.downloading):not(.queued) {
-  color: #b96a10;
-  border-color: #f0c993;
-  background: #fff5e8
-}
-
 [data-theme="light"] .hf-file-row-preferred {
   background: #f2fbf6
 }
@@ -1408,34 +1337,6 @@
   transform: translateY(-1px);
   border-color: #cbd5e1;
   box-shadow: 0 6px 18px rgba(30, 40, 60, .06)
-}
-
-[data-theme="light"] .hf-trend-card .secondary-button,
-[data-theme="light"] .hf-model-row .secondary-button {
-  background: #ffffff;
-  border-color: #d8dfeb;
-  color: #5f6a7d
-}
-
-[data-theme="light"] .hf-trend-card .secondary-button:hover,
-[data-theme="light"] .hf-model-row .secondary-button:hover {
-  color: #1f2937;
-  background: #f5f7fa;
-  border-color: #cbd3e0
-}
-
-[data-theme="light"] .hf-trend-card .secondary-button,
-[data-theme="light"] .hf-model-row .secondary-button [data-theme="light"] .hf-model-row .secondary-button {
-  background: #ffffff;
-  border-color: #d8dfeb;
-  color: #5f6a7d
-}
-
-[data-theme="light"] .hf-trend-card .secondary-button:hover,
-[data-theme="light"] .hf-model-row .secondary-button:hover [data-theme="light"] .hf-model-row .secondary-button:hover {
-  color: #1f2937;
-  background: #f5f7fa;
-  border-color: #cbd3e0
 }
 
 [data-theme="light"] .hf-model-title strong {
@@ -1856,22 +1757,10 @@
 }
 
 
-[data-theme="light"] .task-batch-toggle-btn {
-  border-color: #dce2ec;
-  background: #f1f4f9;
-  color: #5f6b7c
-}
-
 [data-theme="light"] .task-batch-toggle-btn:hover {
   color: #1e293b;
   background: #e5e9f1;
   border-color: #cbd5e1
-}
-
-[data-theme="light"] .task-batch-exit-btn {
-  border-color: #cbd5e1;
-  background: #f1f5f9;
-  color: #334155
 }
 
 [data-theme="light"] .task-done-time {
@@ -2015,17 +1904,6 @@
   background: #e2e8f0
 }
 
-[data-theme="light"] .file-modal-dir-btn {
-  color: #c26114;
-  background: #fff5e8;
-  border-color: #f2cf9f
-}
-
-[data-theme="light"] .file-modal-dir-btn:hover {
-  background: #fde9ce;
-  border-color: #e7b575
-}
-
 [data-theme="light"] .hf-vram-tag {
   color: #06764d;
   background: #e3f7ee;
@@ -2093,18 +1971,6 @@
 
 [data-theme="light"] .hf-file-speed {
   color: #d97706
-}
-
-[data-theme="light"] .hf-download-btn {
-  color: #3d4757;
-  background: #ffffff;
-  border-color: #d3dbe6
-}
-
-[data-theme="light"] .hf-download-btn:hover {
-  color: #b96a10;
-  border-color: #dd8239;
-  background: #fdf1dd
 }
 
 [data-theme="light"] .hf-download-btn.queued {

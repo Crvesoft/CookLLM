@@ -75,17 +75,17 @@ export default function AboutCard({ config, appUpdate, updatePhase, updatePercen
               </button>
             </label>
             {updatePhase === "ready" ? (
-              <button className="primary-button compact" onClick={onOpenUpdateDialog}>
+              <button className="primary-button compact settings-action-btn" onClick={onOpenUpdateDialog}>
                 {scheduledOnExit ? <Clock size={14} /> : <RotateCw size={14} />}
                 {scheduledOnExit ? t("update.pillScheduled") : t("update.pillRestart")}
               </button>
             ) : updatePhase === "downloading" ? (
-              <button className="secondary-button compact" onClick={onOpenUpdateDialog}>
+              <button className="secondary-button compact settings-action-btn" onClick={onOpenUpdateDialog}>
                 <Loader2 size={14} className="spin" />
                 {appUpdate?.latestTag ? `${appUpdate.latestTag}${updatePercent != null ? ` · ${updatePercent}%` : ""}` : t("st.checkingUpdate")}
               </button>
             ) : (
-              <button className="secondary-button compact" disabled={checkingUpdate} onClick={() => void runUpdateCheck()}>
+              <button className="secondary-button compact settings-action-btn" disabled={checkingUpdate} onClick={() => void runUpdateCheck()}>
                 {checkingUpdate ? <Loader2 size={14} className="spin" /> : updateCheckDone ? <Check size={14} /> : <RefreshCw size={14} />}
                 {checkingUpdate ? t("st.checkingUpdate") : updateCheckDone ? t("st.checkDoneShort") : t("st.checkUpdate")}
               </button>

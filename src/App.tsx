@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { DEMO_CONFIG, DEFAULT_PROFILES, DEFAULT_NINFER_PROFILES, migrateConfig, resolvePerfConfig, resolveSidebarNav, uid } from "./data";
 import { setLocale, useI18n } from "./i18n";
 import { checkOrphanServer, exportConfigBackup, getServerStatus, isTauri, loadConfig, onConfigUpdated, onShortcutOpenEngineHub, onLlamaLog, onServerLifecycle, onTrayViewError, onWebUiState, openExternal, pathsExist, pickConfigBackup, pickDirectory, reportStartupTiming, retryWebUi as requestWebUiRetry, saveConfig, setWindowTheme, showMainWindow, type ConfigBackupEnvelope, type WebUiStatePayload } from "./tauri";
-import { PAGE_LOG_MODE, type AppConfig, type LlamaReleaseChannel, type Page, type ServerStatus, type Theme } from "./types";
+import { PAGE_LOG_MODE, type AppConfig, type EngineUpdateInfo, type LlamaEngine, type LlamaReleaseChannel, type Page, type ServerStatus, type Theme } from "./types";
 import { EMPTY_STATUS, cn, modelTitle, parseTokPerSec, isKeyboardEventMatchingShortcut, DEFAULT_SHORTCUTS } from "./utils";
 import LogDock from "./components/LogDock";
 import { LogsPage, Sidebar, Toast, Topbar } from "./components/Layout";
@@ -183,7 +183,7 @@ export default function App() {
     downloads, modelProgress, diskUsage, justImportedIds,
     handleModelDownload, handlePauseTask, handleResumeTasks, handlePauseTasks,
     handleClearDone, handleCancelTask, handleDeleteTask, deleteTasksImpl,
-    handleRetry, handleReveal, pickModelsDirFlow,
+    handleRetry, handleReveal,
   } = useDownloads({ config, configRef, configReady, persist, setToast, appendLog, setSelectedProfiles, t });
   const {
     serviceAbnormal, tokSample, setTokSample, inferenceTrackerRef, latestInference, setLatestInference, inferenceHistory, setInferenceHistory,
@@ -198,6 +198,36 @@ export default function App() {
   /** llama.cpp 运行时管理中心（Alt+Shift+E） */
   const [engineHubOpen, setEngineHubOpen] = useState(false);
   const [engineAddModalOpen, setEngineAddModalOpen] = useState(false);
+  /** 引擎更新检测结果缓存：弹窗关闭卸载后仍保留，重开无需重新检测 */
+  const [engineUpdates, setEngineUpdates] = useState<Record<string, EngineUpdateInfo>>({});
+  const handleSaveEngineAndSyncUpdates = async (engine: LlamaEngine) => {
+    const prev = appEngines.find((e) => e.id === engine.id);
+    if (
+      prev &&
+      (prev.path !== engine.path ||
+        prev.version !== engine.version ||
+        prev.backend !== engine.backend ||
+        prev.cudaVersion !== engine.cudaVersion ||
+        prev.engineType !== engine.engineType)
+    ) {
+      setEngineUpdates((map) => {
+        if (!map[engine.id]) return map;
+        const next = { ...map };
+        delete next[engine.id];
+        return next;
+      });
+    }
+    await handleSaveEngine(engine);
+  };
+  const handleDeleteEngineAndSyncUpdates = (engineId: string) => {
+    setEngineUpdates((map) => {
+      if (!map[engineId]) return map;
+      const next = { ...map };
+      delete next[engineId];
+      return next;
+    });
+    void handleDeleteEngine(engineId);
+  };
   /** 配置备份导入向导弹窗 */
   const [backupImportEnvelope, setBackupImportEnvelope] = useState<ConfigBackupEnvelope | null>(null);
 
@@ -534,6 +564,17 @@ export default function App() {
     (channel: LlamaReleaseChannel) => {
       const latest = configRef.current;
       void persist({ ...latest, llamaReleaseChannel: channel }, "");
+      setEngineUpdates((map) => {
+        let changed = false;
+        const next = { ...map };
+        for (const [id, info] of Object.entries(next)) {
+          if (info.channel && info.channel !== channel) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : map;
+      });
     },
     [persist],
   );
@@ -581,7 +622,7 @@ export default function App() {
     <div className={cn("workspace", isDockPage && "dock-mode")}><Topbar page={page} status={status} abnormal={serviceAbnormal} busy={busy} serviceStarting={serviceStarting} onToggleService={handleToggleTopbarService} models={config.models} modelId={quickModelId || config.preferredModelId || config.models[0]?.id || ""} onSelectModel={setQuickModelId} zenMode={zenMode} onToggleZenMode={handleToggleZenMode} /><main className="main-content">
       {page === "models" && <ModelsPage config={config} models={filteredModels} status={status} selectedProfiles={selectedProfiles} busy={busy} serviceStarting={serviceStarting} startingModelId={startingModelId} query={query} onQuery={setQuery} onAddModel={openImport} onSelectProfile={handleSelectModelProfile} onStart={handleStart} onStop={handleStop} onEditProfile={handleEditModelProfile} onAddProfile={handleAddModelProfile} onRenameModel={renameModel} onUpdateModelTags={updateModelTags} onSetDefaultModel={setDefaultModel} onLinkSplitShard={linkModelSplitShard} onUnlinkSplitShard={unlinkModelSplitShard} onSetModelPlePath={setModelPlePath} onOpenProfiles={handleOpenProfiles} menuModelId={menuModelId} onMenuModel={setMenuModelId} onRemoveModel={removeModel} onReorderModel={reorderModels} onDeleteMultipleModels={removeMultipleModels} justImportedIds={justImportedIds} onToast={setToast} />}
       <Suspense fallback={null}>
-        {exploreMounted && <ExplorePage visible={page === "explore"} config={config} onPersist={persist} onToast={setToast} onLog={appendLog} diskUsage={diskUsage} onPickModelsDir={pickModelsDirFlow} onDownload={handleModelDownload} activeDownloads={downloads} progressMap={modelProgress} onPauseTask={handlePauseTask} onResumeTasks={handleResumeTasks} onPauseTasks={handlePauseTasks} onClearDone={handleClearDone} onCancelTask={handleCancelTask} onDeleteTask={handleDeleteTask} onDeleteTasks={deleteTasksImpl} onRetry={handleRetry} onReveal={handleReveal} onGoSettings={handleGoSettings} />}
+        {exploreMounted && <ExplorePage visible={page === "explore"} config={config} onPersist={persist} onToast={setToast} onLog={appendLog} diskUsage={diskUsage} onDownload={handleModelDownload} activeDownloads={downloads} progressMap={modelProgress} onPauseTask={handlePauseTask} onResumeTasks={handleResumeTasks} onPauseTasks={handlePauseTasks} onClearDone={handleClearDone} onCancelTask={handleCancelTask} onDeleteTask={handleDeleteTask} onDeleteTasks={deleteTasksImpl} onRetry={handleRetry} onReveal={handleReveal} onGoSettings={handleGoSettings} />}
         {page === "profiles" && <ProfilesPage models={config.models} engines={config.engines} activeEngineId={config.activeEngineId} onEdit={(modelId, profile) => setProfileEditing({ modelId, profile })} onDelete={deleteProfile} onDuplicate={duplicateProfile} onSetDefault={setDefaultProfile} onReorderProfile={reorderProfiles} onDeleteProfiles={deleteMultipleProfiles} onCreateProfiles={createProfiles} />}
       </Suspense>
       {/* 会话页保持常驻（隐藏而非卸载）：切换菜单不销毁内嵌 WebUI，回来时无需从聊天记录重新进入；WebUI 始终填满 Dock 下全部剩余高度 */}
@@ -682,8 +723,10 @@ export default function App() {
           llamaReleaseChannel={config.llamaReleaseChannel || "nightly"}
           onChangeLlamaReleaseChannel={handleChangeLlamaReleaseChannel}
           onSelectActiveEngine={handleSelectActiveEngine}
-          onSaveEngine={handleSaveEngine}
-          onDeleteEngine={handleDeleteEngine}
+          onSaveEngine={handleSaveEngineAndSyncUpdates}
+          onDeleteEngine={handleDeleteEngineAndSyncUpdates}
+          updateMap={engineUpdates}
+          setUpdateMap={setEngineUpdates}
           onOpenAddModal={() => setEngineAddModalOpen(true)}
           onInstallOfficialEngine={startOfficialInstall}
           onLog={appendLog}

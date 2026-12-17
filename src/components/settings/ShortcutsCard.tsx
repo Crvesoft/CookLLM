@@ -141,7 +141,7 @@ export default function ShortcutsCard({ config, onPersist }: { config: AppConfig
         <div className="settings-card-header-actions">
           <button
             type="button"
-            className="ghost-button compact shortcuts-header-reset-btn"
+            className="secondary-button compact settings-action-btn"
             onClick={handleResetShortcutDefaults}
             title={t("st.shortcutsReset")}
           >

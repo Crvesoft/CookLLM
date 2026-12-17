@@ -620,7 +620,7 @@ export default function EngineCard({
           <div className="settings-card-header-actions">
             <button
               type="button"
-              className="secondary-button compact engine-header-hub-btn"
+              className="secondary-button compact engine-header-hub-btn settings-action-btn"
               onClick={() => onOpenEngineHub?.()}
               title={t("llama.manageInstallHubBtn")}
             >
@@ -981,7 +981,7 @@ export default function EngineCard({
                 <div className="engine-row-actions">
                   <button
                     type="button"
-                    className="secondary-button compact"
+                    className="secondary-button compact settings-action-btn"
                     disabled={checking || updating}
                     onClick={() => void runCheck()}
                   >
@@ -992,7 +992,7 @@ export default function EngineCard({
                   {isUpToDate ? (
                     <button
                       type="button"
-                      className="secondary-button compact"
+                      className="secondary-button compact settings-action-btn"
                       disabled={updating || checking}
                       onClick={() => void forceReinstall()}
                     >
@@ -1002,7 +1002,7 @@ export default function EngineCard({
                   ) : (
                     <button
                       type="button"
-                      className="engine-primary-btn compact"
+                      className="engine-primary-btn compact settings-action-btn"
                       disabled={updating || checking}
                       onClick={() => void startUpdate()}
                     >

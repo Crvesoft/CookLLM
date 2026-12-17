@@ -184,7 +184,7 @@
 
 /* 弱化主页与预设页的次级动作按钮：高度 32px，细腻质感，避免争夺顶栏视觉焦点 */
 .models-toolbar-actions .secondary-button,
-.profile-bar-actions .secondary-button {
+.profile-bar-actions .secondary-button:not(.settings-action-btn) {
   height: 32px;
   padding: 0 11px;
   font-size: 13px;
@@ -194,7 +194,7 @@
 }
 
 .models-toolbar-actions .secondary-button:hover,
-.profile-bar-actions .secondary-button:hover {
+.profile-bar-actions .secondary-button:not(.settings-action-btn):hover {
   color: #cbd4e2;
   border-color: #484848;
   background: #2e2e2e;
@@ -208,7 +208,7 @@
 }
 
 .models-toolbar-actions .primary-button,
-.profile-bar-actions .primary-button,
+.profile-bar-actions .primary-button:not(.settings-action-btn),
 .profile-editor>footer .primary-button {
   height: 32px;
   padding: 0 14px;
@@ -223,7 +223,7 @@
 }
 
 .models-toolbar-actions .primary-button:hover,
-.profile-bar-actions .primary-button:hover,
+.profile-bar-actions .primary-button:not(.settings-action-btn):hover,
 .profile-editor>footer .primary-button:hover {
   background: rgba(255, 107, 40, .22);
   border-color: rgba(255, 107, 40, .6);
@@ -273,7 +273,7 @@
 }
 
 .models-toolbar-actions .primary-button:hover,
-.profile-bar-actions .primary-button:hover,
+.profile-bar-actions .primary-button:not(.settings-action-btn):hover,
 .profile-editor>footer .primary-button:hover {
   background: rgba(255, 107, 40, .22);
   border-color: rgba(255, 107, 40, .6);

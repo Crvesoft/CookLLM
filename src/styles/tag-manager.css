@@ -718,26 +718,6 @@
   transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease, background .18s ease;
 }
 
-.profile-number {
-  position: absolute;
-  right: -4px;
-  top: -16px;
-  font: 700 68px Inter;
-  color: rgba(139, 92, 246, .08)
-}
-
-.profile-number.cyan {
-  color: rgba(25, 200, 209, .08)
-}
-
-.profile-number.amber {
-  color: rgba(244, 180, 84, .08)
-}
-
-.profile-number.rose {
-  color: rgba(240, 100, 141, .08)
-}
-
 .profile-card-head {
   position: relative;
   display: flex;

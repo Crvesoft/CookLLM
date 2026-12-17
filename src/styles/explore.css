@@ -1406,43 +1406,7 @@
   justify-content: center
 }
 
-.hf-trend-card .secondary-button,
-.hf-model-row .secondary-button {
-  height: 30px;
-  padding: 0 11px;
-  font-size: 12.5px;
-  border: 1px solid #383838;
-  color: #8c97aa;
-  background: #252525;
-  border-radius: 7px;
-  transition: .15s ease
-}
 
-.hf-trend-card .secondary-button:hover,
-.hf-model-row .secondary-button:hover {
-  color: #cbd4e2;
-  border-color: #484848;
-  background: #2e2e2e
-}
-
-.hf-trend-card .secondary-button,
-.hf-model-row .secondary-button .hf-model-row .secondary-button {
-  height: 30px;
-  padding: 0 11px;
-  font-size: 12.5px;
-  border: 1px solid #383838;
-  color: #8c97aa;
-  background: #252525;
-  border-radius: 7px;
-  transition: .15s ease
-}
-
-.hf-trend-card .secondary-button:hover,
-.hf-model-row .secondary-button:hover .hf-model-row .secondary-button:hover {
-  color: #cbd4e2;
-  border-color: #484848;
-  background: #2e2e2e
-}
 
 .hf-empty {
   display: flex;

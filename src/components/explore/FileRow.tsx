@@ -89,7 +89,7 @@ export default function FileRow({
         {active ? (
           <button
             type="button"
-            className="hf-download-btn downloading"
+            className="secondary-button compact settings-action-btn hf-download-btn downloading"
             title={t("explore.cancel")}
             onClick={() => onCancel?.(file)}
           >
@@ -109,7 +109,7 @@ export default function FileRow({
         ) : queued ? (
           <button
             type="button"
-            className="hf-download-btn queued"
+            className="secondary-button compact settings-action-btn hf-download-btn queued"
             title={t("explore.cancel")}
             onClick={() => onCancel?.(file)}
           >
@@ -123,7 +123,7 @@ export default function FileRow({
             </span>
           </button>
         ) : (
-          <button type="button" className="hf-download-btn" disabled={disabled} onClick={() => onDownload(file)}>
+          <button type="button" className="secondary-button compact settings-action-btn hf-download-btn" disabled={disabled} onClick={() => onDownload(file)}>
             <Download size={12} />
             <span>{t("explore.downloadShort")}</span>
           </button>

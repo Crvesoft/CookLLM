@@ -143,7 +143,7 @@ export default function SidebarNavCard({ config, onPersist }: Props) {
         <div className="settings-card-header-actions">
           <button
             type="button"
-            className="secondary-button compact nav-reset-btn"
+            className="secondary-button compact settings-action-btn"
             disabled={!isMenuCustomized}
             onClick={resetSidebarMenu}
           >

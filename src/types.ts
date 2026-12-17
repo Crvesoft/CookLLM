@@ -252,6 +252,22 @@ export interface LlamaEngine {
   engineType?: EngineType;
 }
 
+/** 引擎更新检测结果快照（按引擎分支 ID 缓存，关闭重开引擎管理中心后仍保留） */
+export interface EngineUpdateInfo {
+  tag: string;
+  displayTag?: string;
+  buildTag?: string | null;
+  channel?: LlamaReleaseChannel;
+  localVersion?: string;
+  sizeBytes?: number;
+  hasUpdate: boolean;
+  upToDate: boolean;
+  matchBackend?: string;
+  matchHipFamily?: string;
+  hipFamilies?: string[];
+  error?: string;
+}
+
 export interface AppConfig {
   serverPath: string;
   /** 当前激活的默认 llama.cpp / ninfer 引擎分支 ID */

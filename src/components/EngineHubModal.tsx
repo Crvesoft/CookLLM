@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import {
   Cpu,
   Search,
@@ -22,6 +22,7 @@ import {
 import type {
   EngineEnvStatus,
   EngineType,
+  EngineUpdateInfo,
   LlamaBackend,
   LlamaEngine,
   LlamaLogPayload,
@@ -64,21 +65,6 @@ import {
   type InstallableOfficialEngineType,
 } from "./SupportedEnginesModal";
 
-interface EngineUpdateInfo {
-  tag: string;
-  displayTag?: string;
-  buildTag?: string | null;
-  channel?: LlamaReleaseChannel;
-  localVersion?: string;
-  sizeBytes?: number;
-  hasUpdate: boolean;
-  upToDate: boolean;
-  matchBackend?: string;
-  matchHipFamily?: string;
-  hipFamilies?: string[];
-  error?: string;
-}
-
 const POLY_HIP_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "rdna4", label: "RDNA 4" },
   { value: "rdna3", label: "RDNA 3" },
@@ -97,8 +83,11 @@ interface EngineHubModalProps {
   llamaReleaseChannel?: LlamaReleaseChannel;
   onChangeLlamaReleaseChannel?: (channel: LlamaReleaseChannel) => void;
   onSelectActiveEngine: (engine: LlamaEngine) => void;
-  onSaveEngine: (engine: LlamaEngine) => void;
+  onSaveEngine: (engine: LlamaEngine) => void | Promise<void>;
   onDeleteEngine: (engineId: string) => void;
+  /** 跨弹窗生命周期保留的更新检测结果缓存 */
+  updateMap: Record<string, EngineUpdateInfo>;
+  setUpdateMap: Dispatch<SetStateAction<Record<string, EngineUpdateInfo>>>;
   onOpenAddModal: () => void;
   onInstallOfficialEngine?: (engineType: InstallableOfficialEngineType) => void;
   onLog?: (line: string, stream?: LlamaLogPayload["stream"]) => void;
@@ -116,6 +105,8 @@ export default function EngineHubModal({
   onSelectActiveEngine,
   onSaveEngine,
   onDeleteEngine,
+  updateMap,
+  setUpdateMap,
   onOpenAddModal,
   onInstallOfficialEngine,
   onLog,
@@ -130,13 +121,20 @@ export default function EngineHubModal({
   const [envInitReason, setEnvInitReason] = useState<string | null>(null);
 
   // 每个引擎分支的远程版本快照与批量检查状态
-  const [updateMap, setUpdateMap] = useState<Record<string, EngineUpdateInfo>>({});
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [updatingEngineId, setUpdatingEngineId] = useState<string | null>(null);
   const updatingEngineIdRef = useRef<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<DownloadProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [batchUpdate, setBatchUpdate] = useState<{
+    total: number;
+    completed: number;
+    currentId: string | null;
+  } | null>(null);
+  const batchCancelRef = useRef(false);
+  const updateProgressTimerRef = useRef<number | null>(null);
+  const selectedIdRef = useRef(selectedId);
 
   // PolyStrata 后端与 HIP 架构选择（按选中引擎同步）
   const [polyBackend, setPolyBackend] = useState<"cuda" | "hip">("cuda");
@@ -159,6 +157,16 @@ export default function EngineHubModal({
   useEffect(() => {
     updatingEngineIdRef.current = updatingEngineId;
   }, [updatingEngineId]);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  useEffect(() => () => {
+    if (updateProgressTimerRef.current != null) {
+      window.clearTimeout(updateProgressTimerRef.current);
+    }
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -410,56 +418,83 @@ export default function EngineHubModal({
     }
   };
 
-  const handleUpdateSelected = async (force = false) => {
-    if (!selectedEngine || updatingEngineId) return;
-    const detKey = getEngineTypeDisplay(
-      probeStatus?.engineType || selectedEngine.engineType,
-      selectedEngine.path,
+  const resolveOfficialUpdateKey = (eng: LlamaEngine) =>
+    getEngineTypeDisplay(
+      (eng.id === selectedIdRef.current ? probeStatus?.engineType : undefined) || eng.engineType,
+      eng.path,
     ).key;
-    if (detKey !== "llamacpp" && detKey !== "basalt" && detKey !== "polystrata") return;
 
-    let info = updateMap[selectedEngine.id];
-    if (!force && !info) {
-      info = (await checkSingleEngine(selectedEngine, {
-        backend: detKey === "polystrata" ? polyBackend : undefined,
-        hipFamily: detKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
-      })) ?? undefined as unknown as EngineUpdateInfo;
-      if (!info || info.upToDate) return;
+  const resolvePolyUpdateOptions = (eng: LlamaEngine, info?: EngineUpdateInfo) => {
+    const isCurrent = eng.id === selectedIdRef.current;
+    const cachedRaw = (info?.matchBackend || eng.backend || "cuda").toLowerCase();
+    const backend: "cuda" | "hip" = isCurrent ? polyBackend : cachedRaw === "hip" ? "hip" : "cuda";
+    const hipFamily =
+      backend === "hip" ? (isCurrent ? polyHipFamily : info?.matchHipFamily) : undefined;
+    return { backend, hipFamily };
+  };
+
+  type EngineUpdateOutcome = "updated" | "skipped" | "cancelled" | "failed";
+
+  const performEngineUpdate = async (
+    eng: LlamaEngine,
+    opts?: { force?: boolean },
+  ): Promise<EngineUpdateOutcome> => {
+    if (updatingEngineIdRef.current) return "skipped";
+    const detKey = resolveOfficialUpdateKey(eng);
+    if (detKey !== "llamacpp" && detKey !== "basalt" && detKey !== "polystrata") return "skipped";
+
+    let info: EngineUpdateInfo | undefined = updateMap[eng.id];
+    if (!opts?.force) {
+      if (!info) {
+        const polyOpts = resolvePolyUpdateOptions(eng);
+        info = (await checkSingleEngine(eng, {
+          backend: detKey === "polystrata" ? polyOpts.backend : undefined,
+          hipFamily: detKey === "polystrata" && polyOpts.backend === "hip" ? polyOpts.hipFamily : undefined,
+        })) ?? undefined;
+        if (!info || info.upToDate) return "skipped";
+      } else if (info.upToDate) {
+        return "skipped";
+      }
     }
 
-    updatingEngineIdRef.current = selectedEngine.id;
-    setUpdatingEngineId(selectedEngine.id);
+    if (updateProgressTimerRef.current != null) {
+      window.clearTimeout(updateProgressTimerRef.current);
+      updateProgressTimerRef.current = null;
+    }
+    updatingEngineIdRef.current = eng.id;
+    setUpdatingEngineId(eng.id);
     setUpdateError(null);
     setUpdateProgress({ phase: "download", percent: 0, downloaded: 0, total: 0, speedBps: 0, message: "" });
     let cancelled = false;
+    let outcome: EngineUpdateOutcome = "updated";
 
     try {
       if (detKey === "llamacpp") {
-        const useBackend = (selectedEngine.backend || defaultLlamaBackend || "cuda").toLowerCase();
-        const useCuda = selectedEngine.cudaVersion?.split(".")[0] || defaultLlamaCudaVersion || "12";
+        const useBackend = (eng.backend || defaultLlamaBackend || "cuda").toLowerCase();
+        const useCuda = eng.cudaVersion?.split(".")[0] || defaultLlamaCudaVersion || "12";
         const newPath = await downloadLlamaCpp({
           backend: useBackend,
           cudaVersion: useCuda,
           channel: localChannel,
           tag: info?.tag,
-          targetDir: selectedEngine.path,
-          engineId: selectedEngine.id,
+          targetDir: eng.path,
+          engineId: eng.id,
         });
         const newStatus = await getLlamaCppStatus(newPath).catch(() => null);
         const updatedEng: LlamaEngine = {
-          ...selectedEngine,
+          ...eng,
           path: newPath,
           backend: newStatus?.localBackend || useBackend,
-          cudaVersion: newStatus?.cudaVersion || selectedEngine.cudaVersion,
-          version: newStatus?.localVersion || info?.displayTag || info?.tag || selectedEngine.version,
+          cudaVersion: newStatus?.cudaVersion || eng.cudaVersion,
+          version: newStatus?.localVersion || info?.displayTag || info?.tag || eng.version,
           engineType: "llamacpp",
         };
-        onSaveEngine(updatedEng);
-        setProbeStatus(newStatus);
+        await onSaveEngine(updatedEng);
+        if (eng.id === selectedIdRef.current) setProbeStatus(newStatus);
         setUpdateMap((prev) => ({
           ...prev,
-          [selectedEngine.id]: {
-            ...(prev[selectedEngine.id] || { tag: updatedEng.version || "" }),
+          [eng.id]: {
+            ...(prev[eng.id] || { tag: updatedEng.version || "" }),
             localVersion: updatedEng.version,
             hasUpdate: false,
             upToDate: true,
@@ -467,29 +502,33 @@ export default function EngineHubModal({
         }));
         onLog?.(t("llama.updated", { path: newPath }), "system");
       } else {
+        const polyOpts = resolvePolyUpdateOptions(eng, info);
         const res = await installOrUpdateOfficialEngine({
           engineType: detKey as OfficialManagedEngineType,
-          existingExePath: selectedEngine.path,
-          backend: detKey === "polystrata" ? polyBackend : "cuda",
-          hipFamily: detKey === "polystrata" && polyBackend === "hip" ? polyHipFamily : undefined,
+          existingExePath: eng.path,
+          backend: detKey === "polystrata" ? polyOpts.backend : "cuda",
+          hipFamily: detKey === "polystrata" && polyOpts.backend === "hip" ? polyOpts.hipFamily : undefined,
         });
         const updatedEng: LlamaEngine = {
-          ...selectedEngine,
+          ...eng,
           path: res.exePath,
           backend: res.backend,
           cudaVersion: res.cudaVersion || undefined,
           version: res.version,
           engineType: detKey,
         };
-        onSaveEngine(updatedEng);
-        setEnvStatus(res.envStatus);
-        setProbeStatus((prev) =>
-          prev ? { ...prev, localVersion: res.version, localBackend: res.backend as LlamaBackend } : prev,
-        );
+        await onSaveEngine(updatedEng);
+        const isCurrentSelected = eng.id === selectedIdRef.current;
+        if (isCurrentSelected) {
+          setEnvStatus(res.envStatus);
+          setProbeStatus((prev) =>
+            prev ? { ...prev, localVersion: res.version, localBackend: res.backend as LlamaBackend } : prev,
+          );
+        }
         setUpdateMap((prev) => ({
           ...prev,
-          [selectedEngine.id]: {
-            ...(prev[selectedEngine.id] || { tag: res.tag }),
+          [eng.id]: {
+            ...(prev[eng.id] || { tag: res.tag }),
             tag: res.tag,
             localVersion: res.version,
             hasUpdate: false,
@@ -497,7 +536,7 @@ export default function EngineHubModal({
           },
         }));
         onLog?.(t("llama.updated", { path: res.exePath }), "system");
-        if (res.needsEnvInit) {
+        if (res.needsEnvInit && isCurrentSelected) {
           setEnvInitReason(res.envReason || "missing_venv");
           window.setTimeout(() => setEnvInitOpen(true), 450);
         }
@@ -506,21 +545,61 @@ export default function EngineHubModal({
       const raw = err instanceof Error ? err.message : String(err);
       cancelled = raw.includes("取消");
       const msg = cancelled ? t("llama.cancelled") : raw;
+      outcome = cancelled ? "cancelled" : "failed";
       setUpdateError(msg);
       onLog?.(cancelled ? t("llama.cancelled") : t("llama.failed", { error: raw }), cancelled ? "system" : "stderr");
     } finally {
       updatingEngineIdRef.current = null;
       setUpdatingEngineId(null);
-      window.setTimeout(() => setUpdateProgress(null), cancelled ? 400 : 1000);
+      if (updateProgressTimerRef.current != null) {
+        window.clearTimeout(updateProgressTimerRef.current);
+      }
+      updateProgressTimerRef.current = window.setTimeout(() => {
+        updateProgressTimerRef.current = null;
+        setUpdateProgress(null);
+      }, cancelled ? 400 : 1000);
+    }
+    return outcome;
+  };
+
+  const handleUpdateSelected = async (force = false) => {
+    if (!selectedEngine) return;
+    await performEngineUpdate(selectedEngine, { force });
+  };
+
+  const handleUpdateAll = async () => {
+    if (updatingEngineIdRef.current || checkingAll) return;
+    const targets = engines.filter((eng) => {
+      if (!updateMap[eng.id]?.hasUpdate) return false;
+      const key = getEngineTypeDisplay(eng.engineType, eng.path).key;
+      return key === "llamacpp" || key === "basalt" || key === "polystrata";
+    });
+    if (targets.length === 0) return;
+    batchCancelRef.current = false;
+    setUpdateError(null);
+    setBatchUpdate({ total: targets.length, completed: 0, currentId: targets[0].id });
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        if (batchCancelRef.current) break;
+        const eng = targets[i];
+        setBatchUpdate({ total: targets.length, completed: i, currentId: eng.id });
+        const outcome = await performEngineUpdate(eng);
+        if (outcome === "cancelled" || batchCancelRef.current) break;
+        setBatchUpdate({ total: targets.length, completed: i + 1, currentId: null });
+      }
+    } finally {
+      batchCancelRef.current = false;
+      setBatchUpdate(null);
     }
   };
 
   const handleCancelSelectedUpdate = () => {
-    if (!selectedEngine) return;
-    const detKey = getEngineTypeDisplay(
-      probeStatus?.engineType || selectedEngine.engineType,
-      selectedEngine.path,
-    ).key;
+    const targetEngine = updatingEngineId
+      ? engines.find((eng) => eng.id === updatingEngineId) || selectedEngine
+      : selectedEngine;
+    if (!targetEngine) return;
+    if (batchUpdate) batchCancelRef.current = true;
+    const detKey = resolveOfficialUpdateKey(targetEngine);
     if (detKey === "llamacpp") {
       void cancelLlamaCppUpdate().catch(() => undefined);
     } else {
@@ -619,18 +698,10 @@ export default function EngineHubModal({
     return Math.min(100, Math.max(0, updateProgress.percent));
   }, [updateProgress]);
   const displayProgressPercent = Math.min(100, Math.floor(exactProgressPercent));
-  const progressPhaseMessage = (() => {
-    if (!updateProgress) return "";
-    const msg = updateProgress.message?.trim() || "";
-    // 后端默认进度消息仅为 "39.1 MB / 219.3 MB" 时，左侧展示阶段名避免与右侧字节计数重复抖动
-    if (updateProgress.phase === "download" && /^\d+(?:\.\d+)?\s*MB(?:\s*\/\s*\d+(?:\.\d+)?\s*MB)?$/i.test(msg)) {
-      return t("llama.phaseDownload");
-    }
-    if (msg) return msg;
-    if (updateProgress.phase === "extract") return t("llama.phaseExtract");
-    if (updateProgress.phase === "install") return t("llama.phaseInstall");
-    return t("llama.phaseDownload");
-  })();
+  const batchCurrentIndex = batchUpdate ? Math.min(batchUpdate.completed + 1, batchUpdate.total) : 0;
+  const batchCurrentEngine = batchUpdate?.currentId
+    ? engines.find((eng) => eng.id === batchUpdate.currentId)
+    : undefined;
 
   // 顶部副标题：平静展示「类型 · 版本 · 后端」，分支名与类型同名时不重复写类型
   const headerMetaText = (() => {
@@ -682,6 +753,32 @@ export default function EngineHubModal({
                 </span>
               </button>
             )}
+            {activeTab === "installed" && (updatableCount > 0 || batchUpdate !== null) && (
+              <button
+                type="button"
+                className="engine-hub-batch-btn"
+                disabled={checkingAll || checkingId !== null || updatingEngineId !== null}
+                onClick={() => void handleUpdateAll()}
+              >
+                {batchUpdate ? (
+                  <>
+                    <Loader2 size={12} className="spin" />
+                    <span>
+                      {t("llama.updatingAllShort", {
+                        current: batchCurrentIndex,
+                        total: batchUpdate.total,
+                      })}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Download size={13} />
+                    <span>{t("llama.updateAll")}</span>
+                    <em className="engine-hub-batch-count">{updatableCount}</em>
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
               className="engine-hub-icon-button"
@@ -718,6 +815,50 @@ export default function EngineHubModal({
             <span>{t("llama.hubTabCatalog", { count: SUPPORTED_ENGINES.length })}</span>
           </button>
         </nav>
+
+        {batchUpdate && (
+          <div className="engine-hub-batch-strip" role="status" aria-live="polite">
+            <div className="engine-hub-batch-strip-info">
+              <Loader2 size={13} className="spin engine-hub-batch-strip-spinner" />
+              <span className="engine-hub-batch-strip-title">
+                {t("llama.updatingAllProgress", {
+                  current: batchCurrentIndex,
+                  total: batchUpdate.total,
+                })}
+              </span>
+              {batchCurrentEngine && (
+                <span className="engine-hub-batch-strip-engine" title={batchCurrentEngine.name}>
+                  · {batchCurrentEngine.name}
+                </span>
+              )}
+            </div>
+            <div className="engine-hub-batch-strip-right">
+              {updateProgress && updateProgress.speedBps > 0 && updateProgress.phase === "download" && (
+                <span className="engine-hub-progress-speed">
+                  {formatBytes(updateProgress.speedBps)}/s
+                </span>
+              )}
+              {updateProgress && !isIndeterminate && (
+                <strong className="engine-hub-batch-strip-percent">{displayProgressPercent}%</strong>
+              )}
+              <button
+                type="button"
+                className="engine-hub-batch-cancel"
+                aria-label={t("llama.cancelAllUpdates")}
+                title={t("llama.cancelAllUpdates")}
+                onClick={handleCancelSelectedUpdate}
+              >
+                <X size={12} />
+              </button>
+            </div>
+            <div className="engine-hub-batch-strip-bar" aria-hidden="true">
+              <div
+                className={cn("engine-hub-batch-strip-fill", isIndeterminate && "indeterminate")}
+                style={isIndeterminate ? undefined : { width: `${exactProgressPercent.toFixed(2)}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         {activeTab === "installed" ? (
           <div className="engine-hub-body">
@@ -999,9 +1140,6 @@ export default function EngineHubModal({
                           <div className="engine-hub-inline-progress full-width">
                             <div className="engine-hub-progress-row">
                               <div className="engine-hub-progress-left">
-                                <span className="engine-hub-progress-msg">
-                                  {progressPhaseMessage}
-                                </span>
                                 {updateProgress.speedBps > 0 && updateProgress.phase === "download" && (
                                   <span className="engine-hub-progress-speed">
                                     {formatBytes(updateProgress.speedBps)}/s
