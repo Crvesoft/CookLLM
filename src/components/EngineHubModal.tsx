@@ -942,7 +942,7 @@ export default function EngineHubModal({
             <main className="engine-hub-main">
               {selectedEngine ? (
                 <section className="engine-hub-card engine-hub-detail">
-                  {/* 顶部身份栏：标题 + 平静副文本，右上角固定「打开目录 + 删除」 */}
+                  {/* 顶部身份栏：标题 + 平静副文本，右上角固定「删除 + 打开目录」 */}
                   <div className="engine-hub-card-head engine-hub-detail-head clean">
                     <div className="engine-hub-engine-tile">
                       <Cpu size={16} />
@@ -958,14 +958,6 @@ export default function EngineHubModal({
                       </div>
                     </div>
                     <div className="engine-hub-detail-actions">
-                      <button
-                        type="button"
-                        className="engine-hub-action-btn"
-                        onClick={() => void revealInFolder(selectedEngine.path)}
-                      >
-                        <FolderOpen size={13} />
-                        <span>{t("llama.openFolder")}</span>
-                      </button>
                       {engines.length > 1 && (
                         <button
                           type="button"
@@ -977,6 +969,14 @@ export default function EngineHubModal({
                           <Trash2 size={14} />
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="engine-hub-action-btn"
+                        onClick={() => void revealInFolder(selectedEngine.path)}
+                      >
+                        <FolderOpen size={13} />
+                        <span>{t("llama.openFolder")}</span>
+                      </button>
                     </div>
                   </div>
 

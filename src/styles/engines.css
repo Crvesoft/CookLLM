@@ -880,8 +880,15 @@
   color: var(--hub-text);
 }
 
+.engine-hub-icon-button.danger {
+  border-color: var(--hub-input-border);
+  background: var(--hub-input-bg);
+  color: var(--hub-sub);
+}
+
 .engine-hub-icon-button.danger:hover {
   background: var(--hub-danger-bg);
+  border-color: var(--hub-danger);
   color: var(--hub-danger);
 }
 
