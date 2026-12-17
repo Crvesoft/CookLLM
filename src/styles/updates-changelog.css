@@ -91,7 +91,8 @@
   border-radius: 999px;
   background: linear-gradient(90deg, #cf8530 0%, #ff6b28 100%);
   box-shadow: 0 0 8px rgba(255, 107, 40, .4);
-  transition: width .22s cubic-bezier(.4, 0, .2, 1);
+  transition: width 120ms linear;
+  will-change: width;
   min-width: 0
 }
 

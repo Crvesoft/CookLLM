@@ -47,12 +47,15 @@ export default function AppUpdateDialog({
       ? `${formatMB(progress.downloaded)} / ${formatMB(progress.total)}`
       : formatMB(progress.downloaded)
     : "";
-  const percent =
+  const exactPercent =
     phase === "downloading" && progress
-      ? Math.min(100, Math.max(0, progress.percent))
+      ? progress.total > 0
+        ? Math.min(100, Math.max(0, (progress.downloaded / progress.total) * 100))
+        : Math.min(100, Math.max(0, progress.percent))
       : phase === "ready" || phase === "launching"
         ? 100
         : 0;
+  const percent = Math.min(100, Math.floor(exactPercent));
   // 下载中允许关闭弹窗，下载任务会在后台持续进行并在顶栏胶囊显示实时进度
   const canClose = phase !== "launching";
 
@@ -84,7 +87,7 @@ export default function AppUpdateDialog({
               </div>
 
               <div className="download-bar">
-                <div className="download-bar-inner" style={{ width: `${percent}%` }} />
+                <div className="download-bar-inner" style={{ width: `${exactPercent.toFixed(2)}%` }} />
               </div>
 
               <div className="download-minimal-sub">

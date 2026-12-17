@@ -382,16 +382,17 @@
   padding: 0 11px;
   border: 1px solid #383838;
   border-radius: 8px;
-  color: #8d97a9;
-  background: transparent;
+  color: #8c97aa;
+  background: #252525;
   font-size: 12px;
   cursor: pointer;
-  transition: .15s
+  transition: .15s ease
 }
 
 .facet-search-toggle:hover {
-  color: #ffd3a0;
-  border-color: #584129
+  color: #cbd4e2;
+  border-color: #484848;
+  background: #2e2e2e
 }
 
 .facet-search-toggle em {

@@ -1409,6 +1409,7 @@
 }
 
 .launch-split {
+  position: relative;
   display: flex;
 }
 
@@ -1533,8 +1534,26 @@
   background: linear-gradient(135deg, #cf8530 0%, #b8471a 100%);
 }
 
-[data-theme="light"] .launch-split .profile-select select {
+[data-theme="light"] .launch-split .profile-select select,
+[data-theme="light"] .launch-split .profile-picker-trigger {
   border-left: none;
+}
+
+[data-theme="light"] .profile-picker-trigger {
+  background: #ffffff;
+  color: #1f2937;
+  border-color: #d3dbe6;
+}
+
+[data-theme="light"] .profile-picker-trigger:hover:not(:disabled),
+[data-theme="light"] .profile-picker.open .profile-picker-trigger {
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+[data-theme="light"] .profile-picker-trigger:hover .capsule-chevron,
+[data-theme="light"] .profile-picker.open .capsule-chevron {
+  color: #475569;
 }
 
 [data-theme="light"] .model-menu-wrap .ghost-icon {
@@ -2101,21 +2120,71 @@
   color: #576275;
 }
 
+.profile-flags span.feature-pill.engine-pill {
+  color: #f0a454;
+  background: rgba(221, 130, 57, 0.13);
+  border: 1px solid rgba(221, 130, 57, 0.30);
+  font-weight: 600;
+}
+
+.profile-flags span.feature-pill.engine-pill:hover {
+  color: #ffc27d;
+  background: rgba(221, 130, 57, 0.20);
+  border-color: rgba(221, 130, 57, 0.48);
+}
+
+.profile-flags span.feature-pill.engine-pill.warn {
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.32);
+}
+
 [data-theme="light"] .profile-flags span,
 [data-theme="light"] .profile-flags span.feature-pill,
 [data-theme="light"] .profile-flags span.enabled {
-  color: #0e7a4d;
-  background: #e6f6ee;
-  border: 1px solid #9dd8bd;
-  font-weight: 600;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  font-weight: 500;
 }
 
 [data-theme="light"] .profile-flags span:hover,
 [data-theme="light"] .profile-flags span.feature-pill:hover,
 [data-theme="light"] .profile-flags span.enabled:hover {
-  background: #daf0e4;
-  border-color: #79cfab;
-  color: #065f46;
+  background: #e8eef5;
+  border-color: #cbd5e1;
+  color: #1e293b;
+}
+
+[data-theme="light"] .profile-flags span.feature-pill.engine-pill {
+  color: #b45309;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  font-weight: 600;
+}
+
+[data-theme="light"] .profile-flags span.feature-pill.engine-pill:hover {
+  color: #9a3412;
+  background: #ffedd5;
+  border-color: #fdba74;
+}
+
+[data-theme="light"] .profile-flags span.feature-pill.engine-pill.warn {
+  color: #dc2626;
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
+[data-theme="light"] .profile-flags span.feature-pill.overflow-pill {
+  color: #64748b;
+  background: transparent;
+  border: 1px dashed #cbd5e1;
+}
+
+[data-theme="light"] .profile-flags span.feature-pill.overflow-pill:hover {
+  color: #334155;
+  background: #f8fafc;
+  border-color: #94a3b8;
 }
 
 [data-theme="light"] .profile-editor>footer {

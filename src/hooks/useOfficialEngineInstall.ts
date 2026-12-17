@@ -60,16 +60,22 @@ export function useOfficialEngineInstall({
   }, [installingEngine]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void onDownloadProgress((payload) => {
-      if (!installingRef.current) return;
+      if (disposed || !installingRef.current) return;
       setInstallProgress(payload);
     })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn?.();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => undefined);
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);

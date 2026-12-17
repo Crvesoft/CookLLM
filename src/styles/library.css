@@ -56,7 +56,9 @@
 .model-row:has(.context-menu),
 .profile-row:has(.context-menu),
 .model-card:has(.context-menu),
-.profile-card:has(.context-menu) {
+.profile-card:has(.context-menu),
+.model-card:has(.model-picker-menu),
+.model-row:has(.model-picker-menu) {
   z-index: 50 !important;
 }
 
@@ -222,9 +224,10 @@
   font-size: 13px;
 }
 
-.launch-split.compact .profile-select select {
+.launch-split.compact .profile-select select,
+.launch-split.compact .profile-picker-trigger {
   height: 32px;
-  width: 112px;
+  width: 134px;
   font-size: 12.5px;
 }
 
@@ -399,7 +402,8 @@
 .profile-flags.compact {
   display: flex;
   gap: 4px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-height: 0;
 }
 
 .profile-flags.compact span {
@@ -578,10 +582,17 @@
   animation: pending-breathe 1.8s ease-in-out infinite;
 }
 
-[data-theme="light"] .launch-split.compact .profile-select select {
+[data-theme="light"] .launch-split.compact .profile-select select,
+[data-theme="light"] .launch-split.compact .profile-picker-trigger {
   background: #f8fafc;
   border-color: #e2e8f0;
   color: #334155;
+}
+
+[data-theme="light"] .launch-split.compact .profile-picker-trigger:hover:not(:disabled),
+[data-theme="light"] .launch-split.compact .profile-picker.open .profile-picker-trigger {
+  background: #f1f5f9;
+  color: #0f172a;
 }
 
 /* 视觉多模态顶部说明小条 */

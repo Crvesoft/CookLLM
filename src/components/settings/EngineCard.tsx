@@ -534,15 +534,25 @@ export default function EngineCard({
 
   // 订阅下载进度事件（仅当本卡片主动触发更新时消费，避免与全局首次官方安装弹窗冲突）
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void onDownloadProgress((payload) => {
-      if (!updatingRef.current) return;
+      if (disposed || !updatingRef.current) return;
       setProgress(payload);
       if (payload.phase === "done") {
         onLog(t("llama.progress.done"), "system");
       }
-    }).then((fn) => { unlisten = fn; }).catch(() => undefined);
-    return () => { unlisten?.(); };
+    }).then((fn) => {
+      if (disposed) {
+        fn?.();
+      } else {
+        unlisten = fn;
+      }
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -592,7 +602,14 @@ export default function EngineCard({
       : formatMB(progress.downloaded)
     : "";
 
-  const progressPercent = progress ? Math.min(100, progress.percent) : 0;
+  const exactProgressPercent = !progress
+    ? 0
+    : progress.phase === "done"
+      ? 100
+      : progress.total > 0
+        ? Math.min(100, Math.max(0, (progress.downloaded / progress.total) * 100))
+        : Math.min(100, Math.max(0, progress.percent));
+  const progressPercent = Math.min(100, Math.floor(exactProgressPercent));
 
   return (
     <>
@@ -1058,8 +1075,9 @@ export default function EngineCard({
 
                   <div className="download-bar">
                     <div
+                      key={isIndeterminate ? "indeterminate" : progress.phase}
                       className={cn("download-bar-inner", isIndeterminate && "indeterminate")}
-                      style={isIndeterminate ? undefined : { width: `${progressPercent}%` }}
+                      style={isIndeterminate ? undefined : { width: `${exactProgressPercent.toFixed(2)}%` }}
                     />
                   </div>
 

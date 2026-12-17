@@ -152,9 +152,12 @@
   height: 30px;
   display: flex;
   align-items: center;
+  box-sizing: border-box;
+}
+
+.capsule-model {
   gap: 7px;
   padding: 0 8px 0 10px;
-  box-sizing: border-box;
 }
 
 .capsule-select {
@@ -164,18 +167,21 @@
 .capsule-picker-trigger {
   flex: 1;
   min-width: 0;
+  width: 100%;
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0;
+  gap: 7px;
+  padding: 0 8px 0 10px;
   border: 0;
+  border-radius: 7px 0 0 7px;
   background: transparent;
   color: #cbd2de;
   font-size: 13px;
   font-weight: 500;
   text-align: left;
   cursor: pointer;
+  box-sizing: border-box;
 }
 
 .capsule-picker-trigger:disabled {
@@ -216,10 +222,10 @@ select option:checked {
   color: #ffffff;
 }
 
-/* 模型下拉：与胶囊同宽对齐，单行截断 + 选中态 */
+/* 模型 / 预设自定义下拉：极速响应 + 选中态 + 底部自动上翻 */
 .model-picker-menu {
   position: absolute;
-  top: calc(100% + 8px);
+  top: calc(100% + 6px);
   left: 0;
   right: 0;
   max-height: 336px;
@@ -230,13 +236,38 @@ select option:checked {
   border-radius: 10px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, .5);
   z-index: 200;
-  animation: modelPickerIn .14s cubic-bezier(.16, 1, .3, 1);
+  animation: modelPickerIn .07s cubic-bezier(.16, 1, .3, 1);
+}
+
+.model-picker-menu.open-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+  animation-name: modelPickerInUp;
+}
+
+.model-picker-menu.profile-picker-menu {
+  left: 0;
+  right: 0;
+  min-width: 0;
+  max-width: none;
 }
 
 @keyframes modelPickerIn {
   from {
-    opacity: 0;
-    transform: translateY(-4px);
+    opacity: .65;
+    transform: translateY(-2px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modelPickerInUp {
+  from {
+    opacity: .65;
+    transform: translateY(2px);
   }
 
   to {

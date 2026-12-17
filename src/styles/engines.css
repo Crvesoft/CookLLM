@@ -2111,6 +2111,7 @@
 
 .download-bar-inner.indeterminate {
   width: 35%;
+  transition: none;
   animation: cookllm-download-indeterminate 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
@@ -2355,6 +2356,7 @@
   align-items: center;
   gap: 8px;
   font-family: JetBrains Mono, monospace;
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--hub-text);
 }

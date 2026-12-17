@@ -4,8 +4,8 @@ import { useI18n } from "../i18n";
 import { usePointerReorder } from "../hooks/usePointerReorder";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { pickBasaltEngine } from "../autoProfiles";
-import type { LlamaEngine, ModelAsset, Profile } from "../types";
-import { ACCENTS, cn, fileName, modelTitle } from "../utils";
+import type { EngineType, LlamaEngine, ModelAsset, Profile } from "../types";
+import { ACCENTS, cn, fileName, getEngineTypeDisplay, modelTitle } from "../utils";
 import AutoProfileModal from "./AutoProfileModal";
 import ConfirmModal from "./ConfirmModal";
 import { ModelFormatBadge } from "./ModelFormatBadge";
@@ -175,15 +175,177 @@ export default function ProfilesPage({
   /** 记忆的选择在无模型时退回手动配置，避免记住的智能推荐因列表为空而卡住 */
   const smartPick = pickMode === "smart" && autoModels.length > 0;
 
+  const formatContextShort = (ctx: number) => {
+    if (!ctx || ctx <= 0) return "—";
+    if (ctx >= 1024 && ctx % 1024 === 0) return `${ctx / 1024}K`;
+    if (ctx >= 1024) return `${(ctx / 1024).toFixed(1).replace(/\.0$/, "")}K`;
+    return ctx.toLocaleString();
+  };
+
+  /** 统一提取各引擎预设的 6 项核心展示信息：KV 精度、上下文、端口、引擎、视觉、投机解码 */
+  const resolveProfileSummary = (owner: ModelAsset, profile: Profile) => {
+    const boundEngine = profile.engineId ? engines.find((e) => e.id === profile.engineId) : undefined;
+    const effectiveEngine = boundEngine ?? engines.find((e) => e.id === activeEngineId);
+    const engineType: EngineType = isModelBasalt(owner)
+      ? "basalt"
+      : isModelNinfer(owner)
+        ? (effectiveEngine ? getEngineTypeDisplay(effectiveEngine.engineType, effectiveEngine.path).key : "ninfer")
+        : (effectiveEngine ? getEngineTypeDisplay(effectiveEngine.engineType, effectiveEngine.path).key : "llamacpp");
+
+    const isBasalt = engineType === "basalt";
+    const isNinfer = engineType === "ninfer" || engineType === "ninfer_kvmem";
+    const isPolystrata = engineType === "polystrata" || engineType === "polystrata_kvmem";
+
+    // 1. KV 精度（全引擎统一）
+    let kvPrecision: string;
+    if (isBasalt) {
+      kvPrecision = (profile.kvDtype || "int8").toUpperCase();
+    } else if (isNinfer) {
+      kvPrecision = (profile.kvDtype || "k8v4").toUpperCase();
+    } else if (isPolystrata) {
+      kvPrecision = (profile.kvDtype || profile.cacheTypeK || "q8_0").toUpperCase();
+    } else {
+      const k = (profile.cacheTypeK || "f16").toUpperCase();
+      const v = (profile.cacheTypeV || k).toUpperCase();
+      kvPrecision = k === v ? k : `${k}/${v}`;
+    }
+
+    // 2. 引擎徽章
+    let enginePill: { label: string; title: string; warn?: boolean } | null = null;
+    if (profile.engineId) {
+      enginePill = boundEngine
+        ? { label: boundEngine.name, title: t("profile.tipEngine", { name: boundEngine.name }) }
+        : { label: t("profile.engineMissing"), title: t("profile.engineMissing"), warn: true };
+    } else if (effectiveEngine) {
+      enginePill = {
+        label: effectiveEngine.name,
+        title: t("profile.tipEngine", { name: effectiveEngine.name }),
+      };
+    }
+
+    // 3. 视觉（仅开启时展示，全引擎统一命名为 Vision / Vision·CPU）
+    let visionPill: { label: string; title: string; className?: string } | null = null;
+    if (isBasalt) {
+      const mode = profile.basaltVision ?? "dynamic";
+      if (mode !== "off") {
+        const isCpu = mode === "cpu";
+        visionPill = {
+          label: isCpu ? "Vision·CPU" : "Vision",
+          title: t("profile.tipVision", {
+            value: isCpu ? t("profile.tipVisionCpu") : t("profile.tipVisionDynamic"),
+          }),
+          className: isCpu ? "cpu-vision-pill" : undefined,
+        };
+      }
+    } else if (isNinfer) {
+      if (profile.vision || profile.visionCpu || profile.visionResidency === "cpu") {
+        const isCpu = Boolean(profile.visionCpu || profile.visionResidency === "cpu");
+        visionPill = {
+          label: isCpu ? "Vision·CPU" : "Vision",
+          title: t("profile.tipVision", {
+            value: isCpu ? t("profile.tipVisionCpu") : t("profile.tipVisionEnabled"),
+          }),
+          className: isCpu ? "cpu-vision-pill" : undefined,
+        };
+      }
+    } else if (profile.mmprojPath?.trim()) {
+      const isCpu = Boolean(profile.noMmprojOffload || profile.visionResidency === "cpu" || profile.visionCpu);
+      const mmFile = fileName(profile.mmprojPath);
+      visionPill = {
+        label: isCpu ? "Vision·CPU" : "Vision",
+        title: t("profile.tipVision", {
+          value: isCpu ? t("profile.tipVisionFileCpu", { file: mmFile }) : mmFile,
+        }),
+        className: isCpu ? "cpu-vision-pill" : undefined,
+      };
+    }
+
+    // 4. 投机解码（仅开启时展示，全引擎统一口径）
+    let specPill: { label: string; title: string } | null = null;
+    if (isBasalt) {
+      const drafter = profile.basaltDrafter ?? "auto";
+      if (drafter !== "off") {
+        const label =
+          drafter === "auto" ? "Spec"
+            : drafter === "dflash2" ? "DFlash2"
+              : drafter.toUpperCase();
+        specPill = {
+          label,
+          title: t("profile.tipSpec", {
+            value: drafter === "auto" ? t("profile.tipSpecAuto") : label,
+          }),
+        };
+      }
+    } else if (isNinfer) {
+      if (profile.specMtp ?? true) {
+        const kind = profile.ninferSpecType ?? "mtp";
+        const label = kind === "dflash2" ? "DFlash2" : kind === "dflash" ? "DFlash" : "MTP";
+        specPill = { label, title: t("profile.tipSpec", { value: label }) };
+      }
+    } else {
+      const specMode = profile.specType ?? (profile.mtp ? (profile.mtpDraftPath?.trim() ? "draft" : "mtp") : "none");
+      if (specMode !== "none") {
+        const label =
+          specMode === "mtp" ? "MTP"
+            : specMode === "dmtp" ? "DMTP"
+              : specMode === "dflash" ? "DFlash"
+                : "Draft";
+        const specValue =
+          specMode === "draft"
+            ? (profile.mtpDraftPath?.trim()
+                ? t("profile.tipSpecDraftFile", { file: fileName(profile.mtpDraftPath) })
+                : t("profile.tipSpecDraft"))
+            : label;
+        specPill = {
+          label,
+          title: t("profile.tipSpec", { value: specValue }),
+        };
+      }
+    }
+
+    return {
+      kvPrecision,
+      contextShort: formatContextShort(profile.contextSize),
+      contextFull: profile.contextSize.toLocaleString(),
+      port: String(profile.port),
+      endpoint: `${profile.host}:${profile.port}`,
+      enginePill,
+      visionPill,
+      specPill,
+    };
+  };
+
+  const renderProfileFlags = (summary: ReturnType<typeof resolveProfileSummary>, compact = false) => (
+    <div className={cn("profile-flags", compact && "compact")}>
+      {summary.enginePill ? (
+        <span
+          className={cn("feature-pill engine-pill", summary.enginePill.warn && "warn")}
+          title={summary.enginePill.title}
+        >
+          {summary.enginePill.warn ? <AlertTriangle size={10} /> : <Cpu size={10} />}
+          {summary.enginePill.label}
+        </span>
+      ) : null}
+      {summary.visionPill ? (
+        <span className={cn("feature-pill", summary.visionPill.className)} title={summary.visionPill.title}>
+          {summary.visionPill.label}
+        </span>
+      ) : null}
+      {summary.specPill ? (
+        <span className="feature-pill" title={summary.specPill.title}>
+          {summary.specPill.label}
+        </span>
+      ) : null}
+    </div>
+  );
+
   const profileCard = (owner: ModelAsset, profile: Profile, index: number) => {
     const isDefault = owner.defaultProfileId === profile.id;
     const key = profileKey(owner.id, profile.id);
     const isSelected = selectedKeys.has(key);
     const isDragging = reorder.dragId?.itemId === profile.id && reorder.dragId.groupId === owner.id;
     const isMenuOpen = menuProfileId === profile.id;
-    const isBasalt = isModelBasalt(owner);
-    const isNinfer = isModelNinfer(owner);
-    const isNativeOffload = isNinfer || isBasalt;
+    const summary = resolveProfileSummary(owner, profile);
     return (
       <article
         key={key}
@@ -231,86 +393,20 @@ export default function ProfilesPage({
           </div>
         </div>
         <div className="profile-stat-grid">
-          <div>
-            <span>{isNativeOffload ? "KV Dtype" : t("statGpuOffload")}</span>
-            <strong>{isBasalt ? (profile.kvDtype?.toUpperCase() || "INT8") : isNinfer ? (profile.kvDtype?.toUpperCase() || "K8V4") : `${profile.gpuLayers}${t("profiles.layersSuffix")}`}</strong>
+          <div title={`${t("statKvPrecision")}: ${summary.kvPrecision}`}>
+            <span>{t("statKvPrecision")}</span>
+            <strong>{summary.kvPrecision}</strong>
           </div>
-          <div>
+          <div title={`${t("statContext")}: ${summary.contextFull}`}>
             <span>{t("statContext")}</span>
-            <strong>{profile.contextSize.toLocaleString()}</strong>
+            <strong>{summary.contextShort}</strong>
           </div>
-          <div>
-            <span>{isBasalt ? "Slots / Reserve" : isNinfer ? "Chunk / Slots" : t("statBatch")}</span>
-            <strong>{isBasalt ? `${profile.parallel || 1} / ${profile.vramReserveMib ?? 900}M` : isNinfer ? `${profile.prefillChunk || 512} / ${profile.parallel}` : `${profile.batchSize} / ${profile.ubatchSize}`}</strong>
-          </div>
-          <div title={`${profile.host}:${profile.port}`}>
-            <span>{t("statHost")}</span>
-            <strong>{profile.host}:{profile.port}</strong>
+          <div title={summary.endpoint}>
+            <span>{t("statPort")}</span>
+            <strong>{summary.port}</strong>
           </div>
         </div>
-        <div className="profile-flags">
-          {profile.engineId ? (() => {
-            const eng = engines.find((e) => e.id === profile.engineId);
-            return eng ? (
-              <span className="feature-pill engine-pill" title={`${t("llama.presetEngineLabel")}: ${eng.name} (${eng.path})`}>
-                <Cpu size={10} />{eng.name}
-              </span>
-            ) : (
-              <span className="feature-pill engine-pill warn" title={t("profile.engineMissing")}>
-                <AlertTriangle size={10} />{t("profile.engineMissing")}
-              </span>
-            );
-          })() : null}
-          {!isNativeOffload && profile.flashAttention && <span className="feature-pill" title="Flash Attention">FA</span>}
-          {!isNativeOffload && profile.jinja && <span className="feature-pill" title="Jinja template">Jinja</span>}
-          {!isNativeOffload && profile.cacheTypeK !== "f32" && <span className="feature-pill" title={`KV Cache: ${profile.cacheTypeK}`}>{profile.cacheTypeK}</span>}
-          {profile.reasoning === "on" && profile.reasoningEffort !== "auto" && <span className="feature-pill" title={`Reasoning: ${profile.reasoningEffort}`}>{profile.reasoningEffort}</span>}
-          {profile.reasoning !== "off" && profile.reasoning !== "none" && profile.reasoning !== "force-off" && typeof profile.reasoningBudget === "number" && profile.reasoningBudget >= 0 && (
-            <span className="feature-pill" title={`${t("f.reasoningBudget")}: ${profile.reasoningBudget}${profile.reasoningBudget === 0 ? ` (${t("f.reasoningBudgetZeroBadge")})` : ""}`}>Budget: {profile.reasoningBudget}</span>
-          )}
-          {!isNativeOffload && profile.mmprojPath?.trim() && (
-            <span
-              className="feature-pill"
-              title={`${fileName(profile.mmprojPath)}${profile.noMmprojOffload ? ` (${t("f.noMmprojOffload")})` : ""}`}
-            >
-              {profile.noMmprojOffload ? "mmproj·RAM" : "mmproj"}
-            </span>
-          )}
-          {isNinfer && (profile.vision || profile.visionCpu || profile.visionResidency === "cpu") && (
-            <span
-              className={cn("feature-pill", (profile.visionCpu || profile.visionResidency === "cpu") && "cpu-vision-pill")}
-              title={(profile.visionCpu || profile.visionResidency === "cpu") ? "--vision --vision-cpu" : "--vision"}
-            >
-              {(profile.visionCpu || profile.visionResidency === "cpu") ? "Vision·CPU" : "Vision"}
-            </span>
-          )}
-          {isBasalt && (typeof profile.basaltKvResident === "number" && profile.basaltKvResident >= 20480 ? (
-            <span className="feature-pill" title={`--kv-resident ${profile.basaltKvResident}`}>
-              KV·{Math.round(profile.basaltKvResident / 1024)}K
-            </span>
-          ) : (
-            <span className="feature-pill" title="Elastic KV (auto)">
-              ElasticKV
-            </span>
-          ))}
-          {isBasalt && (profile.basaltVision ?? "dynamic") !== "off" && (
-            <span
-              className={cn("feature-pill", profile.basaltVision === "cpu" && "cpu-vision-pill")}
-              title={`vision: ${profile.basaltVision ?? "dynamic"}`}
-            >
-              {profile.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
-            </span>
-          )}
-          {isBasalt && (profile.basaltDrafter ?? "auto") !== "off" && (
-            <span className="feature-pill" title={`drafter: ${profile.basaltDrafter ?? "auto"}`}>
-              {(profile.basaltDrafter ?? "auto") === "auto" ? "Spec" : (profile.basaltDrafter ?? "auto").toUpperCase()}
-            </span>
-          )}
-          {isBasalt && (profile.basaltFitMaxTokens ?? true) && (
-            <span className="feature-pill" title="--fit-max-tokens">FitMax</span>
-          )}
-          {!isBasalt && profile.mtp && <span className="feature-pill" title="Speculative MTP">MTP</span>}
-        </div>
+        {renderProfileFlags(summary, false)}
         <div className="profile-card-actions" onClick={(event) => event.stopPropagation()}>
           <button className="secondary-button" onClick={() => { setMenuProfileId(null); onEdit(owner.id, profile); }}>
             <Pencil size={14} />{t("editProfileAction")}
@@ -329,9 +425,7 @@ export default function ProfilesPage({
     const isSelected = selectedKeys.has(key);
     const isDragging = reorder.dragId?.itemId === profile.id && reorder.dragId.groupId === owner.id;
     const isMenuOpen = menuProfileId === profile.id;
-    const isBasalt = isModelBasalt(owner);
-    const isNinfer = isModelNinfer(owner);
-    const isNativeOffload = isNinfer || isBasalt;
+    const summary = resolveProfileSummary(owner, profile);
     return (
       <article
         key={key}
@@ -367,74 +461,20 @@ export default function ProfilesPage({
         </div>
         <div className="profile-row-specs">
           <div className="profile-row-stat-pills">
-            <span title={isNativeOffload ? "KV Dtype" : t("statGpuOffload")}>
+            <span title={`${t("statKvPrecision")}: ${summary.kvPrecision}`}>
               <MemoryStick size={12} />
-              <strong>{isBasalt ? (profile.kvDtype?.toUpperCase() || "INT8") : isNinfer ? (profile.kvDtype?.toUpperCase() || "K8V4") : `${profile.gpuLayers}${t("profiles.layersSuffix")}`}</strong>
+              <strong>{summary.kvPrecision}</strong>
             </span>
-            <span title={t("statContext")}>
+            <span title={`${t("statContext")}: ${summary.contextFull}`}>
               <Gauge size={12} />
-              <strong>{(profile.contextSize / 1024).toFixed(0)}K</strong>
+              <strong>{summary.contextShort}</strong>
             </span>
-            <span title={isBasalt ? "Max Running" : isNinfer ? "Chunk / Slots" : t("statBatch")}>
-              <Cpu size={12} />
-              <strong>{isBasalt ? `${profile.parallel || 1} slots` : isNinfer ? `${profile.prefillChunk || 512}/${profile.parallel}` : `${profile.batchSize}/${profile.ubatchSize}`}</strong>
-            </span>
-            <span className="profile-host-pill" title={`${profile.host}:${profile.port}`}>
+            <span className="profile-host-pill" title={summary.endpoint}>
               <i className="host-dot" />
-              <strong>{profile.port}</strong>
+              <strong>{summary.port}</strong>
             </span>
           </div>
-          <div className="profile-flags compact">
-            {profile.engineId ? (() => {
-              const eng = engines.find((e) => e.id === profile.engineId);
-              return eng ? (
-                <span className="feature-pill engine-pill" title={`${t("llama.presetEngineLabel")}: ${eng.name} (${eng.path})`}>
-                  <Cpu size={10} />{eng.name}
-                </span>
-              ) : (
-                <span className="feature-pill engine-pill warn" title={t("profile.engineMissing")}>
-                  <AlertTriangle size={10} />{t("profile.engineMissing")}
-                </span>
-              );
-            })() : null}
-            {!isNativeOffload && profile.flashAttention && <span className="feature-pill" title="Flash Attention">FA</span>}
-            {!isNativeOffload && profile.jinja && <span className="feature-pill" title="Jinja template">Jinja</span>}
-            {!isNativeOffload && profile.cacheTypeK !== "f32" && <span className="feature-pill" title={`KV Cache: ${profile.cacheTypeK}`}>{profile.cacheTypeK}</span>}
-            {profile.reasoning === "on" && profile.reasoningEffort !== "auto" && <span className="feature-pill" title={`Reasoning: ${profile.reasoningEffort}`}>{profile.reasoningEffort}</span>}
-            {profile.reasoning !== "off" && profile.reasoning !== "none" && profile.reasoning !== "force-off" && typeof profile.reasoningBudget === "number" && profile.reasoningBudget >= 0 && (
-              <span className="feature-pill" title={`${t("f.reasoningBudget")}: ${profile.reasoningBudget}${profile.reasoningBudget === 0 ? ` (${t("f.reasoningBudgetZeroBadge")})` : ""}`}>Budget: {profile.reasoningBudget}</span>
-            )}
-            {!isNativeOffload && profile.mmprojPath?.trim() && (
-              <span
-                className="feature-pill"
-                title={`${fileName(profile.mmprojPath)}${profile.noMmprojOffload ? ` (${t("f.noMmprojOffload")})` : ""}`}
-              >
-                {profile.noMmprojOffload ? "mmproj·RAM" : "mmproj"}
-              </span>
-            )}
-            {isNinfer && (profile.vision || profile.visionCpu || profile.visionResidency === "cpu") && (
-              <span
-                className={cn("feature-pill", (profile.visionCpu || profile.visionResidency === "cpu") && "cpu-vision-pill")}
-                title={(profile.visionCpu || profile.visionResidency === "cpu") ? "--vision --vision-cpu" : "--vision"}
-              >
-                {(profile.visionCpu || profile.visionResidency === "cpu") ? "Vision·CPU" : "Vision"}
-              </span>
-            )}
-            {isBasalt && (profile.basaltVision ?? "dynamic") !== "off" && (
-              <span
-                className={cn("feature-pill", profile.basaltVision === "cpu" && "cpu-vision-pill")}
-                title={`vision: ${profile.basaltVision ?? "dynamic"}`}
-              >
-                {profile.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
-              </span>
-            )}
-            {isBasalt && (profile.basaltDrafter ?? "auto") !== "off" && (
-              <span className="feature-pill" title={`drafter: ${profile.basaltDrafter ?? "auto"}`}>
-                {(profile.basaltDrafter ?? "auto") === "auto" ? "Spec" : (profile.basaltDrafter ?? "auto").toUpperCase()}
-              </span>
-            )}
-            {!isBasalt && profile.mtp && <span className="feature-pill" title="Speculative MTP">MTP</span>}
-          </div>
+          {renderProfileFlags(summary, true)}
         </div>
         <div className="profile-row-actions" onClick={(event) => event.stopPropagation()}>
           <button className="secondary-button compact" onClick={() => { setMenuProfileId(null); onEdit(owner.id, profile); }}>
@@ -493,7 +533,7 @@ export default function ProfilesPage({
                 setSelectedModelId(ALL_MODELS);
               }}
             >
-              <option value="all">{t("explore.formatAll") || "全部格式"}</option>
+              <option value="all">{t("explore.formatAll") || "全部"}</option>
               <option value="gguf">GGUF</option>
               <option value="ninfer">NINFER</option>
               <option value="basalt">BASALT</option>

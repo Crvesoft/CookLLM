@@ -561,7 +561,7 @@ fn stream_download(
             last_speed_ms = now;
             last_speed_bytes = downloaded;
         }
-        if now.saturating_sub(last_emit_ms) >= 200 {
+        if now.saturating_sub(last_emit_ms) >= 100 {
             let percent = if total > 0 { ((downloaded as f64 / total as f64) * 100.0) as u32 } else { 0 };
             let msg = if let Some(lbl) = label {
                 lbl.to_string()

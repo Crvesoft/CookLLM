@@ -1261,12 +1261,14 @@
   border-color: #ee9b55
 }
 
+[data-theme="light"] .facet-search-toggle,
 [data-theme="light"] .explore-refresh-btn {
   background: #ffffff;
   border-color: #d8dfeb;
   color: #5f6a7d
 }
 
+[data-theme="light"] .facet-search-toggle:hover,
 [data-theme="light"] .explore-refresh-btn:hover {
   color: #1f2937;
   background: #f5f7fa;

@@ -145,15 +145,26 @@ export const Topbar = memo(function Topbar({ page, status, abnormal, busy, servi
               </span>
             ) : (
               <div className="capsule-select">
-                <i className={cn("status-dot", pending ? "busy" : "idle")} aria-hidden="true" />
                 <button
+                  type="button"
                   className="capsule-picker-trigger"
                   title={t("selectModel")}
                   aria-haspopup="listbox"
                   aria-expanded={pickerOpen}
                   disabled={!models.length || busy}
-                  onClick={() => setPickerOpen((value) => !value)}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0 || !models.length || busy) return;
+                    event.preventDefault();
+                    setPickerOpen((value) => !value);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " " || event.key === "ArrowDown") {
+                      event.preventDefault();
+                      setPickerOpen((value) => !value);
+                    }
+                  }}
                 >
+                  <i className={cn("status-dot", pending ? "busy" : "idle")} aria-hidden="true" />
                   <span className="capsule-picker-name">{pickerLabel}</span>
                   <ChevronDown size={12} className={cn("capsule-chevron", pickerOpen && "open")} aria-hidden="true" />
                 </button>
@@ -161,6 +172,7 @@ export const Topbar = memo(function Topbar({ page, status, abnormal, busy, servi
             )}
             <span className="capsule-divider" aria-hidden="true" />
             <button
+              type="button"
               className={cn("capsule-btn", status.running && "running", pending && "busy")}
               disabled={busy && !serviceStarting}
               onClick={() => { setPickerOpen(false); onToggleService(); }}
@@ -179,11 +191,24 @@ export const Topbar = memo(function Topbar({ page, status, abnormal, busy, servi
               <div className="model-picker-menu" role="listbox" aria-label={t("selectModel")}>
                 {models.map((item) => (
                   <button
+                    type="button"
                     key={item.id}
                     role="option"
                     aria-selected={item.id === modelId}
                     className={cn("model-picker-item", item.id === modelId && "selected")}
-                    onClick={() => { onSelectModel(item.id); setPickerOpen(false); }}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0) return;
+                      event.preventDefault();
+                      onSelectModel(item.id);
+                      setPickerOpen(false);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelectModel(item.id);
+                        setPickerOpen(false);
+                      }
+                    }}
                   >
                     <span className="model-picker-name">{modelTitle(item)}</span>
                     {item.id === modelId && <Check size={13} className="opt-check" aria-hidden="true" />}

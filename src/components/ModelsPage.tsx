@@ -1,10 +1,10 @@
-import { AlertTriangle, Box, Check, ChevronDown, Cpu, Database, Gauge, Globe, HardDrive, Layers3, LayoutGrid, Link2, List, ListChecks, Loader2, MemoryStick, MoreHorizontal, PenLine, Pencil, Play, Plus, Power, Search, SlidersHorizontal, Star, Tag, Trash2 } from "lucide-react";
+import { AlertTriangle, Box, Check, ChevronDown, Database, Gauge, Globe, HardDrive, Layers3, LayoutGrid, Link2, List, ListChecks, Loader2, MemoryStick, MoreHorizontal, PenLine, Pencil, Play, Plus, Power, Search, SlidersHorizontal, Star, Tag, Trash2, Zap } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { usePointerReorder, type CardHandlers } from "../hooks/usePointerReorder";
 import type { LinkSplitShardResult, UnlinkSplitShardResult } from "../tauri";
-import type { AppConfig, ModelAsset, Profile, ServerStatus } from "../types";
-import { cn, fileName, formatBytes, modelTitle } from "../utils";
+import type { AppConfig, EngineType, LlamaEngine, ModelAsset, Profile, ServerStatus } from "../types";
+import { cn, fileName, formatBytes, getEngineTypeDisplay, modelTitle } from "../utils";
 import ConfirmModal from "./ConfirmModal";
 import ModelTagModal from "./ModelTagModal";
 import LanAccessModal from "./LanAccessModal";
@@ -185,6 +185,8 @@ const ModelsPage = memo(function ModelsPage(props: Props) {
       const itemProps: ModelItemProps = {
         model,
         profiles: model.profiles,
+        engines: props.config.engines ?? [],
+        activeEngineId: props.config.activeEngineId,
         selectedProfileId: props.selectedProfiles[model.id],
         isDefaultModel: model.id === props.config.preferredModelId,
         isRunning: isThisModelRunning,
@@ -335,7 +337,7 @@ const ModelsPage = memo(function ModelsPage(props: Props) {
 export default ModelsPage;
 
 interface ModelItemProps {
-  model: ModelAsset; profiles: Profile[]; selectedProfileId?: string; isDefaultModel: boolean; isRunning: boolean; isStarting: boolean; busy: boolean; menuOpen: boolean;
+  model: ModelAsset; profiles: Profile[]; engines: LlamaEngine[]; activeEngineId?: string; selectedProfileId?: string; isDefaultModel: boolean; isRunning: boolean; isStarting: boolean; busy: boolean; menuOpen: boolean;
   onMenu: () => void; onSelectProfile: (id: string) => void; onStart: () => void; onStop: () => void; onEditProfile: (model: ModelAsset, profile: Profile) => void; onAddProfile: (model: ModelAsset) => void;
   onRenameModel: (modelId: string, displayName: string) => void; onOpenTagModal: () => void; onOpenSplitModal: () => void; onSetDefaultModel: (modelId: string) => void; onRemove: () => void;
   selectMode: boolean; isSelected: boolean; isJustImported: boolean; isDragging: boolean; cardHandlers: CardHandlers;
@@ -343,7 +345,195 @@ interface ModelItemProps {
   onOpenApiAccess: () => void;
 }
 
-function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onOpenSplitModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
+function resolveModelPreviewPills(
+  isBasalt: boolean,
+  isNinfer: boolean,
+  selected: Profile | undefined,
+  engines: LlamaEngine[],
+  activeEngineId: string | undefined,
+  t: ReturnType<typeof useI18n>["t"],
+) {
+  if (!selected) return null;
+  const boundEngine = selected.engineId ? engines.find((e) => e.id === selected.engineId) : undefined;
+  const effectiveEngine = boundEngine ?? engines.find((e) => e.id === activeEngineId);
+  const engineType: EngineType = isBasalt
+    ? "basalt"
+    : isNinfer
+      ? (effectiveEngine ? getEngineTypeDisplay(effectiveEngine.engineType, effectiveEngine.path).key : "ninfer")
+      : (effectiveEngine ? getEngineTypeDisplay(effectiveEngine.engineType, effectiveEngine.path).key : "llamacpp");
+  const isPoly = engineType === "polystrata" || engineType === "polystrata_kvmem";
+
+  let kvPrecision: string;
+  if (engineType === "basalt") {
+    kvPrecision = (selected.kvDtype || "int8").toUpperCase();
+  } else if (engineType === "ninfer" || engineType === "ninfer_kvmem") {
+    kvPrecision = (selected.kvDtype || "k8v4").toUpperCase();
+  } else if (isPoly) {
+    kvPrecision = (selected.kvDtype || selected.cacheTypeK || "q8_0").toUpperCase();
+  } else {
+    const k = (selected.cacheTypeK || "f16").toUpperCase();
+    const v = (selected.cacheTypeV || k).toUpperCase();
+    kvPrecision = k === v ? k : `${k}/${v}`;
+  }
+
+  let specPill: { label: string; title: string } | null = null;
+  if (engineType === "basalt") {
+    const drafter = selected.basaltDrafter ?? "auto";
+    if (drafter !== "off") {
+      const label = drafter === "auto" ? "Spec" : drafter === "dflash2" ? "DFlash2" : drafter.toUpperCase();
+      specPill = {
+        label,
+        title: t("profile.tipSpec", { value: drafter === "auto" ? t("profile.tipSpecAuto") : label }),
+      };
+    }
+  } else if (engineType === "ninfer" || engineType === "ninfer_kvmem") {
+    if (selected.specMtp ?? true) {
+      const kind = selected.ninferSpecType ?? "mtp";
+      const label = kind === "dflash2" ? "DFlash2" : kind === "dflash" ? "DFlash" : "MTP";
+      specPill = { label, title: t("profile.tipSpec", { value: label }) };
+    }
+  } else {
+    const specMode = selected.specType ?? (selected.mtp ? (selected.mtpDraftPath?.trim() ? "draft" : "mtp") : "none");
+    if (specMode !== "none") {
+      const label = specMode === "mtp" ? "MTP" : specMode === "dmtp" ? "DMTP" : specMode === "dflash" ? "DFlash" : "Draft";
+      const specValue =
+        specMode === "draft"
+          ? (selected.mtpDraftPath?.trim()
+              ? t("profile.tipSpecDraftFile", { file: fileName(selected.mtpDraftPath) })
+              : t("profile.tipSpecDraft"))
+          : label;
+      specPill = { label, title: t("profile.tipSpec", { value: specValue }) };
+    }
+  }
+
+  const ctxShort = selected.contextSize >= 1024 && selected.contextSize % 1024 === 0
+    ? `${selected.contextSize / 1024}K`
+    : selected.contextSize >= 1024
+      ? `${(selected.contextSize / 1024).toFixed(1).replace(/\.0$/, "")}K`
+      : selected.contextSize.toLocaleString();
+
+  return {
+    kvPrecision,
+    kvTitle: `${t("statKvPrecision")}：${kvPrecision}`,
+    ctxShort,
+    ctxTitle: `${t("statContext")}：${selected.contextSize.toLocaleString()}`,
+    specPill,
+  };
+}
+
+function ProfilePicker({
+  profiles,
+  selectedId,
+  disabled,
+  title,
+  onSelect,
+}: {
+  profiles: Profile[];
+  selectedId?: string;
+  disabled?: boolean;
+  title: string;
+  onSelect: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [openUp, setOpenUp] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const selected = profiles.find((item) => item.id === selectedId) || profiles[0];
+  const isDisabled = Boolean(disabled || !profiles.length);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnOutside = (event: PointerEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open]);
+
+  const toggleOpen = () => {
+    if (isDisabled) return;
+    setOpen((prev) => {
+      const next = !prev;
+      if (next && wrapRef.current) {
+        const rect = wrapRef.current.getBoundingClientRect();
+        const estHeight = Math.min(240, profiles.length * 32 + 16);
+        setOpenUp(window.innerHeight - rect.bottom < estHeight + 16 && rect.top > estHeight);
+      }
+      return next;
+    });
+  };
+
+  return (
+    <div className={cn("profile-select profile-picker", open && "open")} ref={wrapRef}>
+      <button
+        type="button"
+        className="profile-picker-trigger"
+        title={selected ? `${title}：${selected.name}` : title}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        disabled={isDisabled}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || isDisabled) return;
+          event.preventDefault();
+          toggleOpen();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " " || event.key === "ArrowDown") {
+            event.preventDefault();
+            toggleOpen();
+          }
+        }}
+      >
+        <span className="profile-picker-label">{selected?.name || "—"}</span>
+        <ChevronDown size={13} className={cn("capsule-chevron", open && "open")} aria-hidden="true" />
+      </button>
+      {open && (
+        <div
+          className={cn("model-picker-menu profile-picker-menu", openUp && "open-up")}
+          role="listbox"
+          aria-label={title}
+        >
+          {profiles.map((profile) => {
+            const isSelected = profile.id === selected?.id;
+            return (
+              <button
+                type="button"
+                key={profile.id}
+                role="option"
+                aria-selected={isSelected}
+                className={cn("model-picker-item", isSelected && "selected")}
+                onPointerDown={(event) => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  onSelect(profile.id);
+                  setOpen(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelect(profile.id);
+                    setOpen(false);
+                  }
+                }}
+              >
+                <span className="model-picker-name">{profile.name}</span>
+                {isSelected && <Check size={13} className="opt-check" aria-hidden="true" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ModelCard({ model, profiles, engines, activeEngineId, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onOpenSplitModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
   const { t } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -361,10 +551,13 @@ function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunni
   const effectiveMissing = pleCoversMissing ? [] : splitMissing;
   const mmprojPath = selected?.mmprojPath?.trim();
   const hasMmproj = Boolean(mmprojPath);
-  const isMmprojRam = Boolean(selected?.noMmprojOffload);
+  const isMmprojCpu = Boolean(selected?.noMmprojOffload || selected?.visionResidency === "cpu" || selected?.visionCpu);
   const mmprojTitle = mmprojPath
-    ? `${t("models.mmprojAttached", { file: fileName(mmprojPath) })}${isMmprojRam ? ` (${t("f.noMmprojOffload")})` : ""}`
+    ? t("profile.tipVision", {
+        value: isMmprojCpu ? t("profile.tipVisionFileCpu", { file: fileName(mmprojPath) }) : fileName(mmprojPath),
+      })
     : undefined;
+  const preview = resolveModelPreviewPills(isBasalt, isNinfer, selected, engines, activeEngineId, t);
   return <article {...cardHandlers} className={cn("model-card", isDefaultModel && "default", isRunning && !isStarting && "running", isStarting && "starting", selectMode && "selecting", isSelected && "selected", isDragging && "dragging", menuOpen && "menu-open")}
     onClick={selectMode ? onToggleSelect : undefined}>
     {isDefaultModel && <span className="corner-flag"><Star size={10} fill="currentColor" /></span>}
@@ -404,14 +597,28 @@ function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunni
       >
         {model.quantization}
       </span>
-      {hasMmproj && <span title={mmprojTitle}>{isMmprojRam ? "mmproj·RAM" : "mmproj"}</span>}
+      {hasMmproj && (
+        <span title={mmprojTitle}>
+          {isMmprojCpu ? "Vision·CPU" : "Vision"}
+        </span>
+      )}
       {isNinfer && (selected?.vision || selected?.visionCpu || selected?.visionResidency === "cpu") && (
-        <span title={(selected.visionCpu || selected.visionResidency === "cpu") ? "--vision --vision-cpu" : "--vision"}>
+        <span
+          title={t("profile.tipVision", {
+            value: (selected.visionCpu || selected.visionResidency === "cpu")
+              ? t("profile.tipVisionCpu")
+              : t("profile.tipVisionEnabled"),
+          })}
+        >
           {(selected.visionCpu || selected.visionResidency === "cpu") ? "Vision·CPU" : "Vision"}
         </span>
       )}
       {isBasalt && (selected?.basaltVision ?? "dynamic") !== "off" && (
-        <span title={`--vision ${selected?.basaltVision ?? "dynamic"}`}>
+        <span
+          title={t("profile.tipVision", {
+            value: selected?.basaltVision === "cpu" ? t("profile.tipVisionCpu") : t("profile.tipVisionDynamic"),
+          })}
+        >
           {selected?.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
         </span>
       )}
@@ -441,12 +648,12 @@ function ModelCard({ model, profiles, selectedProfileId, isDefaultModel, isRunni
       </button>
     </div>
     <div className="model-specs"><div><HardDrive size={15} /><span>{t("specFileLabel")}</span><strong>{formatBytes(model.sizeBytes)}</strong></div><div><Layers3 size={15} /><span>{t("specProfilesLabel")}</span><strong>{t("cards.profilesCount", { count: profiles.length })}</strong></div></div>
-    <div className="profile-preview"><div className="profile-preview-head"><span>{t("launchProfile")}</span>{selected ? <button className="profile-edit-btn" onClick={() => { if (menuOpen) onMenu(); onEditProfile(model, selected); }}>{t("editParams")}</button> : <button className="profile-edit-btn new" onClick={() => { if (menuOpen) onMenu(); onAddProfile(model); }}><Plus size={13} />{t("newProfile")}</button>}</div>{selected ? <div className="profile-pills"><span><MemoryStick size={13} /><strong>{isBasalt ? (selected.kvDtype?.toUpperCase() || "INT8") : isNinfer ? (selected.kvDtype?.toUpperCase() || "K8V4") : selected.gpuLayers}</strong> {(isBasalt || isNinfer) ? "KV" : t("cards.pillLayers")}</span><span><Gauge size={13} /><strong>{(selected.contextSize / 1024).toFixed(0)}K</strong> {t("cards.pillContext")}</span><span><Cpu size={13} /><strong>{(isBasalt || isNinfer) ? (selected.parallel || 1) : selected.threads}</strong> {(isBasalt || isNinfer) ? "Slots" : t("cards.pillThreads")}</span></div> : <p className="no-profile">{t("noProfileBound")}</p>}</div>
-    <div className="launch-row" onClick={(event) => event.stopPropagation()}><div className="launch-split"><button className={cn("launch-button", (isRunning || isStarting) && "active", isStarting && "starting")} disabled={!selected} onClick={() => ((isRunning || isStarting) ? onStop() : onStart())} title={isStarting ? t("stopService") : isRunning ? t("stopService") : t("startService")}>{isStarting ? <><Loader2 size={15} className="spin" />{t("statusStarting")}</> : isRunning ? <><Power size={15} />{t("stopService")}</> : <><Play size={15} />{t("startService")}</>}</button><label className="profile-select" title={t("launchProfile")}><select value={selected?.id || ""} onChange={(event) => onSelectProfile(event.target.value)} disabled={!profiles.length}>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}</option>)}</select><ChevronDown size={15} /></label></div></div>
+    <div className="profile-preview"><div className="profile-preview-head"><span>{t("launchProfile")}</span>{selected ? <button className="profile-edit-btn" onClick={() => { if (menuOpen) onMenu(); onEditProfile(model, selected); }}>{t("editParams")}</button> : <button className="profile-edit-btn new" onClick={() => { if (menuOpen) onMenu(); onAddProfile(model); }}><Plus size={13} />{t("newProfile")}</button>}</div>{preview ? <div className="profile-pills"><span title={preview.kvTitle}><MemoryStick size={13} /><strong>{preview.kvPrecision}</strong> KV</span><span title={preview.ctxTitle}><Gauge size={13} /><strong>{preview.ctxShort}</strong> {t("cards.pillContext")}</span>{preview.specPill && <span title={preview.specPill.title}><Zap size={13} /><strong>{preview.specPill.label}</strong></span>}</div> : <p className="no-profile">{t("noProfileBound")}</p>}</div>
+    <div className="launch-row" onClick={(event) => event.stopPropagation()}><div className="launch-split"><button className={cn("launch-button", (isRunning || isStarting) && "active", isStarting && "starting")} disabled={!selected} onClick={() => ((isRunning || isStarting) ? onStop() : onStart())} title={isStarting ? t("stopService") : isRunning ? t("stopService") : t("startService")}>{isStarting ? <><Loader2 size={15} className="spin" />{t("statusStarting")}</> : isRunning ? <><Power size={15} />{t("stopService")}</> : <><Play size={15} />{t("startService")}</>}</button><ProfilePicker profiles={profiles} selectedId={selected?.id} disabled={selectMode} title={t("launchProfile")} onSelect={onSelectProfile} /></div></div>
   </article>;
 }
 
-function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onOpenSplitModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
+function ModelRow({ model, profiles, engines, activeEngineId, selectedProfileId, isDefaultModel, isRunning, isStarting, busy, menuOpen, onMenu, onSelectProfile, onStart, onStop, onEditProfile, onAddProfile, onRenameModel, onOpenTagModal, onOpenSplitModal, onSetDefaultModel, onRemove, selectMode, isSelected, isJustImported, isDragging, cardHandlers, onToggleSelect, onOpenApiAccess }: ModelItemProps) {
   const { t } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -464,10 +671,13 @@ function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunnin
   const effectiveMissing = pleCoversMissing ? [] : splitMissing;
   const mmprojPath = selected?.mmprojPath?.trim();
   const hasMmproj = Boolean(mmprojPath);
-  const isMmprojRam = Boolean(selected?.noMmprojOffload);
+  const isMmprojCpu = Boolean(selected?.noMmprojOffload || selected?.visionResidency === "cpu" || selected?.visionCpu);
   const mmprojTitle = mmprojPath
-    ? `${t("models.mmprojAttached", { file: fileName(mmprojPath) })}${isMmprojRam ? ` (${t("f.noMmprojOffload")})` : ""}`
+    ? t("profile.tipVision", {
+        value: isMmprojCpu ? t("profile.tipVisionFileCpu", { file: fileName(mmprojPath) }) : fileName(mmprojPath),
+      })
     : undefined;
+  const preview = resolveModelPreviewPills(isBasalt, isNinfer, selected, engines, activeEngineId, t);
   return <article {...cardHandlers} className={cn("model-row", isDefaultModel && "default", isRunning && !isStarting && "running", isStarting && "starting", selectMode && "selecting", isSelected && "selected", isDragging && "dragging", menuOpen && "menu-open")}
     onClick={selectMode ? onToggleSelect : undefined}>
     <span className={cn("card-select-check", isSelected && "checked")} aria-hidden="true"><Check size={13} strokeWidth={2.5} /></span>
@@ -519,10 +729,29 @@ function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunnin
         >
           {model.quantization}
         </span>
-        {hasMmproj && <span title={mmprojTitle}>{isMmprojRam ? "mmproj·RAM" : "mmproj"}</span>}
+        {hasMmproj && (
+          <span title={mmprojTitle}>
+            {isMmprojCpu ? "Vision·CPU" : "Vision"}
+          </span>
+        )}
         {isNinfer && (selected?.vision || selected?.visionCpu || selected?.visionResidency === "cpu") && (
-          <span title={(selected.visionCpu || selected.visionResidency === "cpu") ? "--vision --vision-cpu" : "--vision"}>
+          <span
+            title={t("profile.tipVision", {
+              value: (selected.visionCpu || selected.visionResidency === "cpu")
+                ? t("profile.tipVisionCpu")
+                : t("profile.tipVisionEnabled"),
+            })}
+          >
             {(selected.visionCpu || selected.visionResidency === "cpu") ? "Vision·CPU" : "Vision"}
+          </span>
+        )}
+        {isBasalt && (selected?.basaltVision ?? "dynamic") !== "off" && (
+          <span
+            title={t("profile.tipVision", {
+              value: selected?.basaltVision === "cpu" ? t("profile.tipVisionCpu") : t("profile.tipVisionDynamic"),
+            })}
+          >
+            {selected?.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
           </span>
         )}
         {model.tags?.map((tag) => (
@@ -551,12 +780,12 @@ function ModelRow({ model, profiles, selectedProfileId, isDefaultModel, isRunnin
         </button>
       </div>
       <div className="model-row-size" title={t("specFileLabel")}><HardDrive size={13} /><strong>{formatBytes(model.sizeBytes)}</strong></div>
-      {selected ? <div className="model-row-pills"><span title={(isBasalt || isNinfer) ? "KV Dtype" : t("statGpuOffload")}><MemoryStick size={12} /><strong>{isBasalt ? (selected.kvDtype?.toUpperCase() || "INT8") : isNinfer ? (selected.kvDtype?.toUpperCase() || "K8V4") : selected.gpuLayers}</strong> {(isBasalt || isNinfer) ? "KV" : t("cards.pillLayers")}</span><span title={t("statContext")}><Gauge size={12} /><strong>{(selected.contextSize / 1024).toFixed(0)}K</strong></span><span title={(isBasalt || isNinfer) ? "Slots" : t("statBatch")}><Cpu size={12} /><strong>{(isBasalt || isNinfer) ? (selected.parallel || 1) : selected.threads}</strong></span></div> : <span className="no-profile-inline">{t("noProfileBound")}</span>}
+      {preview ? <div className="model-row-pills"><span title={preview.kvTitle}><MemoryStick size={12} /><strong>{preview.kvPrecision}</strong> KV</span><span title={preview.ctxTitle}><Gauge size={12} /><strong>{preview.ctxShort}</strong></span>{preview.specPill && <span title={preview.specPill.title}><Zap size={12} /><strong>{preview.specPill.label}</strong></span>}</div> : <span className="no-profile-inline">{t("noProfileBound")}</span>}
     </div>
     <div className="model-row-actions" onClick={(event) => event.stopPropagation()}>
       <div className="launch-split compact">
         <button className={cn("launch-button", (isRunning || isStarting) && "active", isStarting && "starting")} disabled={!selected} onClick={() => ((isRunning || isStarting) ? onStop() : onStart())} title={isStarting ? t("stopService") : isRunning ? t("stopService") : t("startService")}>{isStarting ? <><Loader2 size={14} className="spin" />{t("statusStarting")}</> : isRunning ? <><Power size={14} />{t("stopService")}</> : <><Play size={14} />{t("startService")}</>}</button>
-        <label className="profile-select" title={t("launchProfile")}><select value={selected?.id || ""} onChange={(event) => onSelectProfile(event.target.value)} disabled={!profiles.length}>{profiles.map((profile) => <option value={profile.id} key={profile.id}>{profile.name}</option>)}</select><ChevronDown size={14} /></label>
+        <ProfilePicker profiles={profiles} selectedId={selected?.id} disabled={selectMode} title={t("launchProfile")} onSelect={onSelectProfile} />
       </div>
       <div className="model-menu-wrap">
         <button className="ghost-icon" onClick={onMenu}><MoreHorizontal size={18} /></button>

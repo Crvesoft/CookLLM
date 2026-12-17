@@ -28,7 +28,13 @@ export default function OfficialInstallModal({
       : engineType === "basalt"
         ? "Basalt"
         : "PolyStrata";
-  const progressPercent = Math.min(100, progress.percent || 0);
+  const exactProgressPercent =
+    progress.phase === "done"
+      ? 100
+      : progress.total > 0
+        ? Math.min(100, Math.max(0, (progress.downloaded / progress.total) * 100))
+        : Math.min(100, Math.max(0, progress.percent || 0));
+  const progressPercent = Math.min(100, Math.floor(exactProgressPercent));
   const isIndeterminate = progress.phase === "download" && progress.total === 0;
   const speedText = progress.speedBps > 0 ? `${formatBytes(progress.speedBps)}/s` : "";
   const sizeText =
@@ -92,8 +98,9 @@ export default function OfficialInstallModal({
 
               <div className="download-bar">
                 <div
+                  key={isIndeterminate ? "indeterminate" : progress.phase}
                   className={`download-bar-inner${isIndeterminate ? " indeterminate" : ""}`}
-                  style={isIndeterminate ? undefined : { width: `${progressPercent}%` }}
+                  style={isIndeterminate ? undefined : { width: `${exactProgressPercent.toFixed(2)}%` }}
                 />
               </div>
 

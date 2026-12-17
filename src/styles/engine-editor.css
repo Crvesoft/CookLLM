@@ -774,7 +774,8 @@
   height: 100%;
   border-radius: 6px;
   background: linear-gradient(135deg, #cf8530 0%, #b8471a 100%);
-  transition: width .2s ease;
+  transition: width 120ms linear;
+  will-change: width;
 }
 
 .download-meta {

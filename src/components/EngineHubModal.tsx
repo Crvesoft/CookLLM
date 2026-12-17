@@ -161,16 +161,40 @@ export default function EngineHubModal({
   }, [updatingEngineId]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void onDownloadProgress((payload) => {
-      if (!updatingEngineIdRef.current) return;
-      setUpdateProgress(payload);
+      if (disposed || !updatingEngineIdRef.current) return;
+      setUpdateProgress((prev) => {
+        // 同阶段、同总大小时防止异步事件乱序导致进度条回跳（重试清零 downloaded===0 时放行）
+        if (
+          prev &&
+          prev.phase === payload.phase &&
+          payload.phase === "download" &&
+          prev.total > 0 &&
+          payload.total === prev.total &&
+          payload.downloaded > 0 &&
+          payload.downloaded < prev.downloaded
+        ) {
+          return {
+            ...payload,
+            downloaded: prev.downloaded,
+            percent: Math.max(prev.percent, payload.percent),
+          };
+        }
+        return payload;
+      });
     })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn?.();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => undefined);
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -586,6 +610,27 @@ export default function EngineHubModal({
   const isUpdatingCurrent = Boolean(selectedEngine && updatingEngineId === selectedEngine.id);
   const isCheckingCurrent = Boolean(selectedEngine && (checkingId === selectedEngine.id || checkingAll));
   const isIndeterminate = Boolean(updateProgress && updateProgress.phase === "download" && updateProgress.total === 0);
+  const exactProgressPercent = useMemo(() => {
+    if (!updateProgress) return 0;
+    if (updateProgress.phase === "done") return 100;
+    if (updateProgress.total > 0) {
+      return Math.min(100, Math.max(0, (updateProgress.downloaded / updateProgress.total) * 100));
+    }
+    return Math.min(100, Math.max(0, updateProgress.percent));
+  }, [updateProgress]);
+  const displayProgressPercent = Math.min(100, Math.floor(exactProgressPercent));
+  const progressPhaseMessage = (() => {
+    if (!updateProgress) return "";
+    const msg = updateProgress.message?.trim() || "";
+    // 后端默认进度消息仅为 "39.1 MB / 219.3 MB" 时，左侧展示阶段名避免与右侧字节计数重复抖动
+    if (updateProgress.phase === "download" && /^\d+(?:\.\d+)?\s*MB(?:\s*\/\s*\d+(?:\.\d+)?\s*MB)?$/i.test(msg)) {
+      return t("llama.phaseDownload");
+    }
+    if (msg) return msg;
+    if (updateProgress.phase === "extract") return t("llama.phaseExtract");
+    if (updateProgress.phase === "install") return t("llama.phaseInstall");
+    return t("llama.phaseDownload");
+  })();
 
   // 顶部副标题：平静展示「类型 · 版本 · 后端」，分支名与类型同名时不重复写类型
   const headerMetaText = (() => {
@@ -954,12 +999,7 @@ export default function EngineHubModal({
                           <div className="engine-hub-inline-progress full-width">
                             <div className="engine-hub-progress-row">
                               <span className="engine-hub-progress-msg">
-                                {updateProgress.message ||
-                                  (updateProgress.phase === "extract"
-                                    ? t("llama.phaseExtract")
-                                    : updateProgress.phase === "install"
-                                      ? t("llama.phaseInstall")
-                                      : t("llama.phaseDownload"))}
+                                {progressPhaseMessage}
                               </span>
                               <div className="engine-hub-progress-right">
                                 {updateProgress.speedBps > 0 && updateProgress.phase === "download" && (
@@ -972,7 +1012,7 @@ export default function EngineHubModal({
                                       : formatMB(updateProgress.downloaded)}
                                   </span>
                                 )}
-                                {!isIndeterminate && <strong>{Math.min(100, updateProgress.percent)}%</strong>}
+                                {!isIndeterminate && <strong>{displayProgressPercent}%</strong>}
                                 {updateProgress.phase !== "done" && (
                                   <button
                                     type="button"
@@ -987,8 +1027,9 @@ export default function EngineHubModal({
                             </div>
                             <div className="download-bar">
                               <div
+                                key={isIndeterminate ? "indeterminate" : updateProgress.phase}
                                 className={cn("download-bar-inner", isIndeterminate && "indeterminate")}
-                                style={isIndeterminate ? undefined : { width: `${Math.min(100, updateProgress.percent)}%` }}
+                                style={isIndeterminate ? undefined : { width: `${exactProgressPercent.toFixed(2)}%` }}
                               />
                             </div>
                           </div>
