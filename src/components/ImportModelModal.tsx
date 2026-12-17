@@ -18,11 +18,24 @@ interface Props {
   onClose: () => void;
 }
 
-/** 浏览器模式：递归遍历 webkitGetAsEntry 拖入的文件 / 目录，仅收集 .gguf */
+function isSupportedModelName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".gguf") || lower.endsWith(".ninfer") || lower.endsWith(".basalt");
+}
+
+function getModelFormatBadge(path: string): { key: "gguf" | "ninfer" | "basalt"; label: string } | null {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".basalt")) return { key: "basalt", label: "BASALT" };
+  if (lower.endsWith(".ninfer")) return { key: "ninfer", label: "NINFER" };
+  if (lower.endsWith(".gguf")) return { key: "gguf", label: "GGUF" };
+  return null;
+}
+
+/** 浏览器模式：递归遍历 webkitGetAsEntry 拖入的文件 / 目录，收集 .gguf / .ninfer / .basalt */
 async function walkEntry(entry: Record<string, any>, base: string): Promise<PickedFile[]> {
   if (entry.isFile) {
     const file = await new Promise<File | null>((resolve, reject) => entry.file(resolve, reject)).catch(() => null);
-    if (file && (file.name.toLowerCase().endsWith(".gguf") || file.name.toLowerCase().endsWith(".ninfer") || file.name.toLowerCase().endsWith(".basalt"))) return [{ path: `${base}${file.name}`, sizeBytes: file.size }];
+    if (file && isSupportedModelName(file.name)) return [{ path: `${base}${file.name}`, sizeBytes: file.size }];
     return [];
   }
   if (!entry.isDirectory) return [];
@@ -178,7 +191,7 @@ export default function ImportModelModal({ existingPaths, onImport, onClose }: P
       const files = transfers.files;
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
-        if (file.name.toLowerCase().endsWith(".gguf") || file.name.toLowerCase().endsWith(".ninfer") || file.name.toLowerCase().endsWith(".basalt")) items.push({ path: file.name, sizeBytes: file.size });
+        if (isSupportedModelName(file.name)) items.push({ path: file.name, sizeBytes: file.size });
       }
     } else {
       for (const entry of entries) items.push(...(await walkEntry(entry, "")));
@@ -236,6 +249,11 @@ export default function ImportModelModal({ existingPaths, onImport, onClose }: P
             <div className="import-dropzone-icon">{busy ? <Loader2 size={30} className="spin" /> : <Upload size={30} />}</div>
             <h3>{busy ? t("readingContent") : t("dropHint")}</h3>
             <p>{t("dropSub")}</p>
+            <div className="import-format-badges" aria-label="GGUF / NINFER / BASALT">
+              <span className="hf-format-pill gguf">.gguf</span>
+              <span className="hf-format-pill ninfer">.ninfer</span>
+              <span className="hf-format-pill basalt">.basalt</span>
+            </div>
             <div className="import-dropzone-actions">
               <button className="import-link" disabled={busy} onClick={handlePickFiles}><FileBox size={15} />{t("pickFilesLabel")}</button>
               <button className="import-link" disabled={busy} onClick={handlePickFolder}><FolderOpen size={15} />{t("pickFolderLabel")}</button>
@@ -258,7 +276,13 @@ export default function ImportModelModal({ existingPaths, onImport, onClose }: P
                     onChange={() => toggleCandidate(item.path)}
                   />
                   <div className="import-row-info">
-                    <strong>{fileName(item.path)}</strong>
+                    <div className="import-row-title">
+                      <strong>{fileName(item.path)}</strong>
+                      {(() => {
+                        const fmt = getModelFormatBadge(item.path);
+                        return fmt ? <span className={cn("hf-format-pill", fmt.key)}>{fmt.label}</span> : null;
+                      })()}
+                    </div>
                     <code>{item.path}</code>
                   </div>
                   {isDup(item.path) && <span className="import-dup-tag">{t("dupTag")}</span>}
@@ -293,11 +317,11 @@ export default function ImportModelModal({ existingPaths, onImport, onClose }: P
         hidden
         type="file"
         multiple
-        accept=".gguf,.ninfer"
+        accept=".gguf,.ninfer,.basalt"
         onChange={(event) => {
           const files = Array.from(event.target.files ?? [])
             .map((file) => ({ path: file.name, sizeBytes: file.size }))
-            .filter((item) => item.path.toLowerCase().endsWith(".gguf") || item.path.toLowerCase().endsWith(".ninfer"));
+            .filter((item) => isSupportedModelName(item.path));
           if (files.length) merge(files);
           event.target.value = "";
         }}
@@ -311,7 +335,7 @@ export default function ImportModelModal({ existingPaths, onImport, onClose }: P
         onChange={(event) => {
           const files = Array.from(event.target.files ?? [])
             .map((file) => ({ path: (file as any).webkitRelativePath || file.name, sizeBytes: file.size }))
-            .filter((item) => item.path.toLowerCase().endsWith(".gguf") || item.path.toLowerCase().endsWith(".ninfer"));
+            .filter((item) => isSupportedModelName(item.path));
           if (files.length) merge(files);
           event.target.value = "";
         }}

@@ -998,21 +998,27 @@ export default function EngineHubModal({
                         {isUpdatingCurrent && updateProgress && (
                           <div className="engine-hub-inline-progress full-width">
                             <div className="engine-hub-progress-row">
-                              <span className="engine-hub-progress-msg">
-                                {progressPhaseMessage}
-                              </span>
-                              <div className="engine-hub-progress-right">
+                              <div className="engine-hub-progress-left">
+                                <span className="engine-hub-progress-msg">
+                                  {progressPhaseMessage}
+                                </span>
                                 {updateProgress.speedBps > 0 && updateProgress.phase === "download" && (
-                                  <span>{formatBytes(updateProgress.speedBps)}/s</span>
+                                  <span className="engine-hub-progress-speed">
+                                    {formatBytes(updateProgress.speedBps)}/s
+                                  </span>
                                 )}
+                              </div>
+                              <div className="engine-hub-progress-right">
                                 {updateProgress.phase === "download" && (updateProgress.downloaded > 0 || updateProgress.total > 0) && (
-                                  <span>
+                                  <span className="engine-hub-progress-size">
                                     {updateProgress.total > 0
                                       ? `${formatMB(updateProgress.downloaded)} / ${formatMB(updateProgress.total)}`
                                       : formatMB(updateProgress.downloaded)}
                                   </span>
                                 )}
-                                {!isIndeterminate && <strong>{displayProgressPercent}%</strong>}
+                                {!isIndeterminate && (
+                                  <strong className="engine-hub-progress-percent">{displayProgressPercent}%</strong>
+                                )}
                                 {updateProgress.phase !== "done" && (
                                   <button
                                     type="button"

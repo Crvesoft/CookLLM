@@ -2338,9 +2338,16 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   font-size: 11.5px;
   color: var(--hub-sub);
+}
+
+.engine-hub-progress-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .engine-hub-progress-msg {
@@ -2348,17 +2355,51 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 500;
+  color: var(--hub-text);
+}
+
+.engine-hub-progress-speed {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--hub-input-border);
+  background: var(--hub-hover);
+  color: var(--hub-sub);
+  font-family: JetBrains Mono, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
 }
 
 .engine-hub-progress-right {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   font-family: JetBrains Mono, monospace;
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--hub-text);
+}
+
+.engine-hub-progress-size {
+  color: var(--hub-sub);
+  white-space: nowrap;
+}
+
+.engine-hub-progress-percent {
+  min-width: 32px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffd9ad;
+}
+
+[data-theme="light"] .engine-hub-progress-percent {
+  color: #b96a10;
 }
 
 .engine-hub-update-err {

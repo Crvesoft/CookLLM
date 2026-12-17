@@ -2355,9 +2355,26 @@
 }
 
 .import-dropzone p {
-  margin: 0 0 4px;
+  margin: 0;
   color: #667186;
   font-size: 13px
+}
+
+.import-format-badges {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 4px
+}
+
+.import-format-badges .hf-format-pill {
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  text-transform: none;
+  letter-spacing: .02em
 }
 
 .import-dropzone-actions {
@@ -2431,7 +2448,15 @@
   display: grid
 }
 
+.import-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0
+}
+
 .import-row-info strong {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
