@@ -489,6 +489,10 @@
   font-size: 13px;
 }
 
+.settings-card.preferences-card {
+  overflow: visible;
+}
+
 .settings-list {
   display: flex;
   flex-direction: column;

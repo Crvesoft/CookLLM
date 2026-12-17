@@ -50,7 +50,7 @@ export default function PreferencesCard({ config, onPersist, onLog, onExportBack
   const trayOn = config.minimizeToTrayOnClose !== false;
 
   return (
-    <div className="settings-card">
+    <div className="settings-card preferences-card">
       <div className="settings-card-header">
         <div className="settings-card-icon"><SlidersHorizontal size={16} /></div>
         <h3>{t("st.preferencesTitle")}</h3>
