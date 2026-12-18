@@ -1,4 +1,4 @@
-import { ChevronDown, Download, FolderOpen, Languages, Moon, SlidersHorizontal, Sun, Upload } from "lucide-react";
+import { ChevronDown, Download, FolderOpen, Moon, SlidersHorizontal, Sun, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useI18n } from "../../i18n";
 import { getModelsDir, openConfigDir, pickModelsDir, revealInFolder } from "../../tauri";
@@ -60,9 +60,10 @@ export default function PreferencesCard({ config, onPersist, onLog, onExportBack
           <span className="settings-row-label">{t("st.themeTitle")}</span>
           <span className="settings-row-desc">{t("st.themeDesc")}</span>
           <div className="settings-control">
-            <div className="mini-seg settings-mini-seg">
-              <button className={config.theme === "light" ? "active" : ""} onClick={() => void onPersist({ ...config, theme: "light" }, t("toast.lightTheme"))}><Sun size={13} />{t("lightLabel")}</button>
-              <button className={config.theme !== "light" ? "active" : ""} onClick={() => void onPersist({ ...config, theme: "dark" }, t("toast.darkTheme"))}><Moon size={13} />{t("darkLabel")}</button>
+            <div className={`mini-seg settings-mini-seg${config.theme !== "light" ? " on-right" : ""}`} role="group" aria-label={t("st.themeTitle")}>
+              <span className="seg-switch-thumb" aria-hidden="true" />
+              <button type="button" className={config.theme === "light" ? "active" : ""} aria-pressed={config.theme === "light"} aria-label={t("lightLabel")} title={t("lightLabel")} onClick={() => void onPersist({ ...config, theme: "light" }, t("toast.lightTheme"))}><Sun size={13} /></button>
+              <button type="button" className={config.theme !== "light" ? "active" : ""} aria-pressed={config.theme !== "light"} aria-label={t("darkLabel")} title={t("darkLabel")} onClick={() => void onPersist({ ...config, theme: "dark" }, t("toast.darkTheme"))}><Moon size={13} /></button>
             </div>
           </div>
         </div>
@@ -70,9 +71,10 @@ export default function PreferencesCard({ config, onPersist, onLog, onExportBack
           <span className="settings-row-label">{t("st.langTitle")}</span>
           <span className="settings-row-desc">{t("st.langDesc")}</span>
           <div className="settings-control">
-            <div className="mini-seg settings-mini-seg">
-              <button className={config.language === "en" ? "" : "active"} onClick={() => void onPersist({ ...config, language: "zh" }, t("toast.languageSet", { label: "简体中文" }))}><Languages size={13} />中文</button>
-              <button className={config.language === "en" ? "active" : ""} onClick={() => void onPersist({ ...config, language: "en" }, t("toast.languageSet", { label: "English" }))}><Languages size={13} />EN</button>
+            <div className={`mini-seg settings-mini-seg${config.language === "en" ? " on-right" : ""}`} role="group" aria-label={t("st.langTitle")}>
+              <span className="seg-switch-thumb" aria-hidden="true" />
+              <button type="button" className={config.language === "en" ? "" : "active"} aria-pressed={config.language !== "en"} aria-label="简体中文" title="简体中文" onClick={() => void onPersist({ ...config, language: "zh" }, t("toast.languageSet", { label: "简体中文" }))}>中</button>
+              <button type="button" className={config.language === "en" ? "active" : ""} aria-pressed={config.language === "en"} aria-label="English" title="English" onClick={() => void onPersist({ ...config, language: "en" }, t("toast.languageSet", { label: "English" }))}>EN</button>
             </div>
           </div>
         </div>

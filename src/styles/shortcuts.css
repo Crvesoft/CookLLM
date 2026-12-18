@@ -392,18 +392,60 @@
   line-height: 1.3;
 }
 
-/* ==================== 设置页主题与语言分段栏对齐 ==================== */
+/* ==================== 设置页主题与语言分段栏（滑动开关） ==================== */
 .settings-mini-seg {
-  width: 172px !important;
-  display: flex !important;
+  position: relative;
+  display: inline-flex !important;
+  width: 90px !important;
+  height: 28px;
+  padding: 2px;
+  border-radius: 999px;
+  gap: 0;
+  box-sizing: border-box;
+}
+
+.settings-mini-seg .seg-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 42px;
+  height: 22px;
+  border-radius: 999px;
+  background: #2c2c33;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transition: transform .18s cubic-bezier(0.4, 0, 0.2, 1), background .18s, box-shadow .18s;
+  pointer-events: none;
+}
+
+.settings-mini-seg.on-right .seg-switch-thumb {
+  transform: translateX(42px);
+}
+
+[data-theme="light"] .settings-mini-seg .seg-switch-thumb {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
 }
 
 .settings-mini-seg button {
-  flex: 1 !important;
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0 !important;
+  width: auto;
+  height: 22px;
+  padding: 0 !important;
+  border-radius: 999px;
   justify-content: center !important;
-  padding: 5px 6px !important;
+  gap: 0;
+  font-size: 11px;
+  font-weight: 600;
   text-align: center !important;
   white-space: nowrap !important;
+}
+
+.settings-mini-seg button.active,
+[data-theme="light"] .settings-mini-seg button.active {
+  background: transparent;
+  box-shadow: none;
 }
 
 /* ==================== 快捷键 2x2 网格卡片 (参考图风格) ==================== */
