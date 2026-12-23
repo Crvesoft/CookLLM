@@ -107,7 +107,9 @@ export default function AutoProfileModal({
     ? Boolean(basaltEngine)
     : isNinfer
       ? Boolean(activeEngine)
-      : (!isPolystrataMode || Boolean(activePolyEngine));
+      : isPolystrataMode
+        ? Boolean(activePolyEngine)
+        : Boolean(llamaEngine);
 
   useEffect(() => {
     let alive = true;
@@ -267,8 +269,8 @@ export default function AutoProfileModal({
       return;
     }
     const chosen = estimates.filter((estimate) => selected.has(estimate.tier));
-    if (!chosen.length) return;
-    /** 以模型已有的首套预设为模板，保留引擎 / 端口 / 多模态等设置 */
+    if (!chosen.length || !llamaEngine) return;
+    /** 以模型已有的首套预设为模板，保留端口 / 多模态等设置；引擎显式绑定所选 llama.cpp，避免继承 Poly/Ninfer 的引擎 ID */
     const base = baseProfile ?? DEFAULT_PROFILES[0];
     const pairs = chosen.map((estimate) => ({
       tier: estimate.tier,
@@ -278,6 +280,7 @@ export default function AutoProfileModal({
         uid("profile"),
         autoProfileName("llamacpp", t(tierKey(estimate.tier, "name"))),
         t(tierKey(estimate.tier, "desc")),
+        llamaEngine.id,
       ),
     }));
     const preferred = pairs.find((pair) => pair.tier === "balanced")?.profile ?? pairs[0].profile;
@@ -421,11 +424,13 @@ export default function AutoProfileModal({
                     type="button"
                     role="tab"
                     aria-selected={ggufEngineKind === option.kind}
-                    className={cn("auto-engine-tab", ggufEngineKind === option.kind && "active")}
+                    className={cn("auto-engine-tab", ggufEngineKind === option.kind && "active", !option.engine && "disabled")}
+                    disabled={!option.engine}
+                    title={option.engine ? option.engine.name : t("autoProfile.engineMissing", { engine: option.label })}
                     onClick={() => setGgufEngineKind(option.kind)}
                   >
                     <strong>{option.label}</strong>
-                    <small>{option.engine?.name ?? option.label}</small>
+                    <small>{option.engine?.name ?? t("autoProfile.engineNotInstalled")}</small>
                   </button>
                 ))}
               </div>
@@ -511,6 +516,9 @@ export default function AutoProfileModal({
           )}
           {isBasalt && !engineReady && (
             <div className="auto-hint warn"><AlertTriangle size={14} />{t("autoProfile.engineMissing", { engine: "Basalt" })}</div>
+          )}
+          {!isBasalt && !isNinfer && !isPolystrataMode && !engineReady && (
+            <div className="auto-hint warn"><AlertTriangle size={14} />{t("autoProfile.engineMissing", { engine: "llama.cpp" })}</div>
           )}
 
           {loading ? (
@@ -788,7 +796,7 @@ export default function AutoProfileModal({
                     : t("autoProfile.footerNote")}
           </div>
           <button className="secondary-button" onClick={onClose}>{t("cancel")}</button>
-          <button className="primary-button" onClick={generate} disabled={!chosenCount || ((isNinfer || isBasalt) && !engineReady)}>
+          <button className="primary-button" onClick={generate} disabled={!chosenCount || !engineReady}>
             <Sparkles size={15} />{t("autoProfile.generate", { count: chosenCount })}
           </button>
         </footer>

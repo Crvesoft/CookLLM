@@ -136,6 +136,14 @@ const hybridModel: GgufCapacity = {
   const applied = applyEstimate({ flashAttention: false } as Profile, tiers[2], "id", "命名", "描述");
   check("生成预设强制开启 FA", applied.flashAttention, true);
   check("生成预设写入质量档上下文", applied.contextSize, 131072);
+  check("省略 engineId 时沿用基准预设", applied.engineId, undefined);
+}
+
+{
+  const tiers = estimateTiers(mediumModel, { vramMb: 16384, cpuThreads: 16 });
+  const base = { flashAttention: false, engineId: "poly-kvmem" } as Profile;
+  check("显式绑定 llama.cpp 引擎时覆盖基准预设的 Poly 关联", applyEstimate(base, tiers[1], "id", "llama 均衡", "描述", "llama-cuda").engineId, "llama-cuda");
+  check("传空字符串可清除基准预设的引擎关联", applyEstimate(base, tiers[1], "id", "llama 均衡", "描述", "").engineId, undefined);
 }
 
 {

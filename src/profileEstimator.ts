@@ -227,13 +227,24 @@ export function estimateTiers(capacity: GgufCapacity, hardware: EstimatorHardwar
   );
 }
 
-/** 把估算结果落到预设字段上（其余字段沿用基准预设，保留引擎 / 多模态等设置）。 */
-export function applyEstimate(base: Profile, estimate: TierEstimate, id: string, name: string, description: string): Profile {
+/**
+ * 把估算结果落到预设字段上（其余字段沿用基准预设，保留端口 / 多模态等设置）。
+ * engineId 省略时沿用基准预设；传入空字符串可显式清除引擎绑定，避免误关联其他引擎。
+ */
+export function applyEstimate(
+  base: Profile,
+  estimate: TierEstimate,
+  id: string,
+  name: string,
+  description: string,
+  engineId?: string,
+): Profile {
   return {
     ...base,
     id,
     name,
     description,
+    engineId: engineId === undefined ? base.engineId : engineId || undefined,
     gpuLayers: estimate.gpuLayers,
     contextSize: estimate.contextSize,
     threads: estimate.threads,
