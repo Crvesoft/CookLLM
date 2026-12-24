@@ -1430,12 +1430,13 @@ export default function ProfileEditor({
             </div>
             {isBasalt ? (
               <div className="form-grid two">
-                <Field label={t("f.basaltVision")} hint="--vision">
+                <Field label={t("f.basaltVision")} hint="--vision" tooltip={t("f.basaltVisionTooltip")}>
                   <select
                     value={draft.basaltVision ?? "dynamic"}
-                    onChange={(e) => update("basaltVision", e.target.value as "dynamic" | "off" | "cpu")}
+                    onChange={(e) => update("basaltVision", e.target.value as "dynamic" | "gpu" | "off" | "cpu")}
                   >
                     <option value="dynamic">{t("f.basaltVisionDynamic")}</option>
+                    <option value="gpu">{t("f.basaltVisionGpu")}</option>
                     <option value="off">{t("f.basaltVisionOff")}</option>
                     <option value="cpu">{t("f.basaltVisionCpu")}</option>
                   </select>

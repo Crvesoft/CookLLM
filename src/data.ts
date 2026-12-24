@@ -559,7 +559,7 @@ export const DEFAULT_BASALT_PROFILES: Profile[] = [
     name: "Basalt · 弹性 256K",
     description: "RTX 50 系实测推荐：256K 原生弹性 KV（按需借还专家槽位）· int8 KV · WDDM 1050MiB 预留 · DFlash 2/MTP 自动投机 · 动态视觉",
     host: "127.0.0.1",
-    port: 8080,
+    port: 9931,
     gpuLayers: 99,
     contextSize: 262144,
     threads: 8,

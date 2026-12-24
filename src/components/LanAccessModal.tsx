@@ -60,7 +60,7 @@ export default function LanAccessModal({
 
   if (!isOpen || !model) return null;
 
-  const currentPort = port || profile?.port || 8080;
+  const currentPort = port || profile?.port || 9931;
   const apiKey = profile?.apiKey?.trim();
   const modelName = modelTitle(model);
   const lanHost = isAllInterfaces || isLoopbackHost ? localIp : host;

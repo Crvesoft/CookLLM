@@ -22,7 +22,7 @@ export interface BasaltTierEstimate {
   maxRunning: number;
   vramReserveMib: number;
   basaltDrafter: "auto" | "dflash2" | "mtp" | "dmtp" | "off";
-  basaltVision: "dynamic" | "off" | "cpu";
+  basaltVision: "dynamic" | "gpu" | "off" | "cpu";
   basaltMediaCache: boolean;
   basaltPleIo: "auto" | "direct" | "ram";
   basaltResidentBudgetGib?: number;

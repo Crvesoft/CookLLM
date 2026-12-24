@@ -326,7 +326,7 @@ const ModelsPage = memo(function ModelsPage(props: Props) {
         onClose={() => setLanModalTarget(null)}
         model={lanModalTarget.model}
         profile={lanModalTarget.profile}
-        port={props.status.running && props.status.modelId === lanModalTarget.model.id ? (props.status.port || lanModalTarget.profile?.port || 8080) : (lanModalTarget.profile?.port || 8080)}
+        port={props.status.running && props.status.modelId === lanModalTarget.model.id ? (props.status.port || lanModalTarget.profile?.port || 9931) : (lanModalTarget.profile?.port || 9931)}
         isRunning={props.status.running && props.status.modelId === lanModalTarget.model.id}
         onToast={props.onToast}
       />
@@ -616,10 +616,14 @@ function ModelCard({ model, profiles, engines, activeEngineId, selectedProfileId
       {isBasalt && (selected?.basaltVision ?? "dynamic") !== "off" && (
         <span
           title={t("profile.tipVision", {
-            value: selected?.basaltVision === "cpu" ? t("profile.tipVisionCpu") : t("profile.tipVisionDynamic"),
+            value: selected?.basaltVision === "cpu"
+              ? t("profile.tipVisionCpu")
+              : selected?.basaltVision === "gpu"
+                ? t("profile.tipVisionGpu")
+                : t("profile.tipVisionDynamic"),
           })}
         >
-          {selected?.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
+          {selected?.basaltVision === "cpu" ? "Vision·CPU" : selected?.basaltVision === "gpu" ? "Vision·GPU" : "Vision"}
         </span>
       )}
       {model.tags?.map((tag) => (
@@ -748,10 +752,14 @@ function ModelRow({ model, profiles, engines, activeEngineId, selectedProfileId,
         {isBasalt && (selected?.basaltVision ?? "dynamic") !== "off" && (
           <span
             title={t("profile.tipVision", {
-              value: selected?.basaltVision === "cpu" ? t("profile.tipVisionCpu") : t("profile.tipVisionDynamic"),
+              value: selected?.basaltVision === "cpu"
+                ? t("profile.tipVisionCpu")
+                : selected?.basaltVision === "gpu"
+                  ? t("profile.tipVisionGpu")
+                  : t("profile.tipVisionDynamic"),
             })}
           >
-            {selected?.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
+            {selected?.basaltVision === "cpu" ? "Vision·CPU" : selected?.basaltVision === "gpu" ? "Vision·GPU" : "Vision"}
           </span>
         )}
         {model.tags?.map((tag) => (

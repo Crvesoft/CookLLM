@@ -2896,7 +2896,7 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             let state = app.state::<ProcessState>();
             let port = {
                 let guard = state.0.lock().ok();
-                guard.and_then(|g| g.as_ref().and_then(|m| m.status.webui_port.or(m.status.port))).unwrap_or(8080)
+                guard.and_then(|g| g.as_ref().and_then(|m| m.status.webui_port.or(m.status.port))).unwrap_or(9931)
             };
             let _ = open_url(app.clone(), format!("http://127.0.0.1:{}", port));
         }
@@ -2906,7 +2906,7 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                 _ => {
                     let state = app.state::<ProcessState>();
                     let guard = state.0.lock().ok();
-                    guard.and_then(|g| g.as_ref().and_then(|m| m.status.port)).unwrap_or(8080)
+                    guard.and_then(|g| g.as_ref().and_then(|m| m.status.port)).unwrap_or(9931)
                 }
             };
             let endpoint = format!("http://127.0.0.1:{}/v1", port);

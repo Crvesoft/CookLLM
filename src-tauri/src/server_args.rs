@@ -688,6 +688,19 @@ fn resolve_basalt_kv_type(raw_kv: Option<&str>, model_arch: &str, model_path: &s
     }
 }
 
+/// 解析 Basalt 视觉模式：`gpu` 常驻映射为模型所在 GPU 编号（`--vision <N>`，独立 sidecar 常驻显存）；
+/// 纯数字字符串直通（兼容旧的手填配置）；其余保持 dynamic / off / cpu，空值或非法值回退 dynamic。
+fn resolve_basalt_vision(raw_vision: Option<&str>, gpu_index: u32) -> String {
+    match raw_vision.map(str::trim) {
+        Some("gpu") | Some("resident") => gpu_index.to_string(),
+        Some(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) => s.to_string(),
+        Some("dynamic") => "dynamic".to_string(),
+        Some("off") => "off".to_string(),
+        Some("cpu") => "cpu".to_string(),
+        _ => "dynamic".to_string(),
+    }
+}
+
 /// 探测 Basalt 安装目录是否支持指定服务端配置键：
 /// v0.8.0+ 所有参数集中声明于 `data/flags.toml`；旧版（<= v0.7.3）声明于 `serve/config.py`。
 fn basalt_supports_config_key(basalt_root: &std::path::Path, key: &str) -> bool {
@@ -1057,13 +1070,18 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
             });
 
         let kv_val = resolve_basalt_kv_type(profile.kv_dtype.as_deref(), &model.architecture, &model_path);
-        let vision_val = profile
-            .basalt_vision
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| matches!(*s, "dynamic" | "off" | "cpu"))
-            .unwrap_or("dynamic");
         let gpu_index = profile.device_index.unwrap_or(0);
+        let vision_val = resolve_basalt_vision(profile.basalt_vision.as_deref(), gpu_index);
+        if vision_val.chars().all(|c| c.is_ascii_digit()) {
+            let vision_exe = exe_dir.join(format!("basalt-vision{}", std::env::consts::EXE_SUFFIX));
+            if !vision_exe.is_file() {
+                return Err(format!(
+                    "已选择 Basalt GPU 常驻视觉（--vision {vision_val}），但未找到视觉编码器：{}。请确认 Basalt 目录包含 basalt-vision{}，或改用「按需动态」/「关闭」视觉。",
+                    vision_exe.display(),
+                    std::env::consts::EXE_SUFFIX
+                ));
+            }
+        }
         let max_running = profile.parallel.clamp(1, 64);
         let max_context = profile.context_size.max(1024);
         let vram_reserve = profile
@@ -3060,10 +3078,23 @@ fn resolve_kvmem_poly_elastic_headroom(supports_dmtp: bool) -> &'static str {
 mod tests {
     use super::{
         basalt_supports_config_key, build_polystrata_vision_config, collect_polystrata_lib_dirs,
-        find_polystrata_dmtp_dir, resolve_basalt_kv_type, resolve_kvmem_poly_drafts,
+        find_polystrata_dmtp_dir, resolve_basalt_kv_type, resolve_basalt_vision, resolve_kvmem_poly_drafts,
         resolve_kvmem_poly_elastic_headroom, resolve_polystrata_draft_vocab_file,
     };
     use std::fs;
+
+    #[test]
+    fn basalt_vision_gpu_resident_maps_to_gpu_number() {
+        assert_eq!(resolve_basalt_vision(Some("gpu"), 0), "0");
+        assert_eq!(resolve_basalt_vision(Some("gpu"), 2), "2");
+        assert_eq!(resolve_basalt_vision(Some("resident"), 1), "1");
+        assert_eq!(resolve_basalt_vision(Some("0"), 1), "0");
+        assert_eq!(resolve_basalt_vision(Some("dynamic"), 0), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("off"), 0), "off");
+        assert_eq!(resolve_basalt_vision(Some("cpu"), 0), "cpu");
+        assert_eq!(resolve_basalt_vision(None, 0), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("invalid"), 0), "dynamic");
+    }
 
     #[test]
     fn kvmem_poly2_draft_bounds_and_elastic_headroom() {

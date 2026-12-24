@@ -306,7 +306,7 @@ pub(crate) struct Profile {
     /// Basalt 专属：投机验证窗口大小（--spec N；None 表示跟随模型默认）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_spec: Option<u32>,
-    /// Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu）
+    /// Basalt 专属：视觉模式（dynamic 动态按需加载 | gpu GPU 常驻 sidecar | off 关闭 | cpu）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basalt_vision: Option<String>,
     /// Basalt 专属：多轮视觉对话缓存图像嵌入（--media-cache，配合 --vision dynamic 使用；默认 true）
