@@ -294,6 +294,7 @@ export function mergeImportedConfig(
         network: incoming.network ?? current.network,
         llamacppDir: incoming.llamacppDir ?? current.llamacppDir,
         modelsDir: incoming.modelsDir ?? current.modelsDir,
+        downloadThreads: incoming.downloadThreads ?? current.downloadThreads,
         autoUpdateEnabled: incoming.autoUpdateEnabled ?? current.autoUpdateEnabled,
         minimizeToTrayOnClose: incoming.minimizeToTrayOnClose ?? current.minimizeToTrayOnClose,
         llamaBackend: incoming.llamaBackend ?? current.llamaBackend,
@@ -425,6 +426,10 @@ export function mergeImportedConfig(
     }
     if (incoming.modelsDir && !current.modelsDir) {
       mergedConfig.modelsDir = incoming.modelsDir;
+    }
+    // 下载线程数允许 1 为合法值：按 undefined 判定而非 truthiness
+    if (incoming.downloadThreads !== undefined && current.downloadThreads === undefined) {
+      mergedConfig.downloadThreads = incoming.downloadThreads;
     }
     if (incoming.llamacppDir && !current.llamacppDir) {
       mergedConfig.llamacppDir = incoming.llamacppDir;

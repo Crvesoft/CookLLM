@@ -1082,6 +1082,14 @@ const zh = {
   "net.testLatency": "{latency} ms",
   "net.save": "保存网络设置",
   "net.saved": "网络设置已保存",
+  "net.downloadThreads": "下载线程数",
+  "net.downloadThreadsAuto": "自动",
+  "net.downloadThreadsSingle": "单线程",
+  "net.downloadThreadsCount": "{count} 线程",
+  "net.downloadThreadsSingleConfirmTitle": "切换到单线程？",
+  "net.downloadThreadsSingleConfirmDesc": "当前有未完成的下载任务。并行断点切换到单线程后，已下载的分段数据无法复用，继续下载时将重新下载整个文件。",
+  "net.downloadThreadsSingleConfirmOk": "仍要切换",
+  "net.threadsSaved": "下载设置已保存",
 
   // ---- 设置页：引擎管理（多引擎・llama.cpp 官方在线更新） ----
   "llama.title": "引擎管理及更新",
@@ -2787,6 +2795,14 @@ const en: typeof zh = {
   "net.testLatency": "{latency} ms",
   "net.save": "Save network settings",
   "net.saved": "Network settings saved",
+  "net.downloadThreads": "Download threads",
+  "net.downloadThreadsAuto": "Auto",
+  "net.downloadThreadsSingle": "Single stream",
+  "net.downloadThreadsCount": "{count} threads",
+  "net.downloadThreadsSingleConfirmTitle": "Switch to single stream?",
+  "net.downloadThreadsSingleConfirmDesc": "There are unfinished downloads. Switching a parallel breakpoint to a single stream cannot reuse its downloaded segments, so resuming will restart the whole file.",
+  "net.downloadThreadsSingleConfirmOk": "Switch anyway",
+  "net.threadsSaved": "Download setting saved",
 
   // ---- Settings: engine management (multi-engine, llama.cpp official updates) ----
   "llama.title": "Engine Management & Updates",

@@ -319,6 +319,8 @@ export interface AppConfig {
   llamacppDir?: string;
   /** 模型存储根目录（社区下载 / 自动扫描，缺省为应用数据目录下的 models） */
   modelsDir?: string;
+  /** 社区下载分段并行线程数：缺省自动（按文件大小分 2~8 段）；1 = 单流不分段；n≥2 = 固定段数 */
+  downloadThreads?: number;
   /** 自动检测应用更新（启动后每 30 分钟，默认开启） */
   autoUpdateEnabled?: boolean;
   /** 关闭主窗口时是否最小化到托盘（默认开启） */

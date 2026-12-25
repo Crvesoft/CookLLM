@@ -447,6 +447,9 @@ pub(crate) struct AppConfig {
     /// 模型存储根目录（社区下载 / 自动扫描）；缺省为应用数据目录下的 models。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) models_dir: Option<String>,
+    /// 社区下载分段并行线程数：缺省自动（按文件大小分 2~8 段）；1 = 单流不分段；n≥2 = 固定段数（夹到 [2, 8]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) download_threads: Option<u32>,
     /// 启动时自动检查应用更新；缺省开启。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_update_enabled: Option<bool>,
@@ -709,6 +712,7 @@ impl Default for AppConfig {
             network: None,
             llamacpp_dir: None,
             models_dir: None,
+            download_threads: None,
             auto_update_enabled: None,
             minimize_to_tray_on_close: None,
             llama_backend: None,
@@ -1821,6 +1825,7 @@ mod tests {
             network: None,
             llamacpp_dir: None,
             models_dir: None,
+            download_threads: None,
             auto_update_enabled: None,
             minimize_to_tray_on_close: None,
             llama_backend: None,

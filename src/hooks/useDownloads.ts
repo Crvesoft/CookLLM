@@ -117,6 +117,11 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
         void removeLocalFile(file).catch(() => undefined);
       }
       void removeLocalFile(file + ".part").catch(() => undefined);
+      // 分段并行下载的段级断点元数据（{file}.part.json 及其原子写临时文件），残留会导致下次续传误判进度
+      void removeLocalFile(file + ".part.json").catch(() => undefined);
+      void removeLocalFile(file + ".part.json.tmp").catch(() => undefined);
+      // 分段并行下载的完成标记（{file}.part.done），残留会让下次启动误判「已完成未转正」
+      void removeLocalFile(file + ".part.done").catch(() => undefined);
       const legacyPart = file.replace(/\.[^.\\/]+$/, ".part");
       if (legacyPart !== file) {
         void removeLocalFile(legacyPart).catch(() => undefined);

@@ -990,3 +990,28 @@
   box-shadow: none;
 }
 
+/* ---- 下载线程数入口（纯图标 + 精简下拉菜单） ---- */
+.download-threads-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  margin-right: 4px;
+}
+
+.download-threads-menu {
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
+  min-width: 140px;
+}
+
+.download-threads-option {
+  justify-content: space-between;
+}
+
+.download-threads-check {
+  flex: none;
+  color: inherit;
+}
+

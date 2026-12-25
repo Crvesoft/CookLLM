@@ -22,6 +22,7 @@ import { getGpuVramStatus, getHardwareInfo, hfListFiles, hfSearch, hfTrending, m
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, HfFile, HfModel, ModelDownloadProgress } from "../types";
 import { cn, formatBytes, humanSpeed } from "../utils";
 import ConfirmModal from "./ConfirmModal";
+import DownloadThreadsMenu from "./DownloadThreadsMenu";
 import { ModelScopeLogo } from "./explore/ModelAvatar";
 import FacetSidebar from "./explore/FacetSidebar";
 import FileModal from "./explore/FileModal";
@@ -942,7 +943,7 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
                   <button key={key} className={cn("explore-filter", taskFilter === key && "active")} onClick={() => setTaskFilter(key)}>{label}</button>
                 ))}
               </div>
-              {/* 普通状态：右侧仅保留 [批量操作] 及更多菜单 (⋮) */}
+              {/* 普通状态：右侧为 [批量操作] 及 [线程图标] [更多] 图标组 */}
               <div className="tasks-tools">
                 <button
                   type="button"
@@ -955,6 +956,11 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
                   <span>{t("explore.batchManage")}</span>
                 </button>
                 <span className="tasks-tools-sep" aria-hidden="true" />
+                <DownloadThreadsMenu
+                  config={props.config}
+                  onPersist={props.onPersist}
+                  hasUnfinishedTasks={tasksActive.length > 0 || tasksFailed.length > 0}
+                />
                 <div className="task-menu-wrap">
                   <button className="ghost-icon hf-icon-button" title={t("explore.moreActions")} aria-label={t("explore.moreActions")} onClick={() => setTasksMenuOpen((value) => !value)}><EllipsisVertical size={16} /></button>
                   {tasksMenuOpen && <div className="menu-backdrop" onClick={() => setTasksMenuOpen(false)} />}

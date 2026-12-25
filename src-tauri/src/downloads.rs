@@ -1,10 +1,10 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -1736,6 +1736,759 @@ fn promote_part_to_dest(part_path: &Path, dest: &Path) -> Result<(), String> {
     fs::rename(part_path, dest).map_err(|error| format!("保存完整模型文件失败：{}", error))
 }
 
+/* ==================== 分段并行下载（大文件提速：多连接写同一 .part 的不同区段） ==================== */
+
+/// 启用分段并行下载的最小文件体积（字节）；更小的文件保持单流路径不变
+const PARALLEL_MIN_BYTES: u64 = 64 * 1024 * 1024;
+/// 每段目标体积（字节）；段数 = clamp(total / 该值, 2, PARALLEL_MAX_SEGMENTS)
+const PARALLEL_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
+/// 单任务最大段数（多任务并行时避免连接数爆炸）
+const PARALLEL_MAX_SEGMENTS: usize = 8;
+/// 单段连接失败 / 中途断流的最大连续重试次数
+const PARALLEL_SEGMENT_RETRIES: u32 = 3;
+/// 单段累计请求次数上限：连续失败计数会随有效字节清零（偶发断流不累计），
+/// 该总闸兜底「服务端每次都给少量数据再断流」的病态场景，避免无限重试
+const PARALLEL_SEGMENT_MAX_ATTEMPTS: u32 = 100;
+/// 哨兵错误：服务端无视 Range 返回 200。协调器清理断点后由 hf_transfer_loop 回退单流路径
+const PARALLEL_RANGE_UNSUPPORTED: &str = "服务端不支持分段下载（Range 未被接受）";
+/// 哨兵错误：远端文件大小与断点记录不一致（Range 416 / Content-Range 总量变化）。
+/// 断点已不可信，协调器清理后由 hf_transfer_loop 回退单流路径从头下载新文件
+const PARALLEL_REMOTE_CHANGED: &str = "远端文件大小已变化，请重新下载";
+
+/// 段级断点元数据：记录总大小与每段已完成字节数，供暂停 / 重启后按段 Range 续传。
+/// 位于 `{dest}.part.json`，原子写（tmp + rename）；损坏或版本不符时按缺失处理，回退旧断点映射。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ParallelDownloadMeta {
+    version: u8,
+    total: u64,
+    /// 每段已完成字节数（段内相对偏移，即从段起点算起已下载的字节）
+    segments: Vec<u64>,
+}
+
+const PARALLEL_META_VERSION: u8 = 1;
+
+fn parallel_meta_path(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".json");
+    PathBuf::from(os)
+}
+
+/// 段数：指定线程数设置时取固定值（夹到 [2, 8]）；否则按文件大小 total / 256MB 夹到 [2, 8]
+/// （64MB→2 段、1GB→4 段、≥2GB→8 段）
+fn parallel_segment_count(total: u64, threads: Option<usize>) -> usize {
+    if let Some(n) = threads {
+        return n.clamp(2, PARALLEL_MAX_SEGMENTS);
+    }
+    ((total / PARALLEL_SEGMENT_BYTES).max(2)).min(PARALLEL_MAX_SEGMENTS as u64) as usize
+}
+
+/// 归一化「下载线程数」设置：None=自动；Some(1)=单流不分段；Some(n≥2)=固定段数（夹到 [2, 8]）；
+/// 0 等非法值回落自动。
+fn normalize_download_threads(value: Option<u32>) -> Option<usize> {
+    match value {
+        None | Some(0) => None,
+        Some(n) => Some((n as usize).clamp(1, PARALLEL_MAX_SEGMENTS)),
+    }
+}
+
+/// 把 [0, total) 均分为 `count` 段，返回每段 (start, end)（end 为开区间上界）。
+fn split_byte_ranges(total: u64, count: usize) -> Vec<(u64, u64)> {
+    if total == 0 || count == 0 {
+        return Vec::new();
+    }
+    let base = total / count as u64;
+    let rem = total % count as u64;
+    let mut ranges = Vec::with_capacity(count);
+    let mut start = 0u64;
+    for index in 0..count as u64 {
+        let len = base + u64::from(index < rem);
+        if len == 0 {
+            continue;
+        }
+        ranges.push((start, start + len));
+        start += len;
+    }
+    ranges
+}
+
+/// 判定下载分段布局与续传基线，返回 (分段布局, 每段已完成字节, meta 是否可信)；
+/// 返回 None 表示 part 长度 ≥ total 且无可信 meta（调用方按完成标记校验转正或清理重下）：
+/// - meta 结构有效、total 匹配且与 part 长度一致 → 按 meta 记录的段数重建布局
+///   （进行中任务的续传不受「下载线程数」设置变更影响），meta 可信；
+/// - meta 不可信（part 缺失 / 版本或 total 不符 / 被外部截断）→ 忽略 meta，按当前设置的布局，
+///   part 有前缀数据时按前缀映射续传；
+/// - 无 meta 且 part 长度 < total → 旧版单流断点（连续前缀），按前缀差集映射。
+fn resolve_download_layout(total: u64, part_len: u64, meta: Option<&ParallelDownloadMeta>, threads: Option<usize>) -> Option<(Vec<(u64, u64)>, Vec<u64>, bool)> {
+    if total == 0 {
+        return None;
+    }
+    // part 缺失时 meta 一律不可信（声称的进度无数据支撑）
+    if let Some(meta) = meta.filter(|_| part_len > 0) {
+        if meta.version == PARALLEL_META_VERSION && meta.total == total && !meta.segments.is_empty() {
+            let meta_ranges = split_byte_ranges(total, meta.segments.len());
+            if meta_ranges.len() == meta.segments.len() {
+                let offsets: Vec<u64> = meta_ranges
+                    .iter()
+                    .zip(meta.segments.iter())
+                    .map(|(&(start, end), &done)| done.min(end - start))
+                    .collect();
+                // meta 必须与 .part 实际长度一致：声称的最大绝对偏移不能超出 part 当前长度（P0-2）
+                let max_claim = meta_ranges
+                    .iter()
+                    .zip(offsets.iter())
+                    .map(|(&(start, _), &done)| start + done)
+                    .max()
+                    .unwrap_or(0);
+                if part_len >= max_claim {
+                    return Some((meta_ranges, offsets, true));
+                }
+            }
+        }
+        // meta 不可信：落入下方当前设置布局，调用方依 trusted=false 删除残留 meta
+    }
+    let setting_ranges = split_byte_ranges(total, parallel_segment_count(total, threads));
+    if setting_ranges.is_empty() || part_len >= total {
+        return None;
+    }
+    if part_len == 0 {
+        let zeros = vec![0u64; setting_ranges.len()];
+        return Some((setting_ranges, zeros, false));
+    }
+    // 旧版单流断点（连续前缀）：前缀差集映射，对任意段数成立
+    let done: Vec<u64> = setting_ranges
+        .iter()
+        .map(|&(start, end)| part_len.saturating_sub(start).min(end - start))
+        .collect();
+    Some((setting_ranges, done, false))
+}
+
+/// 单流路径 `.part` 断点续传的处置决定。
+/// 并行预分配的 `.part` 恒为全尺寸：切成「单线程」后续传若仍按长度转正，会把零洞残留
+/// 当成完整模型（验收回归 P0）。规则：
+/// - 全尺寸且存在并行段 meta、无完成标记 → 并行残留，删除重下（零洞不可信，也不做结构校验省 IO）；
+/// - 全尺寸且（有完成标记，或无 meta 的旧版 / 单流断点）→ GGUF 结构校验通过才转正，否则删除重下；
+/// - 超过 total 或校验失败 → 删除重下；部分断点 → 从该偏移续传。
+/// `gguf_valid` 惰性求值：仅在可能转正时才会触发整文件结构校验。
+enum SingleStreamResumeAction {
+    Promote,
+    Redownload,
+    ResumeAt(u64),
+}
+
+fn decide_single_stream_resume(
+    part_len: u64,
+    full_total: u64,
+    meta_exists: bool,
+    marker_exists: bool,
+    gguf_valid: impl FnOnce() -> bool,
+) -> SingleStreamResumeAction {
+    if full_total == 0 {
+        return SingleStreamResumeAction::ResumeAt(part_len);
+    }
+    if part_len > full_total {
+        return SingleStreamResumeAction::Redownload;
+    }
+    if part_len == full_total {
+        if meta_exists && !marker_exists {
+            return SingleStreamResumeAction::Redownload;
+        }
+        return if gguf_valid() {
+            SingleStreamResumeAction::Promote
+        } else {
+            SingleStreamResumeAction::Redownload
+        };
+    }
+    SingleStreamResumeAction::ResumeAt(part_len)
+}
+
+fn read_parallel_meta(meta_path: &Path) -> Option<ParallelDownloadMeta> {
+    let text = fs::read_to_string(meta_path).ok()?;
+    let meta: ParallelDownloadMeta = serde_json::from_str(&text).ok()?;
+    if meta.version != PARALLEL_META_VERSION || meta.total == 0 || meta.segments.is_empty() {
+        return None;
+    }
+    Some(meta)
+}
+
+/// 原子写段元数据（tmp + rename），避免进程崩溃留下半截 JSON 被误读。
+fn write_parallel_meta(meta_path: &Path, meta: &ParallelDownloadMeta) {
+    let tmp_path = {
+        let mut os = meta_path.as_os_str().to_os_string();
+        os.push(".tmp");
+        PathBuf::from(os)
+    };
+    if let Ok(text) = serde_json::to_string(meta) {
+        if fs::write(&tmp_path, text).is_ok() {
+            let _ = fs::rename(&tmp_path, meta_path);
+        }
+    }
+}
+
+/// 完成标记路径：`{dest}.part.done`。全部段成功收尾后由协调器写入，转正成功后删除。
+fn completion_marker_path(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".done");
+    PathBuf::from(os)
+}
+
+/// 写完成标记。标记以「存在性」为信号且只在全部段确认完成后写入，
+/// 极小文件直写即可（崩溃窗口内要么已存在、要么不存在，两种结果都安全）。
+fn write_completion_marker(marker_path: &Path) {
+    let _ = fs::write(marker_path, b"done");
+}
+
+/// 解析 `Content-Range: bytes <start>-<end>/<total>`，返回 (start, end, total)；total 为 `*` 时第三项为 None。
+fn parse_content_range(header_value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let spec = header_value.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = spec.split_once('/')?;
+    let (start_part, end_part) = range_part.split_once('-')?;
+    let start = start_part.trim().parse().ok()?;
+    let end = end_part.trim().parse().ok()?;
+    let total = if total_part.trim() == "*" { None } else { total_part.trim().parse().ok() };
+    Some((start, end, total))
+}
+
+/// 并行核心的进度事件发射：app 为 None 时跳过（集成测试直接驱动 parallel_transfer_loop 用）。
+fn emit_parallel_progress(app: Option<&AppHandle>, task_id: &str, repo: &str, file: &str, phase: &str, percent: u32, downloaded: u64, total: u64, speed: u64, message: impl Into<String>) {
+    if let Some(app) = app {
+        emit_model_progress(app, task_id, repo, file, phase, percent, downloaded, total, speed, message);
+    }
+}
+
+/// 分段并行下载的共享状态：各段线程进度 / 退出标志 + 协调器的致命错误槽。
+#[derive(Default)]
+struct ParallelRunState {
+    /// 任一段线程遇到取消 / 暂停 / 接管 / 致命错误时置位，用于让兄弟段提前退出
+    abort: AtomicBool,
+    cancelled: AtomicBool,
+    paused: AtomicBool,
+    taken_over: AtomicBool,
+    /// 首个致命错误（PARALLEL_RANGE_UNSUPPORTED 为回退哨兵；其余错误保留断点供续传）
+    fatal: Mutex<Option<String>>,
+    /// 每段绝对已完成字节数（段起点 + 段内已下载字节）
+    progress: Vec<AtomicU64>,
+    /// 各段线程是否已结束（协调器据此收尾）
+    finished: Vec<AtomicBool>,
+}
+
+impl ParallelRunState {
+    fn new(segment_count: usize) -> Self {
+        Self {
+            progress: (0..segment_count).map(|_| AtomicU64::new(0)).collect(),
+            finished: (0..segment_count).map(|_| AtomicBool::new(false)).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 全部段的累计已完成字节数。progress 存的是绝对偏移（段起点 + 段内已下载），
+    /// 聚合时必须减去各段起点，否则前缀长度会被重复计入。
+    fn total_done(&self, ranges: &[(u64, u64)]) -> u64 {
+        ranges
+            .iter()
+            .zip(self.progress.iter())
+            .map(|(&(start, _), slot)| slot.load(Ordering::Relaxed).saturating_sub(start))
+            .sum()
+    }
+
+    /// 把当前进度快照为段元数据落盘
+    fn snapshot_meta(&self, meta_path: &Path, total: u64, ranges: &[(u64, u64)]) {
+        let segments: Vec<u64> = ranges
+            .iter()
+            .zip(self.progress.iter())
+            .map(|(&(start, end), slot)| slot.load(Ordering::Relaxed).saturating_sub(start).min(end - start))
+            .collect();
+        write_parallel_meta(
+            meta_path,
+            &ParallelDownloadMeta { version: PARALLEL_META_VERSION, total, segments },
+        );
+    }
+}
+
+fn set_parallel_fatal(state: &ParallelRunState, message: &str) {
+    if let Ok(mut guard) = state.fatal.lock() {
+        if guard.is_none() {
+            *guard = Some(message.to_string());
+        }
+    }
+    state.abort.store(true, Ordering::Relaxed);
+}
+
+/// 段重试前的退避等待（500ms 起按尝试次数翻倍，分 100ms 小步以便取消 / 暂停及时打断）。
+/// 若等待期间被取消 / 暂停 / abort 打断则提前返回，由外层循环按标志收尾。
+fn parallel_retry_backoff(attempt: u32, task: &Arc<DownloadTaskControl>, state: &ParallelRunState) {
+    let wait_ms = 500u64.saturating_mul(1u64 << attempt.min(3));
+    let mut waited = 0u64;
+    while waited < wait_ms {
+        if task.cancel.load(Ordering::Relaxed) || task.pause.load(Ordering::Relaxed) || state.abort.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        waited += 100;
+    }
+}
+
+/// 段线程单次读循环的退出结果
+enum ParallelSegmentOutcome {
+    /// 本段数据已全部读完
+    Completed,
+    /// 命中取消 / 暂停 / 接管 / abort 标志，交由外层循环置位并收尾
+    Interrupted,
+    /// 连接失败或中途断流，可重试
+    Retry(String),
+    /// 不可重试错误（写盘失败、非可重试 HTTP 状态、远端大小变化等）
+    Fatal(String),
+}
+
+/// 单段下载线程：Range 请求 → seek 到断点偏移写盘 → 每 500ms 刷盘 → 断流退避重试。
+/// 所有退出路径都必须置位对应 state 标志（cancelled / paused / taken_over / fatal），由协调器按标志收尾。
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_segment(
+    registry: &DownloadRegistry,
+    task: &Arc<DownloadTaskControl>,
+    task_id: &str,
+    net_client: &reqwest::blocking::Client,
+    url: &str,
+    hf_token: &str,
+    part_path: &Path,
+    full_total: u64,
+    index: usize,
+    seg_end: u64,
+    state: &ParallelRunState,
+) {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let mut consecutive_failures: u32 = 0;
+    let mut total_attempts: u32 = 0;
+
+    'outer: while state.progress[index].load(Ordering::Relaxed) < seg_end {
+        // 退出自检（与单流循环同语义）：兄弟线程已置 abort → 直接退出，由协调器按具体标志收尾
+        if state.abort.load(Ordering::Relaxed) {
+            return;
+        }
+        if task.cancel.load(Ordering::Relaxed) {
+            state.cancelled.store(true, Ordering::Relaxed);
+            state.abort.store(true, Ordering::Relaxed);
+            return;
+        }
+        if task.pause.load(Ordering::Relaxed) {
+            state.paused.store(true, Ordering::Relaxed);
+            state.abort.store(true, Ordering::Relaxed);
+            return;
+        }
+        // 孤儿自检：已被新一轮下载接管或摘除 → 退出且不碰文件（数据归新循环所有）
+        if !registry.is_current(task_id, task) {
+            state.taken_over.store(true, Ordering::Relaxed);
+            state.abort.store(true, Ordering::Relaxed);
+            return;
+        }
+
+        total_attempts += 1;
+        if total_attempts > PARALLEL_SEGMENT_MAX_ATTEMPTS {
+            set_parallel_fatal(state, "分段下载中断次数过多，请点击重试继续断点续传");
+            return;
+        }
+
+        let offset = state.progress[index].load(Ordering::Relaxed);
+        let range = format!("bytes={}-{}", offset, seg_end - 1);
+        let mut segment_request = net_client.get(url).header("range", &range).timeout(std::time::Duration::from_secs(3600));
+        if !hf_token.is_empty() && is_hf_url(url) {
+            segment_request = segment_request.bearer_auth(hf_token);
+        }
+        let mut response = match segment_request.send() {
+            Ok(response) => response,
+            Err(error) => {
+                if consecutive_failures >= PARALLEL_SEGMENT_RETRIES {
+                    set_parallel_fatal(state, &format!("下载失败：{}", error));
+                    return;
+                }
+                consecutive_failures += 1;
+                parallel_retry_backoff(consecutive_failures - 1, task, state);
+                continue 'outer;
+            }
+        };
+        let status_code = response.status().as_u16();
+        if status_code == 200 {
+            // 服务端无视 Range：无法分段，交给协调器回退单流
+            set_parallel_fatal(state, PARALLEL_RANGE_UNSUPPORTED);
+            return;
+        }
+        if status_code == 416 {
+            // Range 无法满足：远端文件通常已小于断点记录的大小时，断点不可信 → 清理后重下
+            set_parallel_fatal(state, PARALLEL_REMOTE_CHANGED);
+            return;
+        }
+        if !response.status().is_success() {
+            if matches!(status_code, 408 | 429 | 500..=599) && consecutive_failures < PARALLEL_SEGMENT_RETRIES {
+                drop(response);
+                consecutive_failures += 1;
+                parallel_retry_backoff(consecutive_failures - 1, task, state);
+                continue 'outer;
+            }
+            set_parallel_fatal(state, &format!("下载失败：HTTP {}", status_code));
+            return;
+        }
+        // 206：校验响应区间与总量和本次请求完全一致，防止代理 / CDN 返回错误区间把数据写到错误偏移
+        match response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(parse_content_range)
+        {
+            Some(Some((cr_start, cr_end, cr_total))) => {
+                if cr_start != offset || cr_end != seg_end - 1 {
+                    // 区间不符：分段不可信，回退单流从头下载
+                    set_parallel_fatal(state, PARALLEL_RANGE_UNSUPPORTED);
+                    return;
+                }
+                if let Some(remote_total) = cr_total {
+                    if remote_total != full_total {
+                        set_parallel_fatal(state, PARALLEL_REMOTE_CHANGED);
+                        return;
+                    }
+                }
+            }
+            // 206 却缺失 / 无法解析 Content-Range：无法验证区间，同样回退单流
+            _ => {
+                set_parallel_fatal(state, PARALLEL_RANGE_UNSUPPORTED);
+                return;
+            }
+        }
+
+        // 写 .part 对应区段：独立句柄 seek 到本段断点偏移
+        let mut file_handle = match fs::OpenOptions::new().write(true).open(part_path) {
+            Ok(handle) => handle,
+            Err(error) => {
+                set_parallel_fatal(state, &format!("打开下载缓存文件失败：{}", error));
+                return;
+            }
+        };
+        if let Err(error) = file_handle.seek(SeekFrom::Start(offset)) {
+            set_parallel_fatal(state, &format!("定位下载缓存文件失败：{}", error));
+            return;
+        }
+
+        let mut buffer = [0u8; 128 * 1024];
+        let mut cursor = offset;
+        let mut last_flush_ms = now_ms();
+        let outcome;
+        loop {
+            if task.cancel.load(Ordering::Relaxed)
+                || task.pause.load(Ordering::Relaxed)
+                || state.abort.load(Ordering::Relaxed)
+                || !registry.is_current(task_id, task)
+            {
+                outcome = ParallelSegmentOutcome::Interrupted;
+                break;
+            }
+            match response.read(&mut buffer) {
+                Ok(0) => {
+                    // EOF：必须已读满段尾才算完成；响应流提前结束按断流重试，防止短读留下零洞
+                    outcome = if cursor == seg_end {
+                        ParallelSegmentOutcome::Completed
+                    } else {
+                        ParallelSegmentOutcome::Retry(format!("下载中断：响应提前结束（已接收 {} / {}）", cursor, seg_end))
+                    };
+                    break;
+                }
+                Ok(count) => {
+                    if let Err(error) = file_handle.write_all(&buffer[..count]) {
+                        outcome = ParallelSegmentOutcome::Fatal(format!("写入下载文件失败：{}", error));
+                        break;
+                    }
+                    cursor += count as u64;
+                    state.progress[index].store(cursor, Ordering::Relaxed);
+                    // 有有效字节即视为连接恢复健康，清零连续失败计数（偶发断流不应累计成整任务失败）
+                    consecutive_failures = 0;
+                    let now = now_ms();
+                    if now.saturating_sub(last_flush_ms) >= 500 {
+                        file_handle.flush().ok();
+                        last_flush_ms = now;
+                    }
+                }
+                Err(error) => {
+                    outcome = ParallelSegmentOutcome::Retry(format!("下载中断：{}", error));
+                    break;
+                }
+            }
+        }
+        file_handle.flush().ok();
+        drop(file_handle);
+
+        match outcome {
+            ParallelSegmentOutcome::Completed => {
+                state.progress[index].store(cursor, Ordering::Relaxed);
+                consecutive_failures = 0;
+            }
+            ParallelSegmentOutcome::Interrupted => continue 'outer,
+            ParallelSegmentOutcome::Retry(message) => {
+                if consecutive_failures >= PARALLEL_SEGMENT_RETRIES {
+                    set_parallel_fatal(state, &message);
+                    return;
+                }
+                consecutive_failures += 1;
+                parallel_retry_backoff(consecutive_failures - 1, task, state);
+                continue 'outer;
+            }
+            ParallelSegmentOutcome::Fatal(message) => {
+                set_parallel_fatal(state, &message);
+                return;
+            }
+        }
+    }
+}
+
+/// 分段并行下载主循环：预分配 .part → 各段线程并发写不同区段 → 协调线程聚合进度 / 定期落盘段元数据 →
+/// 全部完成后写完成标记、校验并转正。暂停 / 取消 / 接管 / Range 不支持的收尾语义与单流路径一致。
+/// app 传 None 时跳过进度事件发射（集成测试直接驱动本函数用）。
+#[allow(clippy::too_many_arguments)]
+fn parallel_transfer_loop(
+    app: Option<&AppHandle>,
+    registry: &DownloadRegistry,
+    task: &Arc<DownloadTaskControl>,
+    task_id: &str,
+    repo_label: &str,
+    file_label: &str,
+    net_client: &reqwest::blocking::Client,
+    url: &str,
+    hf_token: &str,
+    dest: &Path,
+    allow_resume: bool,
+    total: u64,
+    threads: Option<usize>,
+) -> Result<u64, String> {
+    let part_path = staging_part_path(dest);
+    let meta_path = parallel_meta_path(&part_path);
+    let marker_path = completion_marker_path(&part_path);
+    let legacy_part = dest.with_extension("part");
+    let is_gguf = is_gguf_file_path(dest);
+
+    // dest 处置（与单流路径同语义）：完整 → 清理断点残留直接返回；
+    // 同大小但 GGUF 损坏 → 删除重下（避免残留被分卷探测误判为可用模型）；半截 → 迁移回 .part 按前缀映射续传
+    if allow_resume && dest.exists() {
+        let existing_len = fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
+        if existing_len == total {
+            if !is_gguf || crate::verify_gguf_file_complete(dest).is_ok() {
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_file(&marker_path);
+                let _ = fs::remove_file(&legacy_part);
+                emit_parallel_progress(app, task_id, repo_label, file_label, "done", 100, existing_len, total, 0, "文件已存在");
+                return Ok(existing_len);
+            }
+            let _ = fs::remove_file(dest);
+        } else if existing_len > 0 && existing_len < total && !part_path.exists() {
+            let _ = fs::rename(dest, &part_path);
+        }
+    }
+
+    // 旧版单流断点（<stem>.part）迁移为 .part 缓存，保持旧断点可续
+    if allow_resume && !part_path.exists() && legacy_part.exists() {
+        let _ = fs::rename(&legacy_part, &part_path);
+    }
+
+    // 判定分段布局与续传基线：续传优先按 meta 记录的段数重建（进行中任务不受线程数设置变更影响），
+    // 无 meta 时按当前设置；断点不可信时删除重下
+    let part_len = if part_path.exists() { fs::metadata(&part_path).map(|meta| meta.len()).unwrap_or(0) } else { 0 };
+    let meta = if allow_resume { read_parallel_meta(&meta_path) } else { None };
+    let (ranges, done) = if !allow_resume {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&meta_path);
+        let _ = fs::remove_file(&marker_path);
+        let fresh = split_byte_ranges(total, parallel_segment_count(total, threads));
+        let zeros = vec![0u64; fresh.len()];
+        (fresh, zeros)
+    } else {
+        match resolve_download_layout(total, part_len, meta.as_ref(), threads) {
+            Some((layout_ranges, offsets, meta_trusted)) => {
+                // 不可信 meta（被截断 / 版本不符 / part 缺失）的残留：删除，避免下次续传误读
+                if meta.is_some() && !meta_trusted {
+                    let _ = fs::remove_file(&meta_path);
+                }
+                (layout_ranges, offsets)
+            }
+            None => {
+                // 无可信 meta 且 part 长度 ≥ total：仅当完成标记存在才允许「已完成未转正」直接转正；
+                // 预分配使 part 恒为全尺寸，无标记时可能是崩溃残留的全零文件，一律删除重下（P0-1）
+                if part_len == total && part_path.exists() && marker_path.exists() && (!is_gguf || crate::verify_gguf_file_complete(&part_path).is_ok()) {
+                    promote_part_to_dest(&part_path, dest)?;
+                    let _ = fs::remove_file(&meta_path);
+                    let _ = fs::remove_file(&marker_path);
+                    let _ = fs::remove_file(&legacy_part);
+                    emit_parallel_progress(app, task_id, repo_label, file_label, "done", 100, total, total, 0, "下载完成");
+                    return Ok(total);
+                }
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_file(&marker_path);
+                let fresh = split_byte_ranges(total, parallel_segment_count(total, threads));
+                let zeros = vec![0u64; fresh.len()];
+                (fresh, zeros)
+            }
+        }
+    };
+
+    // 预分配 .part 至全尺寸（各段线程以独立句柄写各自区段，无需合并步骤）
+    {
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(&part_path)
+            .map_err(|error| format!("创建下载缓存文件失败：{}", error))?;
+        handle
+            .set_len(total)
+            .map_err(|error| format!("预分配下载缓存文件失败：{}", error))?;
+    }
+
+    let state = ParallelRunState::new(ranges.len());
+    for index in 0..ranges.len() {
+        state.progress[index].store(ranges[index].0 + done[index], Ordering::Relaxed);
+        if done[index] >= ranges[index].1 - ranges[index].0 {
+            state.finished[index].store(true, Ordering::Relaxed);
+        }
+    }
+    let initial_done = state.total_done(&ranges);
+    // 预分配后立即写初始段 meta（仅可续传时）：即使进程在首个 500ms 周期前被杀，
+    // 全尺寸 .part 也必有 meta 痕迹，单流续传路径可凭「meta 存在」识别并行残留而拒按长度转正
+    if allow_resume {
+        state.snapshot_meta(&meta_path, total, &ranges);
+    }
+
+    // move 闭包按值捕获，引用先绑定再传入（引用是 Copy，各段线程共享同一份状态）
+    let part_ref: &Path = &part_path;
+    let state_ref: &ParallelRunState = &state;
+    std::thread::scope(|scope| {
+        for index in 0..ranges.len() {
+            if state_ref.finished[index].load(Ordering::Relaxed) {
+                continue;
+            }
+            let seg_end = ranges[index].1;
+            scope.spawn(move || {
+                run_parallel_segment(
+                    registry, task, task_id, net_client, url, hf_token,
+                    part_ref, total, index, seg_end, state_ref,
+                );
+                state_ref.finished[index].store(true, Ordering::Relaxed);
+            });
+        }
+
+        // 协调循环：聚合各段进度发事件（200ms 节流）、定期落盘段元数据（500ms），直到全部段线程结束
+        let start_ms = now_ms();
+        let mut last_emit_ms = start_ms;
+        let mut last_heartbeat_ms = start_ms;
+        let mut last_speed_ms = start_ms;
+        let mut last_speed_bytes = initial_done;
+        let mut last_meta_ms = start_ms;
+        let mut last_emitted_done = u64::MAX;
+        let mut current_speed: u64 = 0;
+        loop {
+            if state.finished.iter().all(|slot| slot.load(Ordering::Relaxed)) {
+                break;
+            }
+            let now = now_ms();
+            let speed_dt = now.saturating_sub(last_speed_ms);
+            if speed_dt >= 500 {
+                let total_done = state.total_done(&ranges);
+                let instant = total_done.saturating_sub(last_speed_bytes) * 1000 / speed_dt;
+                current_speed = if current_speed == 0 { instant } else { (current_speed * 3 + instant * 7) / 10 };
+                last_speed_ms = now;
+                last_speed_bytes = total_done;
+            }
+            if now.saturating_sub(last_emit_ms) >= 200 {
+                let total_done = state.total_done(&ranges);
+                // 有变化即发（200ms 节流）；连接停滞时至少每 2 秒发一次心跳，避免前端误判为冻结
+                if total_done != last_emitted_done || now.saturating_sub(last_heartbeat_ms) >= 2000 {
+                    let percent = if total > 0 { ((total_done as f64 / total as f64) * 100.0) as u32 } else { 0 };
+                    emit_parallel_progress(app, task_id, repo_label, file_label, "download", percent, total_done, total, current_speed, format!("{}/{}", total_done, total));
+                    last_emitted_done = total_done;
+                    last_heartbeat_ms = now;
+                }
+                last_emit_ms = now;
+            }
+            // 仅可续传的下载才落盘段元数据：直链下载（allow_resume=false）异常退出后不留残留文件
+            if allow_resume && now.saturating_sub(last_meta_ms) >= 500 {
+                state.snapshot_meta(&meta_path, total, &ranges);
+                last_meta_ms = now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+
+    let total_done = state.total_done(&ranges);
+    // 收尾：先实时复核任务控制器状态（段线程可能与 state 标志回写发生竞态，P1-1），再按 state 标志兜底。
+    // 优先级：接管（不碰文件，数据归新循环）> 取消（删断点）> 暂停（落盘 meta 保留断点）> 致命错误
+    if !registry.is_current(task_id, task) || state.taken_over.load(Ordering::Relaxed) {
+        return Err("下载任务已被接管".into());
+    }
+    if task.cancel.load(Ordering::Relaxed) || state.cancelled.load(Ordering::Relaxed) {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&meta_path);
+        let _ = fs::remove_file(&marker_path);
+        let _ = fs::remove_file(&legacy_part);
+        emit_parallel_progress(app, task_id, repo_label, file_label, "cancelled", 0, 0, 0, 0, "下载已取消");
+        return Err("下载已取消".into());
+    }
+    if task.pause.load(Ordering::Relaxed) || state.paused.load(Ordering::Relaxed) {
+        if allow_resume {
+            state.snapshot_meta(&meta_path, total, &ranges);
+        }
+        emit_parallel_progress(app, task_id, repo_label, file_label, "paused", 0, total_done, total, 0, "已暂停，剩余部分保留在 .part 断点文件");
+        return Err("下载已暂停".into());
+    }
+    if let Some(fatal) = state.fatal.lock().ok().and_then(|guard| guard.clone()) {
+        if fatal == PARALLEL_RANGE_UNSUPPORTED || fatal == PARALLEL_REMOTE_CHANGED {
+            // 断点已不可信（不支持 Range / 远端文件变化）：清理预分配断点，回退单流从头干净下载
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&meta_path);
+            let _ = fs::remove_file(&marker_path);
+        }
+        return Err(fatal);
+    }
+    if total_done != total {
+        // 防御：无标志却字节不齐（理论不可达），保留断点供续传
+        return Err(format!("下载未完成（已接收 {} / {} 字节），请点击重试继续断点续传", total_done, total));
+    }
+
+    // 全部段确认完成：先写完成标记（覆盖「已完成未转正」的崩溃窗口），再校验并转正
+    write_completion_marker(&marker_path);
+    let _ = fs::remove_file(&meta_path);
+    let _ = fs::remove_file(&legacy_part);
+    if is_gguf {
+        if let Err(error) = crate::verify_gguf_file_complete(&part_path) {
+            return Err(format!("{}（暂未写入模型目录，请点击重试继续或重新下载）", error));
+        }
+    }
+    promote_part_to_dest(&part_path, dest)?;
+    let _ = fs::remove_file(&marker_path);
+    emit_parallel_progress(app, task_id, repo_label, file_label, "done", 100, total_done, total, 0, "下载完成");
+    Ok(total_done)
+}
+
+/// 发起带鉴权的下载请求并做状态检查（gated 错误协议 / 404 / 其他 HTTP 错误）。
+fn send_transfer_request(
+    net_client: &reqwest::blocking::Client,
+    url: &str,
+    hf_token: &str,
+) -> Result<reqwest::blocking::Response, String> {
+    let mut request = net_client.get(url).timeout(std::time::Duration::from_secs(3600));
+    if !hf_token.is_empty() && is_hf_url(url) {
+        request = request.bearer_auth(hf_token);
+    }
+    let response = request.send().map_err(|error| format!("下载失败：{}", error))?;
+    if !response.status().is_success() {
+        let code = response.status().as_u16();
+        if code == 401 || code == 403 {
+            if hf_token.trim().is_empty() {
+                return Err("HF_GATED_NEED_TOKEN::该模型需要授权（gated），请在设置中配置 Hugging Face Token".into());
+            }
+            return Err("HF_GATED_NO_PERMISSION::该模型无访问权限，请前往网页端同意模型许可协议后重试".into());
+        }
+        if code == 404 {
+            return Err("文件不存在或仓库未公开（HTTP 404）".into());
+        }
+        return Err(format!("下载失败：HTTP {}", code));
+    }
+    Ok(response)
+}
+
 /// HF / 直链下载共用的传输核心：带鉴权发起请求 → 状态检查（gated 错误协议）→
 /// 写入 `.part` 临时文件 +（可选）Range 断点续传 → 校验总字节与 GGUF 完整性后才转正为最终文件。
 /// 下载期间绝不生成半截最终 `.gguf` 文件，避免被分卷探测或启动逻辑误判为已就绪。
@@ -1752,31 +2505,32 @@ fn hf_transfer_loop(
     hf_token: &str,
     dest: &Path,
     allow_resume: bool,
+    threads: Option<usize>,
 ) -> Result<u64, String> {
     use std::io::{Read as _, Write as _};
     let part_path = staging_part_path(dest);
     let legacy_part = dest.with_extension("part");
+    let meta_path = parallel_meta_path(&part_path);
+    let marker_path = completion_marker_path(&part_path);
 
-    let mut request = net_client.get(url).timeout(std::time::Duration::from_secs(3600));
-    if !hf_token.is_empty() && is_hf_url(url) {
-        request = request.bearer_auth(hf_token);
-    }
-    let mut response = request.send().map_err(|error| format!("下载失败：{}", error))?;
-    if !response.status().is_success() {
-        let code = response.status().as_u16();
-        if code == 401 || code == 403 {
-            if hf_token.trim().is_empty() {
-                return Err("HF_GATED_NEED_TOKEN::该模型需要授权（gated），请在设置中配置 Hugging Face Token".into());
-            }
-            return Err("HF_GATED_NO_PERMISSION::该模型无访问权限，请前往网页端同意模型许可协议后重试".into());
-        }
-        if code == 404 {
-            return Err("文件不存在或仓库未公开（HTTP 404）".into());
-        }
-        return Err(format!("下载失败：HTTP {}", code));
-    }
+    let mut response = send_transfer_request(net_client, url, hf_token)?;
     let mut full_total: u64 = response.content_length().unwrap_or(0);
     let is_gguf = is_gguf_file_path(dest);
+
+    // 分段并行下载：文件足够大且总大小已知时，拆段多连接并行拉取写入同一 .part 的不同区段；
+    // 线程数设置为 1（单流）时不启用；服务端不支持 Range（返回 200）或远端文件已变化时，
+    // 并行路径已清理断点，此处回退下方单流路径从头下载
+    if full_total >= PARALLEL_MIN_BYTES && threads != Some(1) {
+        drop(response);
+        match parallel_transfer_loop(Some(app), registry, task, task_id, repo_label, file_label, net_client, url, hf_token, dest, allow_resume, full_total, threads) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if error == PARALLEL_RANGE_UNSUPPORTED || error == PARALLEL_REMOTE_CHANGED => {
+                response = send_transfer_request(net_client, url, hf_token)?;
+                full_total = response.content_length().unwrap_or(0);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 
     if allow_resume && dest.exists() {
         let existing_len = fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
@@ -1784,13 +2538,18 @@ fn hf_transfer_loop(
             if !is_gguf || crate::verify_gguf_file_complete(dest).is_ok() {
                 let _ = fs::remove_file(&part_path);
                 let _ = fs::remove_file(&legacy_part);
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_file(&marker_path);
                 emit_model_progress(app, task_id, repo_label, file_label, "done", 100, existing_len, full_total, 0, "文件已存在");
                 return Ok(existing_len);
             }
             // 与远端大小一致但 GGUF 结构已损坏：清理后重新下载
             let _ = fs::remove_file(dest);
         } else if full_total > 0 && existing_len > 0 && existing_len < full_total && !part_path.exists() {
-            // 兼容旧版中断遗留的半截最终文件：迁移回 .part 继续断点续传，不再保留伪装的完整 .gguf
+            // 兼容旧版中断遗留的半截最终文件：迁移回 .part 继续断点续传，不再保留伪装的完整 .gguf；
+            // 迁移来的是连续前缀数据，并行段 meta 若残留会描述错误的分散布局，一并清除
+            let _ = fs::remove_file(&meta_path);
+            let _ = fs::remove_file(&marker_path);
             let _ = fs::rename(dest, &part_path);
         }
     }
@@ -1799,22 +2558,33 @@ fn hf_transfer_loop(
         let _ = fs::rename(&legacy_part, &part_path);
     }
 
-    // 断点续传：仅从 .part 临时文件恢复；若已完整下载但上次尚未转正，直接校验转正
+    // 断点续传：仅从 .part 临时文件恢复；全尺寸 .part 可能是并行分段残留（预分配 + 零洞），
+    // 处置由 decide_single_stream_resume 统一判定，绝不单凭长度转正
     let mut downloaded: u64 = 0;
     if allow_resume && part_path.exists() {
         let part_len = fs::metadata(&part_path).map(|meta| meta.len()).unwrap_or(0);
-        if full_total > 0 && part_len == full_total {
-            if !is_gguf || crate::verify_gguf_file_complete(&part_path).is_ok() {
+        match decide_single_stream_resume(
+            part_len,
+            full_total,
+            meta_path.exists(),
+            marker_path.exists(),
+            || !is_gguf || crate::verify_gguf_file_complete(&part_path).is_ok(),
+        ) {
+            SingleStreamResumeAction::Promote => {
                 promote_part_to_dest(&part_path, dest)?;
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_file(&marker_path);
                 let _ = fs::remove_file(&legacy_part);
                 emit_model_progress(app, task_id, repo_label, file_label, "done", 100, part_len, full_total, 0, "下载完成");
                 return Ok(part_len);
             }
-            let _ = fs::remove_file(&part_path);
-        } else if full_total > 0 && part_len > full_total {
-            let _ = fs::remove_file(&part_path);
-        } else {
-            downloaded = part_len;
+            SingleStreamResumeAction::Redownload => {
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&meta_path);
+                let _ = fs::remove_file(&marker_path);
+                let _ = fs::remove_file(&legacy_part);
+            }
+            SingleStreamResumeAction::ResumeAt(offset) => downloaded = offset,
         }
     }
 
@@ -1950,6 +2720,7 @@ pub(crate) async fn hf_download(app: AppHandle, state: State<'_, DownloadRegistr
     let config = read_config(&app)?;
     let network = config.network.clone().unwrap_or_default();
     let hf_token = config.hf_token.clone().unwrap_or_default();
+    let threads = normalize_download_threads(config.download_threads);
     let root = models_root(&app, &config)?;
     let registry = state.inner().clone();
     let task = registry.register(&task_id);
@@ -1967,7 +2738,7 @@ pub(crate) async fn hf_download(app: AppHandle, state: State<'_, DownloadRegistr
         emit_model_progress(&app, &closure_task_id, &repo, &file, "download", 0, 0, 0, 0, "开始下载");
         // 多通道兜底：配置代理 → 直连 → 本机代理端口 → hf-mirror 镜像（浏览器常走 TUN / 软路由透明代理）
         let (net_client, effective_url) = download_hf_with_fallback(&client, &url)?;
-        let size_bytes = hf_transfer_loop(&app, &loop_registry, &task, &closure_task_id, &repo, &file, &net_client, &effective_url, &hf_token, &dest, true)?;
+        let size_bytes = hf_transfer_loop(&app, &loop_registry, &task, &closure_task_id, &repo, &file, &net_client, &effective_url, &hf_token, &dest, true, threads)?;
         Ok(HfDownloadResult {
             path: dest.to_string_lossy().to_string(),
             size_bytes,
@@ -1989,6 +2760,7 @@ pub(crate) async fn hf_download(app: AppHandle, state: State<'_, DownloadRegistr
 pub(crate) async fn ms_download(app: AppHandle, state: State<'_, DownloadRegistry>, repo: String, file: String, task_id: String) -> Result<HfDownloadResult, DownloadCommandError> {
     let config = read_config(&app)?;
     let network = config.network.clone().unwrap_or_default();
+    let threads = normalize_download_threads(config.download_threads);
     let root = models_root(&app, &config)?;
     let registry = state.inner().clone();
     let task = registry.register(&task_id);
@@ -2006,7 +2778,7 @@ pub(crate) async fn ms_download(app: AppHandle, state: State<'_, DownloadRegistr
         emit_model_progress(&app, &closure_task_id, &repo, &file, "download", 0, 0, 0, 0, "开始下载");
         // 多通道兜底：直连 → 配置网络 → 本地代理
         let (net_client, effective_url) = download_ms_with_fallback(&client, &url)?;
-        let size_bytes = hf_transfer_loop(&app, &loop_registry, &task, &closure_task_id, &repo, &file, &net_client, &effective_url, "", &dest, true)?;
+        let size_bytes = hf_transfer_loop(&app, &loop_registry, &task, &closure_task_id, &repo, &file, &net_client, &effective_url, "", &dest, true, threads)?;
         Ok(HfDownloadResult {
             path: dest.to_string_lossy().to_string(),
             size_bytes,
@@ -2029,6 +2801,7 @@ pub(crate) async fn hf_download_url(app: AppHandle, state: State<'_, DownloadReg
     let config = read_config(&app)?;
     let network = config.network.clone().unwrap_or_default();
     let hf_token = config.hf_token.clone().unwrap_or_default();
+    let threads = normalize_download_threads(config.download_threads);
     let root = models_root(&app, &config)?;
     let registry = state.inner().clone();
     let task = registry.register(&task_id);
@@ -2049,7 +2822,7 @@ pub(crate) async fn hf_download_url(app: AppHandle, state: State<'_, DownloadReg
         emit_model_progress(&app, &closure_task_id, repo_id, &file_name, "download", 0, 0, 0, 0, "开始下载");
         // 多通道兜底：配置代理 → 直连 → 本机代理端口 → hf-mirror 镜像
         let (net_client, effective_url) = download_hf_with_fallback(&client, &url)?;
-        let size_bytes = hf_transfer_loop(&app, &loop_registry, &task, &closure_task_id, repo_id, &file_name, &net_client, &effective_url, &hf_token, &dest, false)?;
+        let size_bytes = hf_transfer_loop(&app, &loop_registry, &task, &closure_task_id, repo_id, &file_name, &net_client, &effective_url, &hf_token, &dest, false, threads)?;
         Ok(HfDownloadResult {
             path: dest.to_string_lossy().to_string(),
             size_bytes,
@@ -2130,4 +2903,591 @@ fn models_root(app: &AppHandle, config: &AppConfig) -> Result<PathBuf, String> {
     let path = directory.join("models");
     fs::create_dir_all(&path).map_err(|error| format!("创建模型目录失败：{}", error))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod parallel_download_tests {
+    use super::{
+        completion_marker_path, decide_single_stream_resume, normalize_download_threads,
+        parallel_meta_path, parallel_segment_count, parallel_transfer_loop, read_parallel_meta,
+        resolve_download_layout, run_parallel_segment, split_byte_ranges, staging_part_path,
+        write_completion_marker, write_parallel_meta, DownloadRegistry, ParallelDownloadMeta,
+        ParallelRunState, PARALLEL_META_VERSION, PARALLEL_RANGE_UNSUPPORTED, PARALLEL_SEGMENT_BYTES,
+    };
+    use std::fs;
+    use std::sync::atomic::Ordering;
+
+    #[derive(Clone, Copy)]
+    enum TestServerMode {
+        /// 正常 Range 支持：206 + 正确 Content-Range + 对应字节切片
+        Range,
+        /// 无视 Range：一律 200 全量返回
+        NoRange,
+        /// 206 + 正确 Content-Range 但空 body（模拟响应流提前结束）
+        EmptyRange,
+        /// 206 但 Content-Range 区间恒为 0..total-1（模拟代理 / CDN 返回错误区间）
+        WrongInterval,
+    }
+
+    /// 最小本地 HTTP 服务器，按模式模拟各种 Range 行为。逐连接起线程以支持并发。
+    fn spawn_test_server(data: Vec<u8>, mode: TestServerMode) -> std::net::SocketAddr {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let data = data.clone();
+                std::thread::spawn(move || {
+                    let mut header_buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !header_buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) != 1 {
+                            return;
+                        }
+                        header_buf.push(byte[0]);
+                    }
+                    let headers = String::from_utf8_lossy(&header_buf).to_lowercase();
+                    let range_value = headers
+                        .lines()
+                        .find(|line| line.starts_with("range:"))
+                        .and_then(|line| line.split_once(':').map(|(_, value)| value.trim().to_string()));
+                    let total = data.len();
+                    let ranged = !matches!(mode, TestServerMode::NoRange) && range_value.is_some();
+                    let (start, end) = match range_value.as_deref().filter(|_| ranged).and_then(|value| value.strip_prefix("bytes=")) {
+                        Some(spec) => {
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+                            let end: usize = parts.next().and_then(|value| value.parse().ok()).unwrap_or(total.saturating_sub(1));
+                            (start.min(total.saturating_sub(1)), end.min(total.saturating_sub(1)))
+                        }
+                        None => (0, total.saturating_sub(1)),
+                    };
+                    let body = if matches!(mode, TestServerMode::EmptyRange) { Vec::new() } else { data[start..=end].to_vec() };
+                    let mut head = format!("HTTP/1.1 {}\r\n", if ranged { "206 Partial Content" } else { "200 OK" });
+                    if ranged {
+                        let (cr_start, cr_end) = if matches!(mode, TestServerMode::WrongInterval) {
+                            (0, total.saturating_sub(1))
+                        } else {
+                            (start, end)
+                        };
+                        head.push_str(&format!("Content-Range: bytes {}-{}/{}\r\n", cr_start, cr_end, total));
+                    }
+                    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        addr
+    }
+
+    /// 独立临时目录（按测试名隔离），避免相互干扰
+    fn test_dirs(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cookllm-dl-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn segment_workers_write_disjoint_ranges_and_resume_correctly() {
+        let total = 3 * 1024 * 1024usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 251) as u8).collect();
+        let addr = spawn_test_server(data.clone(), TestServerMode::Range);
+
+        let dir = test_dirs("parallel-io");
+        let part = dir.join("model.gguf.part");
+        {
+            let handle = fs::File::create(&part).unwrap();
+            handle.set_len(total as u64).unwrap();
+        }
+
+        let registry = DownloadRegistry::default();
+        let task = registry.register("io-test");
+        let count = 4;
+        let ranges = split_byte_ranges(total as u64, count);
+        let state = ParallelRunState::new(count);
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+        // move 闭包按值捕获，引用先绑定再传入（引用是 Copy，各段线程共享同一份状态）
+        let registry_ref = &registry;
+        let task_ref = &task;
+        let client_ref = &client;
+        let url_ref: &str = &url;
+        let part_ref = part.as_path();
+        let state_ref = &state;
+
+        // 第一轮：4 段全量并发下载，落盘字节必须与源数据完全一致
+        std::thread::scope(|scope| {
+            for index in 0..count {
+                let seg_end = ranges[index].1;
+                scope.spawn(move || {
+                    run_parallel_segment(registry_ref, task_ref, "io-test", client_ref, url_ref, "", part_ref, total as u64, index, seg_end, state_ref);
+                });
+            }
+        });
+        assert!(state.fatal.lock().unwrap().is_none(), "不应有致命错误：{:?}", state.fatal.lock().unwrap());
+        assert!(!state.cancelled.load(Ordering::Relaxed) && !state.paused.load(Ordering::Relaxed));
+        assert_eq!(state.total_done(&ranges), total as u64);
+        assert_eq!(fs::read(&part).unwrap(), data);
+
+        // 第二轮：模拟「首段完成、第二段完成一半时暂停」，并污染半程之后的数据，
+        // 仅重跑未完成段 → 续传必须用正确数据覆盖污染区，最终文件仍与源一致
+        for index in 0..count {
+            let (start, end) = ranges[index];
+            let done = if index == 0 { end - start } else if index == 1 { (end - start) / 2 } else { 0 };
+            state.progress[index].store(start + done, Ordering::Relaxed);
+        }
+        {
+            use std::io::{Seek as _, Write as _};
+            let mut handle = fs::OpenOptions::new().write(true).open(&part).unwrap();
+            handle.seek(std::io::SeekFrom::Start(ranges[1].0 + (ranges[1].1 - ranges[1].0) / 2)).unwrap();
+            handle.write_all(&vec![0xAAu8; 1024]).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for index in 0..count {
+                if state.progress[index].load(Ordering::Relaxed) >= ranges[index].1 {
+                    continue;
+                }
+                let seg_end = ranges[index].1;
+                scope.spawn(move || {
+                    run_parallel_segment(registry_ref, task_ref, "io-test", client_ref, url_ref, "", part_ref, total as u64, index, seg_end, state_ref);
+                });
+            }
+        });
+        assert!(state.fatal.lock().unwrap().is_none());
+        assert_eq!(state.total_done(&ranges), total as u64);
+        assert_eq!(fs::read(&part).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_ignored_server_sets_unsupported_sentinel() {
+        let total = 4096usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 7) as u8).collect();
+        // NoRange：服务端无视 Range 返回 200 → 段线程必须置回退哨兵
+        let addr = spawn_test_server(data, TestServerMode::NoRange);
+
+        let dir = test_dirs("parallel-norange");
+        let part = dir.join("model.bin.part");
+        {
+            let handle = fs::File::create(&part).unwrap();
+            handle.set_len(total as u64).unwrap();
+        }
+
+        let registry = DownloadRegistry::default();
+        let task = registry.register("norange-test");
+        let state = ParallelRunState::new(1);
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+        run_parallel_segment(&registry, &task, "norange-test", &client, &url, "", &part, total as u64, 0, total as u64, &state);
+
+        assert_eq!(state.fatal.lock().unwrap().as_deref(), Some(PARALLEL_RANGE_UNSUPPORTED));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_total_into_contiguous_covering_ranges() {
+        // 均分
+        assert_eq!(split_byte_ranges(1000, 4), vec![(0, 250), (250, 500), (500, 750), (750, 1000)]);
+        // 不整除：余数分配给前几段
+        assert_eq!(split_byte_ranges(10, 3), vec![(0, 4), (4, 7), (7, 10)]);
+        // 零总量 / 零段数返回空
+        assert!(split_byte_ranges(0, 4).is_empty());
+        assert!(split_byte_ranges(100, 0).is_empty());
+        // 大文件：段数正确、区间连续且完整覆盖
+        let total = 5 * 1024 * 1024 * 1024;
+        let ranges = split_byte_ranges(total, parallel_segment_count(total, None));
+        assert_eq!(ranges.len(), 8);
+        assert_eq!(ranges.first().unwrap().0, 0);
+        assert_eq!(ranges.last().unwrap().1, total);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+    }
+
+    #[test]
+    fn segment_count_follows_size_clamp_and_setting() {
+        // 自动模式：按文件大小
+        assert_eq!(parallel_segment_count(64 * 1024 * 1024, None), 2);
+        assert_eq!(parallel_segment_count(512 * 1024 * 1024, None), 2);
+        assert_eq!(parallel_segment_count(1024 * 1024 * 1024, None), 4);
+        assert_eq!(parallel_segment_count(2 * 1024 * 1024 * 1024, None), 8);
+        assert_eq!(parallel_segment_count(10 * 1024 * 1024 * 1024, None), 8);
+        // 设置模式：固定段数（夹到 [2, 8]）
+        assert_eq!(parallel_segment_count(64 * 1024 * 1024, Some(4)), 4);
+        assert_eq!(parallel_segment_count(10 * 1024 * 1024 * 1024, Some(2)), 2);
+        assert_eq!(parallel_segment_count(1024 * 1024 * 1024, Some(16)), 8);
+        assert_eq!(parallel_segment_count(1024 * 1024 * 1024, Some(3)), 3);
+        // 设置归一化：None/0 → 自动；1 保留（单流语义在分派处处理）；n 夹到 [1, 8]
+        assert_eq!(normalize_download_threads(None), None);
+        assert_eq!(normalize_download_threads(Some(0)), None);
+        assert_eq!(normalize_download_threads(Some(1)), Some(1));
+        assert_eq!(normalize_download_threads(Some(4)), Some(4));
+        assert_eq!(normalize_download_threads(Some(32)), Some(8));
+        let total = 1024 * 1024 * 1024;
+        assert_eq!(split_byte_ranges(total, parallel_segment_count(total, None)).len(), 4);
+        assert!(PARALLEL_SEGMENT_BYTES >= 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn layout_resolution_meta_trust_prefix_and_anomalies() {
+        let total = 1024u64; // 自动 / 无设置：2 段 (0,512)、(512,1024)
+        // meta 有效且与 part 长度一致 → 按 meta 记录的段数重建布局（即使当前设置为 4 段，进行中任务不受影响）
+        let meta = ParallelDownloadMeta { version: PARALLEL_META_VERSION, total, segments: vec![500, 9999] };
+        let (ranges, done, trusted) = resolve_download_layout(total, total, Some(&meta), Some(4)).unwrap();
+        assert!(trusted);
+        assert_eq!(ranges, vec![(0, 512), (512, 1024)]);
+        assert_eq!(done, vec![500, 512]); // 越界值夹到段长
+        // P0-2：meta 声称的进度超出 part 实际长度（被外部截断）→ 不可信，降级设置布局 + 前缀映射
+        let (_, done, trusted) = resolve_download_layout(total, 600, Some(&meta), None).unwrap();
+        assert!(!trusted);
+        assert_eq!(done, vec![512, 88]);
+        // meta 与当前任务不匹配（远端文件变化 / 版本不符）→ 不可信
+        let stale = ParallelDownloadMeta { version: PARALLEL_META_VERSION, total: total + 1, segments: vec![0, 0] };
+        let (_, done, trusted) = resolve_download_layout(total, 600, Some(&stale), None).unwrap();
+        assert!(!trusted);
+        assert_eq!(done, vec![512, 88]);
+        let wrong_version = ParallelDownloadMeta { version: PARALLEL_META_VERSION + 1, total, segments: vec![0, 0] };
+        assert!(!resolve_download_layout(total, 600, Some(&wrong_version), None).unwrap().2);
+        // part 缺失（长度 0）但 meta 声称进度 → 数据已丢失，不可信全零
+        let (_, done, trusted) = resolve_download_layout(total, 0, Some(&meta), None).unwrap();
+        assert!(!trusted);
+        assert_eq!(done, vec![0, 0]);
+        // 无 meta 且无断点 → 全零（按当前设置布局）
+        assert_eq!(resolve_download_layout(total, 0, None, None).unwrap().1, vec![0, 0]);
+        // 旧版单流断点（连续前缀 600 字节）：首段满、次段 88 字节；前缀恰落段边界
+        assert_eq!(resolve_download_layout(total, 600, None, None).unwrap().1, vec![512, 88]);
+        assert_eq!(resolve_download_layout(total, 512, None, None).unwrap().1, vec![512, 0]);
+        // 无 meta 且 part 长度 ≥ total → None（调用方按完成标记校验 / 清理，P0-1）
+        assert!(resolve_download_layout(total, total, None, None).is_none());
+        assert!(resolve_download_layout(total, total + 1, None, None).is_none());
+        // 线程数设置影响无 meta 时的段数
+        let (ranges, _, _) = resolve_download_layout(4096, 0, None, Some(4)).unwrap();
+        assert_eq!(ranges.len(), 4);
+    }
+
+    #[test]
+    fn meta_roundtrip_through_atomic_write() {
+        let dir = std::env::temp_dir().join(format!("cookllm-dl-parallel-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("model.gguf.part");
+        let meta_path = parallel_meta_path(&part);
+        assert_eq!(meta_path, dir.join("model.gguf.part.json"));
+
+        let meta = ParallelDownloadMeta { version: PARALLEL_META_VERSION, total: 4096, segments: vec![100, 200, 300, 400] };
+        write_parallel_meta(&meta_path, &meta);
+        assert_eq!(read_parallel_meta(&meta_path), Some(meta.clone()));
+        // 原子写：tmp 文件应已被 rename，不残留
+        assert!(!dir.join("model.gguf.part.json.tmp").exists());
+
+        // 覆盖写仍为原子替换
+        let next = ParallelDownloadMeta { version: PARALLEL_META_VERSION, total: 4096, segments: vec![0, 0, 0, 0] };
+        write_parallel_meta(&meta_path, &next);
+        assert_eq!(read_parallel_meta(&meta_path), Some(next));
+
+        // 损坏 JSON / 字段缺失按无效处理
+        fs::write(&meta_path, "{ not json").unwrap();
+        assert_eq!(read_parallel_meta(&meta_path), None);
+        fs::write(&meta_path, r#"{"version":1,"total":0,"segments":[]}"#).unwrap();
+        assert_eq!(read_parallel_meta(&meta_path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ==================== parallel_transfer_loop 级集成测试（app=None 跳过事件发射） ====================
+
+    #[test]
+    fn parallel_loop_fresh_download_promotes_and_cleans_staging() {
+        let total = 3 * 1024 * 1024usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 251) as u8).collect();
+        let addr = spawn_test_server(data.clone(), TestServerMode::Range);
+        let dir = test_dirs("loop-fresh");
+        let dest = dir.join("model.bin");
+        let registry = DownloadRegistry::default();
+        let task = registry.register("loop-fresh");
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        let result = parallel_transfer_loop(None, &registry, &task, "loop-fresh", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        // 转正后不留任何暂存残留
+        let part = staging_part_path(&dest);
+        assert!(!part.exists(), "断点文件应已转正");
+        assert!(!parallel_meta_path(&part).exists(), "meta 不应残留");
+        assert!(!completion_marker_path(&part).exists(), "完成标记不应残留");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_loop_zero_filled_part_without_marker_is_redownloaded() {
+        // P0-1 回归：预分配全零 .part（崩溃残留）且无完成标记 → 绝不允许转正，必须重下
+        let total = 1024 * 1024usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 199) as u8).collect();
+        let addr = spawn_test_server(data.clone(), TestServerMode::Range);
+        let dir = test_dirs("loop-zero");
+        let dest = dir.join("model.bin");
+        {
+            let handle = fs::File::create(staging_part_path(&dest)).unwrap();
+            handle.set_len(total as u64).unwrap(); // 全零预分配
+        }
+        let registry = DownloadRegistry::default();
+        let task = registry.register("loop-zero");
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        let result = parallel_transfer_loop(None, &registry, &task, "loop-zero", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_loop_marker_without_meta_promotes_complete_part() {
+        // P0-1 反向：完成标记存在 + part 数据完整（meta 缺失）→ 直接转正，不发起任何网络请求
+        let total = 1024 * 1024usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 199) as u8).collect();
+        let dir = test_dirs("loop-marker");
+        let dest = dir.join("model.bin");
+        let part = staging_part_path(&dest);
+        fs::write(&part, &data).unwrap();
+        write_completion_marker(&completion_marker_path(&part));
+        let registry = DownloadRegistry::default();
+        let task = registry.register("loop-marker");
+        let client = reqwest::blocking::Client::new();
+        // 不可达地址：若走到下载分支必然失败，以此证明命中了标记转正分支
+        let url = "http://127.0.0.1:1/unreachable.bin".to_string();
+
+        let result = parallel_transfer_loop(None, &registry, &task, "loop-marker", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert!(!part.exists() && !completion_marker_path(&part).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_loop_truncated_part_with_meta_falls_back_to_prefix_resume() {
+        // P0-2 回归：part 被外部截断 + meta 声称进度超出截断点 → 丢弃 meta 按前缀映射续传，最终字节一致
+        let total = 1024 * 1024usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 199) as u8).collect();
+        let addr = spawn_test_server(data.clone(), TestServerMode::Range);
+        let dir = test_dirs("loop-trunc");
+        let dest = dir.join("model.bin");
+        let part = staging_part_path(&dest);
+        fs::write(&part, &data[..600]).unwrap(); // 仅前 600 字节是真实数据
+        write_parallel_meta(
+            &parallel_meta_path(&part),
+            &ParallelDownloadMeta {
+                version: PARALLEL_META_VERSION,
+                total: total as u64,
+                // 2 段各 524288 字节：次段声称 300000 → 最大绝对偏移 824288 > 600，meta 不可信
+                segments: vec![400_000, 300_000],
+            },
+        );
+        let registry = DownloadRegistry::default();
+        let task = registry.register("loop-trunc");
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        let result = parallel_transfer_loop(None, &registry, &task, "loop-trunc", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_loop_pause_keeps_staging_and_writes_meta() {
+        let total = 1024 * 1024usize;
+        let addr = spawn_test_server((0..total).map(|index| (index % 199) as u8).collect(), TestServerMode::Range);
+        let dir = test_dirs("loop-pause");
+        let dest = dir.join("model.bin");
+        let registry = DownloadRegistry::default();
+        let task = registry.register("loop-pause");
+        task.pause.store(true, Ordering::Relaxed); // 暂停请求先于下载到达
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        let result = parallel_transfer_loop(None, &registry, &task, "loop-pause", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert_eq!(result.unwrap_err(), "下载已暂停");
+        assert!(!dest.exists());
+        assert!(staging_part_path(&dest).exists(), "暂停应保留断点文件");
+        assert!(parallel_meta_path(&staging_part_path(&dest)).exists(), "暂停应落盘段 meta");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_loop_cancel_removes_staging_files() {
+        let total = 1024 * 1024usize;
+        let addr = spawn_test_server((0..total).map(|index| (index % 199) as u8).collect(), TestServerMode::Range);
+        let dir = test_dirs("loop-cancel");
+        let dest = dir.join("model.bin");
+        let registry = DownloadRegistry::default();
+        let task = registry.register("loop-cancel");
+        task.cancel.store(true, Ordering::Relaxed);
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        let result = parallel_transfer_loop(None, &registry, &task, "loop-cancel", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert_eq!(result.unwrap_err(), "下载已取消");
+        assert!(!dest.exists());
+        assert!(!staging_part_path(&dest).exists(), "取消应删除断点");
+        assert!(!parallel_meta_path(&staging_part_path(&dest)).exists(), "取消应删除 meta");
+        assert!(!completion_marker_path(&staging_part_path(&dest)).exists(), "取消应删除完成标记");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_loop_takeover_leaves_files_untouched() {
+        let total = 1024 * 1024usize;
+        let addr = spawn_test_server((0..total).map(|index| (index % 199) as u8).collect(), TestServerMode::Range);
+        let dir = test_dirs("loop-takeover");
+        let dest = dir.join("model.bin");
+        let registry = DownloadRegistry::default();
+        let task = registry.register("loop-takeover");
+        // 模拟被新一轮下载接管：旧控制器已从注册表摘除
+        registry.unregister("loop-takeover");
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        let result = parallel_transfer_loop(None, &registry, &task, "loop-takeover", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert_eq!(result.unwrap_err(), "下载任务已被接管");
+        assert!(!dest.exists());
+        assert!(staging_part_path(&dest).exists(), "接管后断点归新循环所有，旧循环不得删除");
+        // 初始 meta 必须在预分配后立即落盘：接管路径不写 meta，此处存在即证明初始写生效，
+        // 保证「进程在首个 500ms 周期前被杀」时单流续传也能凭 meta 识别并行残留
+        assert!(parallel_meta_path(&staging_part_path(&dest)).exists(), "预分配后应立即写入初始段 meta");
+        assert!(!completion_marker_path(&staging_part_path(&dest)).exists(), "接管断点无完成标记");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_stream_resume_decision_matrix() {
+        use super::{decide_single_stream_resume as decide, SingleStreamResumeAction::*};
+        let total = 1024u64;
+        // 并行残留（全尺寸 + 有 meta 无标记）：绝不转正、直接重下，且不触发 GGUF 整文件校验省 IO
+        let mut gguf_checked = false;
+        assert!(matches!(decide(total, total, true, false, || { gguf_checked = true; true }), Redownload));
+        assert!(!gguf_checked, "并行残留应直接重下，不应触发 GGUF 结构校验");
+        // 有完成标记（并行已完成未转正）：校验通过转正，校验失败重下
+        assert!(matches!(decide(total, total, false, true, || true), Promote));
+        assert!(matches!(decide(total, total, true, true, || true), Promote));
+        assert!(matches!(decide(total, total, false, true, || false), Redownload));
+        // 无 meta 无标记的旧版 / 单流全尺寸断点：维持旧语义，校验通过转正、失败重下
+        assert!(matches!(decide(total, total, false, false, || true), Promote));
+        assert!(matches!(decide(total, total, false, false, || false), Redownload));
+        // 部分断点从偏移续传；超过 total 重下；total 未知按断点长度续传
+        assert!(matches!(decide(400, total, false, false, || true), ResumeAt(400)));
+        assert!(matches!(decide(total + 1, total, false, false, || true), Redownload));
+        assert!(matches!(decide(400, 0, false, false, || true), ResumeAt(400)));
+    }
+
+    #[test]
+    fn parallel_pause_residue_rejected_by_single_stream_resume() {
+        // 验收回归场景：并行下载暂停（预分配全尺寸 .part + 段 meta、无完成标记）→
+        // 设置切「单线程」后续传 → 单流续传处置必须为「删除重下」，不得把零洞残留转正为完整模型
+        let total = 1024 * 1024usize;
+        let addr = spawn_test_server((0..total).map(|index| (index % 199) as u8).collect(), TestServerMode::Range);
+        let dir = test_dirs("pause-then-single-stream");
+        let dest = dir.join("model.bin");
+        let registry = DownloadRegistry::default();
+        let task = registry.register("pause-then-single");
+        task.pause.store(true, Ordering::Relaxed); // 暂停请求先于下载到达
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        let result = parallel_transfer_loop(None, &registry, &task, "pause-then-single", "repo", "model.bin", &client, &url, "", &dest, true, total as u64, None);
+        assert_eq!(result.unwrap_err(), "下载已暂停");
+
+        let part = staging_part_path(&dest);
+        let meta_path = parallel_meta_path(&part);
+        let marker_path = completion_marker_path(&part);
+        assert_eq!(fs::metadata(&part).unwrap().len(), total as u64, "预分配使 .part 恒为全尺寸");
+        assert!(meta_path.exists(), "暂停断点应有段 meta");
+        assert!(!marker_path.exists(), "暂停断点不应有完成标记");
+
+        // 单线程续传：有 meta 无标记 → 残留重下，不得转正
+        let action = decide_single_stream_resume(
+            fs::metadata(&part).unwrap().len(),
+            total as u64,
+            meta_path.exists(),
+            marker_path.exists(),
+            || true,
+        );
+        assert!(matches!(action, super::SingleStreamResumeAction::Redownload), "并行零洞断点不得按长度转正");
+
+        // 模拟「并行已完成但未转正」的真实残留（补上完成标记）：单线程续传允许转正
+        write_completion_marker(&marker_path);
+        let action = decide_single_stream_resume(
+            fs::metadata(&part).unwrap().len(),
+            total as u64,
+            meta_path.exists(),
+            marker_path.exists(),
+            || true,
+        );
+        assert!(matches!(action, super::SingleStreamResumeAction::Promote));
+
+        // 模拟旧版单流全尺寸断点（无 meta 无标记）：兼容转正
+        let _ = fs::remove_file(&meta_path);
+        let _ = fs::remove_file(&marker_path);
+        let action = decide_single_stream_resume(
+            fs::metadata(&part).unwrap().len(),
+            total as u64,
+            meta_path.exists(),
+            marker_path.exists(),
+            || true,
+        );
+        assert!(matches!(action, super::SingleStreamResumeAction::Promote));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ==================== 段线程级异常响应测试 ====================
+
+    #[test]
+    fn empty_range_response_retries_then_fails() {
+        // P0-3：响应流提前结束（206 空 body）→ 不得静默判为「段完成」；连续重试耗尽后报致命错误
+        let total = 4096usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 7) as u8).collect();
+        let addr = spawn_test_server(data, TestServerMode::EmptyRange);
+        let dir = test_dirs("worker-eof");
+        let part = dir.join("model.bin.part");
+        fs::write(&part, vec![0u8; total]).unwrap();
+        let registry = DownloadRegistry::default();
+        let task = registry.register("worker-eof");
+        let state = ParallelRunState::new(1);
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+
+        run_parallel_segment(&registry, &task, "worker-eof", &client, &url, "", &part, total as u64, 0, total as u64, &state);
+        let fatal = state.fatal.lock().unwrap().clone();
+        assert!(fatal.is_some(), "短读不得被静默判为完成");
+        assert!(fatal.unwrap().contains("响应提前结束"));
+        assert!(state.progress[0].load(Ordering::Relaxed) < total as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_content_range_interval_sets_unsupported_sentinel() {
+        // P0-3：206 区间与请求不符 → 立即置回退哨兵，不写盘
+        let total = 4096usize;
+        let data: Vec<u8> = (0..total).map(|index| (index % 7) as u8).collect();
+        let addr = spawn_test_server(data, TestServerMode::WrongInterval);
+        let dir = test_dirs("worker-wrongcr");
+        let part = dir.join("model.bin.part");
+        fs::write(&part, vec![0u8; total]).unwrap();
+        let registry = DownloadRegistry::default();
+        let task = registry.register("worker-wrongcr");
+        // 2 段：段 0 请求 bytes=0-2047，服务端却声称 0-4095 → 区间不符
+        let state = ParallelRunState::new(2);
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{}/repo/model.bin", addr);
+        let ranges = split_byte_ranges(total as u64, 2);
+
+        run_parallel_segment(&registry, &task, "worker-wrongcr", &client, &url, "", &part, total as u64, 0, ranges[0].1, &state);
+        assert_eq!(state.fatal.lock().unwrap().as_deref(), Some(PARALLEL_RANGE_UNSUPPORTED));
+        assert_eq!(fs::read(&part).unwrap(), vec![0u8; total], "区间不符时不得写入任何数据");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
