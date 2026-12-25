@@ -460,6 +460,15 @@ struct GgufMeta {
     /// Basalt 专属：PLE / Engram n-gram 嵌入表实际字节数（用于动态判断是否推荐 --ple-io ram；无表或非 .basalt 为 0）
     #[serde(default)]
     ple_table_bytes: u64,
+    /// 滑动窗口注意力层数（如 Muse Glimmer 39 层窗口 + 13 层全局；普通模型为 0）
+    #[serde(default)]
+    sliding_layer_count: u32,
+    /// 滑动窗口大小（tokens，如 Muse Glimmer 2048；普通模型为 0）
+    #[serde(default)]
+    sliding_window: u32,
+    /// Basalt Muse 专属：DFlash 2 草稿器权重字节数（已计入 weights_bytes，关闭草稿器时可从显存预算中扣除）
+    #[serde(default)]
+    drafter_bytes: u64,
 }
 
 fn gguf_string(bytes: &[u8]) -> String {
@@ -671,6 +680,9 @@ fn read_gguf_meta(path: &str) -> GgufMeta {
         context_length: 0,
         weights_bytes: 0,
         ple_table_bytes: 0,
+        sliding_layer_count: 0,
+        sliding_window: 0,
+        drafter_bytes: 0,
     };
     // 词表 / merges 数组有几十万个小字符串，必须走缓冲读取并整段跳过，否则逐条读会卡几十秒
     let mut file = match fs::File::open(path) {
@@ -889,6 +901,9 @@ fn read_gguf_meta(path: &str) -> GgufMeta {
         context_length,
         weights_bytes,
         ple_table_bytes: 0,
+        sliding_layer_count: 0,
+        sliding_window: 0,
+        drafter_bytes: 0,
     }
 }
 
@@ -1231,6 +1246,9 @@ fn read_ninfer_meta(path: &str) -> GgufMeta {
         context_length: 0,
         weights_bytes: 0,
         ple_table_bytes: 0,
+        sliding_layer_count: 0,
+        sliding_window: 0,
+        drafter_bytes: 0,
     };
     let Some(value) = read_ninfer_header_json(path) else {
         return empty;
@@ -1305,6 +1323,9 @@ fn read_ninfer_meta(path: &str) -> GgufMeta {
         context_length,
         weights_bytes,
         ple_table_bytes: 0,
+        sliding_layer_count: 0,
+        sliding_window: 0,
+        drafter_bytes: 0,
     }
 }
 
@@ -1446,6 +1467,9 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
         context_length: 0,
         weights_bytes: 0,
         ple_table_bytes: 0,
+        sliding_layer_count: 0,
+        sliding_window: 0,
+        drafter_bytes: 0,
     };
     let Some((value, section_sizes)) = read_basalt_header_json(path) else {
         return empty;
@@ -1467,6 +1491,7 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
         "ernie55" => "ERNIE5.5".to_string(),
         "gemma4" => "Gemma4".to_string(),
         "glm5next" | "glm5-next" => "GLM5Next".to_string(),
+        "museglimmer" => "Muse Glimmer".to_string(),
         other => other.to_string(),
     };
 
@@ -1512,20 +1537,36 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
     };
     let head_dim = kv_u32("attention.key_length");
     let context_length = kv_u32("context_length");
-
-    let attention_layer_count = kv
-        .and_then(|k| k.get(&format!("{raw_arch}.attention.recurrent_layers")))
-        .and_then(|v| v.as_array())
+    // Muse Glimmer：39 层 2048 滑动窗口 + 13 层全局注意力（sliding_window_pattern 为 true 的层使用固定窗口 ring，
+    // 仅 false 的全局层 KV 随上下文线性增长）。显式拆分出来，供 Muse 专用估算使用。
+    let sliding_pattern = kv
+        .and_then(|k| k.get(&format!("{raw_arch}.attention.sliding_window_pattern")))
+        .and_then(|v| v.as_array());
+    let sliding_layer_count = sliding_pattern
+        .map(|arr| arr.iter().filter(|item| item.as_bool() == Some(true)).count() as u32)
+        .unwrap_or(0);
+    let full_from_sliding_pattern = sliding_pattern
         .map(|arr| arr.iter().filter(|item| item.as_bool() == Some(false)).count() as u32)
-        .filter(|&c| c > 0)
-        .unwrap_or_else(|| {
-            let interval = kv_u32("full_attention_interval");
-            if interval > 1 && block_count >= interval {
-                block_count / interval
-            } else {
-                block_count
-            }
-        });
+        .unwrap_or(0);
+    let sliding_window = kv_u32("attention.sliding_window");
+
+    let attention_layer_count = if full_from_sliding_pattern > 0 {
+        full_from_sliding_pattern
+    } else {
+        kv
+            .and_then(|k| k.get(&format!("{raw_arch}.attention.recurrent_layers")))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter(|item| item.as_bool() == Some(false)).count() as u32)
+            .filter(|&c| c > 0)
+            .unwrap_or_else(|| {
+                let interval = kv_u32("full_attention_interval");
+                if interval > 1 && block_count >= interval {
+                    block_count / interval
+                } else {
+                    block_count
+                }
+            })
+    };
 
     // 读取 PLE / Engram n-gram 嵌入表实际体积：
     // 1) DeepSeek-V4.1 / Hy4-flash 等使用独立 engram 段（或 meta.engram.section / rows * row_bytes）；
@@ -1589,7 +1630,45 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
         .unwrap_or(0)
         .saturating_sub(if has_dedicated_engram_section { 0 } else { ple_table_bytes });
     let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let weights_bytes = if active_sections > 0 {
+    // Muse Glimmer 的文本权重、视觉塔（v.*）与 DFlash 2 草稿器（dflash.*）都放在 gguf 段 / tensors 表里：
+    // 显存只需文本权重 + 草稿器（开投机时），视觉塔由引擎按需流式传入主机内存，不常驻显存。
+    // 因此按「文件体积 - 视觉塔体积」计算显存权重，并从 tensors 表单独读出草稿器体积供估算在关闭草稿器时扣除。
+    let tensor_bytes_where = |prefix: &str| -> u64 {
+        value
+            .get("tensors")
+            .and_then(|t| t.as_object())
+            .map(|map| {
+                map.iter()
+                    .filter(|(name, _)| name.starts_with(prefix))
+                    .filter_map(|(_, entry)| entry.get("bytes").and_then(|b| b.as_u64()))
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let is_muse_arch = raw_arch.eq_ignore_ascii_case("museglimmer");
+    let muse_vision_bytes = {
+        let tensors = tensor_bytes_where("v.");
+        if tensors > 0 {
+            tensors
+        } else {
+            section_sizes.get("vision").copied().unwrap_or(0)
+        }
+    };
+    let muse_drafter_bytes = {
+        let tensors = tensor_bytes_where("dflash.");
+        if tensors > 0 {
+            tensors
+        } else {
+            section_sizes
+                .get("dflash2")
+                .or_else(|| section_sizes.get("dflash"))
+                .copied()
+                .unwrap_or(0)
+        }
+    };
+    let weights_bytes = if is_muse_arch {
+        file_size.saturating_sub(muse_vision_bytes)
+    } else if active_sections > 0 {
         let extra = if gguf_non_ple > 0 {
             gguf_non_ple
         } else if !section_sizes.contains_key("dense_i8") && !section_sizes.contains_key("head_i8") {
@@ -1614,6 +1693,9 @@ fn read_basalt_meta(path: &str) -> GgufMeta {
         context_length,
         weights_bytes,
         ple_table_bytes,
+        sliding_layer_count,
+        sliding_window,
+        drafter_bytes: if is_muse_arch { muse_drafter_bytes } else { 0 },
     }
 }
 
@@ -1633,6 +1715,9 @@ async fn inspect_gguf(path: String) -> GgufMeta {
             context_length: 0,
             weights_bytes: 0,
             ple_table_bytes: 0,
+            sliding_layer_count: 0,
+            sliding_window: 0,
+            drafter_bytes: 0,
         })
 }
 
@@ -1826,6 +1911,61 @@ mod gguf_meta_tests {
         let m_renamed = read_basalt_meta(&path_renamed.to_string_lossy());
         assert_eq!(m_renamed.quantization, "MXFP8");
         let _ = std::fs::remove_file(path_renamed);
+    }
+
+    #[test]
+    fn read_basalt_meta_parses_muse_sliding_window_and_vram_weights() {
+        let path = std::env::temp_dir().join("Muse-Glimmer-1.5-30B-NVFP4-test.basalt");
+        let meta_json = r#"{
+            "name":"Muse Glimmer 1.5 30B NVFP4",
+            "gguf_kv":{
+                "general.architecture":"museglimmer",
+                "museglimmer.block_count":52,
+                "museglimmer.context_length":1048576,
+                "museglimmer.attention.head_count":32,
+                "museglimmer.attention.head_count_kv":2,
+                "museglimmer.attention.key_length":128,
+                "museglimmer.attention.sliding_window":2048,
+                "museglimmer.attention.sliding_window_pattern":[true,true,false,true]
+            },
+            "tensors":{
+                "v.blk.0.weight":{"bytes":3000},
+                "dflash.blk.0.weight":{"bytes":5000},
+                "blk.0.attn_qgkv":{"bytes":12000}
+            }
+        }"#;
+        let meta_bytes = meta_json.as_bytes();
+        let meta_offset: u64 = 65536;
+        let gguf_pad: u64 = 4096;
+        let file_bytes: u64 = meta_offset + meta_bytes.len() as u64 + gguf_pad;
+        let mut buf = vec![0u8; 65536];
+        buf[0..8].copy_from_slice(b"BASALTMF");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&file_bytes.to_le_bytes());
+        buf[64..68].copy_from_slice(b"meta");
+        buf[128..136].copy_from_slice(&meta_offset.to_le_bytes());
+        buf[136..144].copy_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(meta_bytes);
+        buf.resize(file_bytes as usize, 0);
+        std::fs::write(&path, &buf).unwrap();
+
+        let meta = read_basalt_meta(&path.to_string_lossy());
+        assert_eq!(meta.architecture, "Muse Glimmer");
+        assert_eq!(meta.parameters, "30B");
+        assert_eq!(meta.quantization, "NVFP4");
+        assert_eq!(meta.block_count, 52);
+        assert_eq!(meta.attention_layer_count, 1);
+        assert_eq!(meta.sliding_layer_count, 3);
+        assert_eq!(meta.sliding_window, 2048);
+        assert_eq!(meta.head_count, 32);
+        assert_eq!(meta.head_count_kv, 2);
+        assert_eq!(meta.head_dim, 128);
+        assert_eq!(meta.context_length, 1048576);
+        // 视觉塔不计入显存权重；文本 + 草稿器计入（文件体积 - 视觉张量 3000）
+        assert_eq!(meta.weights_bytes, file_bytes - 3000);
+        assert_eq!(meta.drafter_bytes, 5000);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

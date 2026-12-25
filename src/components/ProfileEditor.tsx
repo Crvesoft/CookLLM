@@ -35,6 +35,8 @@ const POLYSTRATA_KVMEM_REASONING_EFFORTS = ["auto", "minimal", "low", "medium", 
 const NINFER_CUDA_POLICIES = ["default", "mixed", "strict"];
 const NINFER_REASONING_EFFORTS = ["high", "xhigh", "medium", "low", "minimal", "none"];
 const BASALT_KV_TYPES = ["int8", "fp16", "fp8", "k8v5", "k8v4", "q4_0", "nvfp4"];
+/** Muse Glimmer 1.5 官方支持的 --kv 取值（基座默认 fp16，推荐 int8 / fp8 / nvfp4；不接受 k8v4/k8v5/q4_0） */
+const MUSE_BASALT_KV_TYPES = ["int8", "fp16", "fp8", "nvfp4"];
 const BASALT_REASONING_EFFORTS = ["auto", "none", "low", "medium", "high", "xhigh", "max"];
 /** Basalt v0.8.0+ 已在 Qwen4-35B-A3B 与 Flash-Next 上移除 --kv q4_0，统一改用等价的 nvfp4 */
 function isBasaltQ4RemovedModel(model?: ModelAsset | null): boolean {
@@ -47,8 +49,18 @@ function isBasaltQ4RemovedModel(model?: ModelAsset | null): boolean {
     || hint.includes("qwen38")
   );
 }
+function isBasaltMuseModel(model?: ModelAsset | null): boolean {
+  const arch = (model?.architecture ?? "").toLowerCase();
+  const file = (model?.path ?? "").toLowerCase();
+  return arch.includes("muse") || file.includes("muse-glimmer") || file.includes("muse_glimmer") || file.includes("museglimmer");
+}
 function normalizeBasaltKvType(raw: string | undefined, model?: ModelAsset | null): string {
   const lower = (raw || "int8").trim().toLowerCase();
+  if (isBasaltMuseModel(model)) {
+    if (lower === "q4_0") return "nvfp4";
+    if (lower === "k8v4" || lower === "k8v5") return "int8";
+    return MUSE_BASALT_KV_TYPES.includes(lower) ? lower : "int8";
+  }
   const mapped = lower === "q4_0" && isBasaltQ4RemovedModel(model) ? "nvfp4" : lower;
   return BASALT_KV_TYPES.includes(mapped) ? mapped : "int8";
 }
@@ -189,6 +201,7 @@ export default function ProfileEditor({
         ? "ninfer"
         : "llamacpp");
   const isBasalt = engineType === "basalt" || Boolean(model?.path?.toLowerCase().endsWith(".basalt"));
+  const isMuseBasalt = isBasalt && isBasaltMuseModel(model);
   const isPolystrataKvmem = !isBasalt && engineType === "polystrata_kvmem";
   const isPolystrata = !isBasalt && (engineType === "polystrata" || isPolystrataKvmem);
   const isPolyHip = isPolystrata && String(targetEngine?.backend ?? "").toLowerCase() === "hip";
@@ -664,7 +677,11 @@ export default function ProfileEditor({
                 <Field label={t("f.kvDtype")} hint="--kv">
                   {(() => {
                     const hideQ4 = isBasaltQ4RemovedModel(model);
-                    const kvOptions = hideQ4 ? BASALT_KV_TYPES.filter((v) => v !== "q4_0") : BASALT_KV_TYPES;
+                    const kvOptions = isMuseBasalt
+                      ? MUSE_BASALT_KV_TYPES
+                      : hideQ4
+                        ? BASALT_KV_TYPES.filter((v) => v !== "q4_0")
+                        : BASALT_KV_TYPES;
                     const normalized = normalizeBasaltKvType(draft.kvDtype, model);
                     return (
                       <select value={normalized} onChange={select("kvDtype")}>
@@ -693,21 +710,24 @@ export default function ProfileEditor({
                     }}
                   />
                 </Field>
-                <Field label={t("f.basaltKvResident")} hint="--kv-resident (0 = 弹性)">
-                  <input
-                    type="number"
-                    min="0"
-                    step="4096"
-                    value={draft.basaltKvResident ?? 0}
-                    placeholder="49152"
-                    onChange={(e) => {
-                      const val = e.target.value.trim();
-                      if (val === "") { update("basaltKvResident", undefined); return; }
-                      const num = Number(val);
-                      if (Number.isFinite(num)) update("basaltKvResident", Math.max(0, Math.trunc(num)));
-                    }}
-                  />
-                </Field>
+                {!isMuseBasalt && (
+                  <Field label={t("f.basaltKvResident")} hint="--kv-resident (0 = 弹性)">
+                    <input
+                      type="number"
+                      min="0"
+                      step="4096"
+                      value={draft.basaltKvResident ?? 0}
+                      placeholder="49152"
+                      onChange={(e) => {
+                        const val = e.target.value.trim();
+                        if (val === "") { update("basaltKvResident", undefined); return; }
+                        const num = Number(val);
+                        if (Number.isFinite(num)) update("basaltKvResident", Math.max(0, Math.trunc(num)));
+                      }}
+                    />
+                  </Field>
+                )}
+                {!isMuseBasalt && (
                 <Field label={t("f.basaltPleIo")} hint="--ple-io" tooltip={t("f.basaltPleIoTooltip")}>
                   <select
                     value={draft.basaltPleIo ?? "auto"}
@@ -718,6 +738,8 @@ export default function ProfileEditor({
                     <option value="direct">{t("f.basaltPleIoDirect")}</option>
                   </select>
                 </Field>
+                )}
+                {!isMuseBasalt && (
                 <Field label={t("f.basaltResidentBudgetGib")} hint="--resident-budget-gib (0 = auto)" tooltip={t("f.basaltResidentBudgetGibTooltip")}>
                   <input
                     type="number"
@@ -734,6 +756,8 @@ export default function ProfileEditor({
                     }}
                   />
                 </Field>
+                )}
+                {!isMuseBasalt && (
                 <Field label={t("f.basaltPoolWorkers")} hint="--pool-workers (0 = auto)" tooltip={t("f.basaltPoolWorkersTooltip")}>
                   <input
                     type="number"
@@ -750,6 +774,8 @@ export default function ProfileEditor({
                     }}
                   />
                 </Field>
+                )}
+                {!isMuseBasalt && (
                 <Field label={t("f.basaltResidentExperts")} hint="--resident-experts" tooltip={t("f.basaltResidentExpertsTooltip")}>
                   <ToggleBox
                     checked={draft.basaltResidentExperts ?? false}
@@ -758,6 +784,8 @@ export default function ProfileEditor({
                     inactiveLabel={t("f.toggleDisabled")}
                   />
                 </Field>
+                )}
+                {!isMuseBasalt && (
                 <Field label={t("f.basaltPleRowCache")} hint="--ple-row-cache (0 = 默认)" tooltip={t("f.basaltPleRowCacheTooltip")}>
                   <input
                     type="number"
@@ -773,6 +801,8 @@ export default function ProfileEditor({
                     }}
                   />
                 </Field>
+                )}
+                {!isMuseBasalt && (
                 <Field label={t("f.basaltExpertProfileSave")} hint="--expert-profile-save">
                   <input
                     type="text"
@@ -781,6 +811,7 @@ export default function ProfileEditor({
                     onChange={(e) => update("expertProfilePath", e.target.value || undefined)}
                   />
                 </Field>
+                )}
               </div>
             ) : isPolystrata ? (
               isPolystrataKvmem ? (
@@ -1432,13 +1463,18 @@ export default function ProfileEditor({
               <div className="form-grid two">
                 <Field label={t("f.basaltVision")} hint="--vision" tooltip={t("f.basaltVisionTooltip")}>
                   <select
-                    value={draft.basaltVision ?? "dynamic"}
-                    onChange={(e) => update("basaltVision", e.target.value as "dynamic" | "gpu" | "off" | "cpu")}
+                    value={
+                      draft.basaltVision === "off"
+                        ? "off"
+                        : draft.basaltVision === "cpu" && !isMuseBasalt
+                          ? "cpu"
+                          : "dynamic"
+                    }
+                    onChange={(e) => update("basaltVision", e.target.value as "dynamic" | "off" | "cpu")}
                   >
                     <option value="dynamic">{t("f.basaltVisionDynamic")}</option>
-                    <option value="gpu">{t("f.basaltVisionGpu")}</option>
                     <option value="off">{t("f.basaltVisionOff")}</option>
-                    <option value="cpu">{t("f.basaltVisionCpu")}</option>
+                    {!isMuseBasalt && <option value="cpu">{t("f.basaltVisionCpu")}</option>}
                   </select>
                 </Field>
                 <Field label={t("f.basaltMediaCache")} hint="--media-cache" tooltip={t("f.basaltMediaCacheTooltip")}>
@@ -1687,13 +1723,15 @@ export default function ProfileEditor({
               <div className="form-grid two">
                 <Field label={t("f.basaltDrafter")} hint="--drafter">
                   <select
-                    value={draft.basaltDrafter ?? "auto"}
+                    value={isMuseBasalt
+                      ? (draft.basaltDrafter === "off" ? "off" : "auto")
+                      : (draft.basaltDrafter ?? "auto")}
                     onChange={(e) => update("basaltDrafter", e.target.value as "auto" | "dflash2" | "mtp" | "dmtp" | "off")}
                   >
-                    <option value="auto">{t("f.basaltDrafterAuto")}</option>
-                    <option value="dflash2">DFlash 2 (dflash2)</option>
-                    <option value="mtp">MTP (mtp)</option>
-                    <option value="dmtp">DMTP (dmtp)</option>
+                    <option value="auto">{isMuseBasalt ? t("f.basaltDrafterOn") : t("f.basaltDrafterAuto")}</option>
+                    {!isMuseBasalt && <option value="dflash2">DFlash 2 (dflash2)</option>}
+                    {!isMuseBasalt && <option value="mtp">MTP (mtp)</option>}
+                    {!isMuseBasalt && <option value="dmtp">DMTP (dmtp)</option>}
                     <option value="off">{t("f.basaltDrafterOff")}</option>
                   </select>
                 </Field>
@@ -2156,35 +2194,42 @@ export default function ProfileEditor({
                             ? Math.min(8192, Math.max(256, Math.trunc(draft.vramReserveMib)))
                             : undefined,
                         basaltKvResident:
-                          typeof draft.basaltKvResident === "number" && Number.isFinite(draft.basaltKvResident) && draft.basaltKvResident >= 20480
+                          !isMuseBasalt && typeof draft.basaltKvResident === "number" && Number.isFinite(draft.basaltKvResident) && draft.basaltKvResident >= 20480
                             ? Math.trunc(draft.basaltKvResident)
                             : undefined,
                         basaltFitMaxTokens: draft.basaltFitMaxTokens ?? true,
-                        basaltResidentExperts: Boolean(draft.basaltResidentExperts),
-                        basaltDrafter: draft.basaltDrafter ?? "auto",
+                        basaltResidentExperts: isMuseBasalt ? false : Boolean(draft.basaltResidentExperts),
+                        basaltDrafter: isMuseBasalt
+                          ? (draft.basaltDrafter === "off" ? "off" : "auto")
+                          : (draft.basaltDrafter ?? "auto"),
                         basaltSpec:
                           (draft.basaltDrafter ?? "auto") === "off"
                             ? undefined
                             : typeof draft.basaltSpec === "number" && Number.isFinite(draft.basaltSpec) && draft.basaltSpec > 0
                               ? Math.min(64, Math.trunc(draft.basaltSpec))
                               : undefined,
-                        basaltVision: draft.basaltVision ?? "dynamic",
-                        basaltMediaCache: draft.basaltMediaCache ?? true,
+                        basaltVision:
+                          draft.basaltVision === "off"
+                            ? "off"
+                            : draft.basaltVision === "cpu" && !isMuseBasalt
+                              ? "cpu"
+                              : "dynamic",
+                        basaltMediaCache: (isMuseBasalt ? (draft.basaltVision === "off" ? false : true) : (draft.basaltMediaCache ?? true)),
                         basaltThinkingMaxCodeblocks:
                           typeof draft.basaltThinkingMaxCodeblocks === "number" && Number.isFinite(draft.basaltThinkingMaxCodeblocks) && draft.basaltThinkingMaxCodeblocks > 0
                             ? Math.min(64, Math.trunc(draft.basaltThinkingMaxCodeblocks))
                             : undefined,
-                        basaltPleIo: draft.basaltPleIo ?? "auto",
+                        basaltPleIo: isMuseBasalt ? "auto" : (draft.basaltPleIo ?? "auto"),
                         basaltResidentBudgetGib:
-                          typeof draft.basaltResidentBudgetGib === "number" && Number.isFinite(draft.basaltResidentBudgetGib) && draft.basaltResidentBudgetGib > 0
+                          !isMuseBasalt && typeof draft.basaltResidentBudgetGib === "number" && Number.isFinite(draft.basaltResidentBudgetGib) && draft.basaltResidentBudgetGib > 0
                             ? Math.min(256, Math.trunc(draft.basaltResidentBudgetGib))
                             : undefined,
                         basaltPoolWorkers:
-                          typeof draft.basaltPoolWorkers === "number" && Number.isFinite(draft.basaltPoolWorkers) && draft.basaltPoolWorkers > 0
+                          !isMuseBasalt && typeof draft.basaltPoolWorkers === "number" && Number.isFinite(draft.basaltPoolWorkers) && draft.basaltPoolWorkers > 0
                             ? Math.min(128, Math.trunc(draft.basaltPoolWorkers))
                             : undefined,
                         basaltPleRowCache:
-                          typeof draft.basaltPleRowCache === "number" && Number.isFinite(draft.basaltPleRowCache) && draft.basaltPleRowCache > 0
+                          !isMuseBasalt && typeof draft.basaltPleRowCache === "number" && Number.isFinite(draft.basaltPleRowCache) && draft.basaltPleRowCache > 0
                             ? Math.trunc(draft.basaltPleRowCache)
                             : 0,
                         expertProfilePath: draft.expertProfilePath?.trim() || undefined,

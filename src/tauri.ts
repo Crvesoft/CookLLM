@@ -235,6 +235,12 @@ export interface GgufMeta {
   weightsBytes: number;
   /** Basalt 专属：PLE / Engram 嵌入表实际字节数（0 表示无表或非 .basalt） */
   pleTableBytes?: number;
+  /** 滑动窗口注意力层数（Muse Glimmer 为 39；普通模型为 0） */
+  slidingLayerCount?: number;
+  /** 滑动窗口大小（tokens） */
+  slidingWindowSize?: number;
+  /** Basalt Muse 专属：DFlash 2 草稿器权重字节数（已计入 weightsBytes） */
+  drafterBytes?: number;
 }
 
 /** 读取 GGUF 文件头。浏览器模式或读取失败时返回空字段，调用方继续用文件名兜底。 */
@@ -255,6 +261,9 @@ const EMPTY_GGUF_META: GgufMeta = {
   contextLength: 0,
   weightsBytes: 0,
   pleTableBytes: 0,
+  slidingLayerCount: 0,
+  slidingWindowSize: 0,
+  drafterBytes: 0,
 };
 
 export async function inspectGguf(path: string): Promise<GgufMeta> {

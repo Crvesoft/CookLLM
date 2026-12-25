@@ -217,8 +217,8 @@ export interface Profile {
   basaltDrafter?: "auto" | "dflash2" | "mtp" | "dmtp" | "off";
   /** Basalt 专属：投机验证窗口大小（--spec N；缺省跟随模型默认） */
   basaltSpec?: number;
-  /** Basalt 专属：视觉模式（dynamic 动态按需加载 | gpu GPU 常驻 sidecar | off 关闭 | cpu） */
-  basaltVision?: "dynamic" | "gpu" | "off" | "cpu";
+  /** Basalt 专属：视觉模式（dynamic 动态按需加载 | off 关闭 | cpu CPU 驻留；旧版 gpu 选项已下线） */
+  basaltVision?: "dynamic" | "off" | "cpu";
   /** Basalt 专属：多轮视觉对话缓存图像嵌入（--media-cache，配合 --vision dynamic；默认 true） */
   basaltMediaCache?: boolean;
   /** Basalt 专属：思考块最大围栏代码块数（--thinking-max-codeblocks N；0/缺省关闭） */

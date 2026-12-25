@@ -472,6 +472,75 @@ const base = { kvmemBudget: 36864, kvmemGenReserve: 16384, kvmemHostMib: 12288, 
   check("applyBasaltEstimate 设置 basaltPleIo ram", appliedBasalt.basaltPleIo, "ram");
   check("applyBasaltEstimate 设置 basaltResidentExperts false", appliedBasalt.basaltResidentExperts, false);
   check("applyBasaltEstimate 设置 basaltPleRowCache 0", appliedBasalt.basaltPleRowCache, 0);
+
+  // ===== Muse Glimmer 1.5（稠密 30B）：官方推荐 int8 KV / 256K 上下文 / DFlash 2 / dynamic 视觉 =====
+  // NVFP4 包：文本 14.6 GiB + 草稿器 1.74 GiB = 16.34 GiB（视觉塔不计显存）；39 层窗口 + 13 层全局
+  const museNvfp4: GgufCapacity = {
+    blockCount: 52,
+    attentionLayerCount: 13,
+    headCountKv: 2,
+    headDim: 128,
+    contextLength: 1048576,
+    weightsBytes: Math.round(16.34 * GIB),
+    drafterBytes: Math.round(1.74 * GIB),
+    pleTableBytes: 0,
+    architecture: "Muse Glimmer",
+    slidingLayerCount: 39,
+    slidingWindowSize: 2048,
+  };
+  const muse24g = estimateBasaltTiers(museNvfp4, { vramMb: 24576, vramFreeMb: 23000, cpuThreads: 16, systemRamMb: 49152 });
+  check("Muse 24G NVFP4 生成 3 档", muse24g.length, 3);
+  check("Muse 24G 快速档 128K int8", { ctx: muse24g[0]?.contextSize, kv: muse24g[0]?.kvDtype }, { ctx: 131072, kv: "int8" });
+  check("Muse 24G 均衡档 256K int8（官方推荐）", { ctx: muse24g[1]?.contextSize, kv: muse24g[1]?.kvDtype }, { ctx: 262144, kv: "int8" });
+  check("Muse 24G 质量档 256K FP16", { ctx: muse24g[2]?.contextSize, kv: muse24g[2]?.kvDtype }, { ctx: 262144, kv: "fp16" });
+  check("Muse 均衡档单槽运行", muse24g[1]?.maxRunning, 1);
+  check("Muse 均衡档预留 300 MiB", muse24g[1]?.vramReserveMib, 300);
+  check("Muse 默认保留 DFlash 2 自动投机", muse24g[1]?.basaltDrafter, "auto");
+  check("Muse 不写入 Qwen4 专属 PLE/专家参数", [muse24g[1]?.basaltPleIo, muse24g[1]?.basaltPoolWorkers, muse24g[1]?.basaltKvResident, muse24g[1]?.basaltResidentExperts], ["auto", undefined, undefined, false]);
+  checkTrue("Muse 均衡档总占用不超显存预留预算", (muse24g[1]?.totalMb ?? Infinity) <= 24576 - 512);
+
+  // 16G 装不下 NVFP4 包（文本+草稿器 16.34 GiB）：不生成实际跑不起来的档位
+  check("Muse 16G NVFP4 不生成不可用档位", estimateBasaltTiers(museNvfp4, { vramMb: 16384, vramFreeMb: 13708, cpuThreads: 16, systemRamMb: 32768 }).length, 0);
+
+  // STQ 3.00 包：文本 10.47 + 草稿器 1.74 = 12.21 GiB；16G 上按可用显存自动收敛
+  const museStq3: GgufCapacity = {
+    ...museNvfp4,
+    weightsBytes: Math.round(12.21 * GIB),
+    drafterBytes: Math.round(1.74 * GIB),
+  };
+  const muse16g = estimateBasaltTiers(museStq3, { vramMb: 16384, vramFreeMb: 13708, cpuThreads: 16, systemRamMb: 32768 });
+  check("Muse 16G STQ3.00 生成 3 档", muse16g.length, 3);
+  check("Muse 16G STQ3.00 均衡档 128K int8（显存紧张关草稿器）", { ctx: muse16g[1]?.contextSize, kv: muse16g[1]?.kvDtype, drafter: muse16g[1]?.basaltDrafter }, { ctx: 131072, kv: "int8", drafter: "off" });
+  check("Muse 16G STQ3.00 质量档回退 FP16 64K", { ctx: muse16g[2]?.contextSize, kv: muse16g[2]?.kvDtype }, { ctx: 65536, kv: "fp16" });
+
+  // 12G + STQ 2.50（文本 9.0 + 草稿器 1.74）：显存不足时自动关闭草稿器保 128K 可用
+  const museStq25: GgufCapacity = {
+    ...museNvfp4,
+    weightsBytes: Math.round(10.74 * GIB),
+    drafterBytes: Math.round(1.74 * GIB),
+  };
+  const muse12g = estimateBasaltTiers(museStq25, { vramMb: 12288, vramFreeMb: 11800, cpuThreads: 16, systemRamMb: 16384 });
+  check("Muse 12G STQ2.50 仍能生成档位", muse12g.length > 0, true);
+  check("Muse 12G STQ2.50 自动关闭草稿器保住 128K", { drafter: muse12g[0]?.basaltDrafter, ctx: muse12g[0]?.contextSize }, { drafter: "off", ctx: 131072 });
+
+  // 复现本机 16G（RTX 5070 Ti，桌面占用后实时空闲 13.4 GiB）：
+  // 均衡档不能再给「草稿器 + 256K int8」导致启动失败，应落到可启动的 NVFP4 128K + DFlash 2
+  const muse5070ti = estimateBasaltTiers(museStq25, { vramMb: 16303, vramFreeMb: 13708, cpuThreads: 16, systemRamMb: 32768 });
+  check("Muse 16G 实时空闲显存生成 3 档", muse5070ti.length, 3);
+  check("Muse 16G 快速档 96K int8 DFlash 2", { ctx: muse5070ti[0]?.contextSize, kv: muse5070ti[0]?.kvDtype, drafter: muse5070ti[0]?.basaltDrafter }, { ctx: 98304, kv: "int8", drafter: "auto" });
+  check("Muse 16G 均衡档 128K NVFP4 保留 DFlash 2", { ctx: muse5070ti[1]?.contextSize, kv: muse5070ti[1]?.kvDtype, drafter: muse5070ti[1]?.basaltDrafter }, { ctx: 131072, kv: "nvfp4", drafter: "auto" });
+  check("Muse 16G 质量档 128K FP16 关闭草稿器", { ctx: muse5070ti[2]?.contextSize, kv: muse5070ti[2]?.kvDtype, drafter: muse5070ti[2]?.basaltDrafter }, { ctx: 131072, kv: "fp16", drafter: "off" });
+
+  const builtMuse = buildAutoProfiles(
+    museStq3,
+    { vramMb: 16384, cpuThreads: 16, systemRamMb: 32768 },
+    fakeT,
+    { engines: [llamaEng, basaltEng], isNinfer: false, isBasalt: true },
+  );
+  check("buildAutoProfiles(Muse) 绑定 basalt 引擎", builtMuse?.profiles[1]?.engineId, basaltEng.id);
+  checkTrue("buildAutoProfiles(Muse) 使用 Muse 专用档位说明", (builtMuse?.profiles[1]?.description ?? "").includes("basaltMuseTier.balanced.desc"));
+  check("buildAutoProfiles(Muse) 写入 int8 KV", builtMuse?.profiles[1]?.kvDtype, "int8");
+
   check("parseQuantization 精准识别 MXFP8（不被 FP8 截断）", parseQuantization("Qwen4-35B-A3B-MXFP8.basalt", ""), "MXFP8");
   check("quantBadge 精准识别 MXFP8 文件徽章", quantBadge("Qwen4-35B-A3B-MXFP8.basalt"), "MXFP8");
 }

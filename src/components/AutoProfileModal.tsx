@@ -2,7 +2,7 @@ import { AlertTriangle, Check, Sparkles, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { autoProfileName, engineKindOf, isBasaltEngine, nvfp4SupportedOf, pickBasaltEngine, polystrataKindOf } from "../autoProfiles";
-import { applyBasaltEstimate, estimateBasaltTiers } from "../basaltEstimator";
+import { applyBasaltEstimate, estimateBasaltTiers, isMuseBasalt } from "../basaltEstimator";
 import { useI18n, type MessageKey } from "../i18n";
 import { applyNinferEstimate, estimateNinferTiers, type NinferEngineKind } from "../ninferEstimator";
 import {
@@ -12,7 +12,7 @@ import {
   type PolystrataEngineKind,
 } from "../polystrataEstimator";
 import { applyEstimate, canEstimate, estimateTiers, type EstimateTier, type GgufCapacity } from "../profileEstimator";
-import { getHardwareInfo, inspectGguf, type HardwareInfo } from "../tauri";
+import { getGpuVramStatus, getHardwareInfo, inspectGguf, type HardwareInfo } from "../tauri";
 import type { LlamaEngine, ModelAsset, Profile } from "../types";
 import { cn, modelTitle } from "../utils";
 
@@ -56,6 +56,7 @@ export default function AutoProfileModal({
   const isNinfer = !isBasalt && isNinferModel(model);
   const [meta, setMeta] = useState<GgufCapacity | null>(null);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
+  const [vramFreeMb, setVramFreeMb] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [vramInput, setVramInput] = useState("");
   const [selected, setSelected] = useState<Set<EstimateTier>>(() => new Set(TIER_ORDER));
@@ -113,7 +114,11 @@ export default function AutoProfileModal({
 
   useEffect(() => {
     let alive = true;
-    Promise.all([inspectGguf(model.path).catch(() => null), getHardwareInfo().catch(() => null)]).then(([nextMeta, nextHardware]) => {
+    Promise.all([
+      inspectGguf(model.path).catch(() => null),
+      getHardwareInfo().catch(() => null),
+      getGpuVramStatus().catch(() => null),
+    ]).then(([nextMeta, nextHardware, nextVramStatus]) => {
       if (!alive) return;
       if (nextMeta) {
         setMeta({
@@ -124,9 +129,14 @@ export default function AutoProfileModal({
           contextLength: nextMeta.contextLength,
           weightsBytes: nextMeta.weightsBytes,
           pleTableBytes: nextMeta.pleTableBytes,
+          architecture: nextMeta.architecture,
+          slidingLayerCount: nextMeta.slidingLayerCount,
+          slidingWindowSize: nextMeta.slidingWindowSize,
+          drafterBytes: nextMeta.drafterBytes,
         });
       }
       setHardware(nextHardware);
+      setVramFreeMb(typeof nextVramStatus?.freeMb === "number" ? nextVramStatus.freeMb : undefined);
       const totalMb = nextHardware?.vramTotalMb ?? 0;
       if (totalMb > 0) setVramInput((totalMb / 1024).toFixed(0));
       setLoading(false);
@@ -141,7 +151,11 @@ export default function AutoProfileModal({
   }, [onClose]);
 
   const vramMb = Math.max(0, Number.parseFloat(vramInput) || 0) * 1024;
+  const freeForEstimate = vramFreeMb != null && hardware?.vramTotalMb
+    ? Math.max(0, vramFreeMb + (vramMb - hardware.vramTotalMb))
+    : undefined;
   const capacityReady = Boolean(meta && canEstimate(meta));
+  const museBasalt = isMuseBasalt(meta);
   const cpuThreads = hardware?.cpuThreads ?? 0;
   const systemRamMb = hardware?.systemRamMb ?? 0;
   const nvfp4Supported = nvfp4SupportedOf(hardware ?? {});
@@ -153,9 +167,9 @@ export default function AutoProfileModal({
   );
   const basaltEstimates = useMemo(
     () => (capacityReady && meta && vramMb > 0 && isBasalt && engineReady
-      ? estimateBasaltTiers(meta, { vramMb, cpuThreads, systemRamMb })
+      ? estimateBasaltTiers(meta, { vramMb, vramFreeMb: freeForEstimate, cpuThreads, systemRamMb })
       : []),
-    [capacityReady, meta, vramMb, cpuThreads, systemRamMb, isBasalt, engineReady],
+    [capacityReady, meta, vramMb, freeForEstimate, cpuThreads, systemRamMb, isBasalt, engineReady],
   );
   const polystrataEstimates = useMemo(
     () => (capacityReady && meta && vramMb > 0 && isPolystrataMode && engineReady
@@ -219,7 +233,7 @@ export default function AutoProfileModal({
           estimate,
           uid("profile"),
           autoProfileName("basalt", t(tierKey(estimate.tier, "name"))),
-          t(`autoProfile.basaltTier.${estimate.tier}.desc` as MessageKey),
+          t(`autoProfile.${museBasalt ? "basaltMuseTier" : "basaltTier"}.${estimate.tier}.desc` as MessageKey),
           basaltEngine.id,
         ),
       }));
@@ -574,7 +588,7 @@ export default function AutoProfileModal({
                               <h4>{t(tierKey(estimate.tier, "name"))}</h4>
                               <span className="auto-tier-check">{on && <Check size={11} strokeWidth={3} />}</span>
                             </div>
-                            <p className="auto-tier-desc">{t(`autoProfile.basaltTier.${estimate.tier}.desc` as MessageKey)}</p>
+                            <p className="auto-tier-desc">{t(`autoProfile.${museBasalt ? "basaltMuseTier" : "basaltTier"}.${estimate.tier}.desc` as MessageKey)}</p>
                             <div className="auto-vram-head">
                               <span>{t("autoProfile.vramEstimate")}</span>
                               <b>{`${gb(estimate.totalMb)} / ${gb(vramMb)} GB`}</b>
@@ -582,31 +596,50 @@ export default function AutoProfileModal({
                             <div className="auto-bar"><i style={{ width: `${ratio}%` }} /></div>
                             <div className="auto-spec"><span>{t("autoProfile.specContext")}</span><b>{estimate.contextSize.toLocaleString()}</b></div>
                             <div className="auto-spec"><span>{t("autoProfile.specKv")}</span><b>{estimate.kvDtype}</b></div>
-                            <div className="auto-spec">
-                              <span>{t("autoProfile.specKvResident")}</span>
-                              <b>{estimate.basaltKvResident ? estimate.basaltKvResident.toLocaleString() : t("autoProfile.basaltKvFullVram")}</b>
-                            </div>
-                            <div className="auto-spec">
-                              <span>{t("autoProfile.specPleIo")}</span>
-                              <b>
-                                {estimate.basaltPleIo === "ram"
-                                  ? (estimate.pleTableMb > 0
-                                    ? `${t("autoProfile.basaltPleRam")} · ${gb(estimate.pleTableMb)}G`
-                                    : t("autoProfile.basaltPleRam"))
-                                  : (estimate.pleTableMb > 0
-                                    ? `${t("autoProfile.basaltPleAuto")} · ${gb(estimate.pleTableMb)}G`
-                                    : t("autoProfile.basaltPleAuto"))}
-                              </b>
-                            </div>
-                            <div className="auto-spec">
-                              <span>{t("autoProfile.specReserve")}</span>
-                              <b>
-                                {estimate.basaltPoolWorkers
-                                  ? `${estimate.vramReserveMib} MiB · ${estimate.basaltPoolWorkers}w`
-                                  : `${estimate.vramReserveMib} MiB · ${estimate.maxRunning} slots`}
-                              </b>
-                            </div>
-                            <div className="auto-spec"><span>{t("autoProfile.specResident")}</span><b>{`${estimate.residentPct}%`}</b></div>
+                            {museBasalt ? (
+                              <>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specDrafter")}</span>
+                                  <b>{estimate.basaltDrafter === "off" ? t("autoProfile.basaltDrafterOff") : t("autoProfile.basaltDrafterAuto")}</b>
+                                </div>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specReserve")}</span>
+                                  <b>{`${estimate.vramReserveMib} MiB · ${estimate.maxRunning} slot`}</b>
+                                </div>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specMuseVision")}</span>
+                                  <b>{t("autoProfile.basaltVisionDynamicShort")}</b>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specKvResident")}</span>
+                                  <b>{estimate.basaltKvResident ? estimate.basaltKvResident.toLocaleString() : t("autoProfile.basaltKvFullVram")}</b>
+                                </div>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specPleIo")}</span>
+                                  <b>
+                                    {estimate.basaltPleIo === "ram"
+                                      ? (estimate.pleTableMb > 0
+                                        ? `${t("autoProfile.basaltPleRam")} · ${gb(estimate.pleTableMb)}G`
+                                        : t("autoProfile.basaltPleRam"))
+                                      : (estimate.pleTableMb > 0
+                                        ? `${t("autoProfile.basaltPleAuto")} · ${gb(estimate.pleTableMb)}G`
+                                        : t("autoProfile.basaltPleAuto"))}
+                                  </b>
+                                </div>
+                                <div className="auto-spec">
+                                  <span>{t("autoProfile.specReserve")}</span>
+                                  <b>
+                                    {estimate.basaltPoolWorkers
+                                      ? `${estimate.vramReserveMib} MiB · ${estimate.basaltPoolWorkers}w`
+                                      : `${estimate.vramReserveMib} MiB · ${estimate.maxRunning} slots`}
+                                  </b>
+                                </div>
+                                <div className="auto-spec"><span>{t("autoProfile.specResident")}</span><b>{`${estimate.residentPct}%`}</b></div>
+                              </>
+                            )}
                             <div className={cn("auto-tier-foot", !estimate.fullyResident && estimate.residentPct < 45 && "tight")}>
                               {estimate.fullyResident
                                 ? t("autoProfile.polyFullFoot", { reserve: estimate.vramReserveMib })
@@ -786,7 +819,7 @@ export default function AutoProfileModal({
         <footer>
           <div className="auto-foot-note">
             {isBasalt
-              ? t("autoProfile.footerNoteBasalt")
+              ? t(museBasalt ? "autoProfile.footerNoteBasaltMuse" : "autoProfile.footerNoteBasalt")
               : isNinfer
                 ? t("autoProfile.footerNoteNinfer")
                 : isKvmemPolystrata

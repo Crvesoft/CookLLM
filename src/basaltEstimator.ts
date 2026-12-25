@@ -22,7 +22,7 @@ export interface BasaltTierEstimate {
   maxRunning: number;
   vramReserveMib: number;
   basaltDrafter: "auto" | "dflash2" | "mtp" | "dmtp" | "off";
-  basaltVision: "dynamic" | "gpu" | "off" | "cpu";
+  basaltVision: "dynamic" | "off" | "cpu";
   basaltMediaCache: boolean;
   basaltPleIo: "auto" | "direct" | "ram";
   basaltResidentBudgetGib?: number;
@@ -166,14 +166,157 @@ function solveBasaltTier(
   };
 }
 
+/** 识别 Basalt Muse Glimmer 1.5（稠密 30B：权重必须全部常驻显存，无专家卸载 / 弹性 KV / PLE 表） */
+export function isMuseBasalt(capacity?: Pick<GgufCapacity, "architecture"> | null): boolean {
+  const hint = `${capacity?.architecture ?? ""}`.toLowerCase().replace(/[\s_-]/g, "");
+  return hint.includes("museglimmer") || hint.includes("muse");
+}
+
+// Muse Glimmer 1.5 官方架构（docs/models/museglimmer.md + docs/models/models.json）：
+// - 52 层稠密：39 层 2048 滑动窗口（KV 用 4096 位 ring）+ 13 层全局注意力（KV 随上下文增长）；
+// - 32 query heads / 2 KV heads × 128 维；全局层单格（一层 K 或 V）fp16 512B / fp8 256B / int8 272B / nvfp4 144B；
+// - nvfp4 只量化 13 个全局层，39 个窗口层 ring 仍为 fp16；
+// - 以下显存口径按 Basalt v0.11.0 实测启动日志校准：引擎实际按每 token 额外 1024B 的 KV 开销预留，
+//   并按 --vision dynamic 在卡上预留约 106 MiB；系统/驱动已占用显存需从当前可用显存中扣除，不能只看总显存。
+const MUSE_KV_CELL_BYTES: Record<string, number> = { fp16: 512, fp8: 256, int8: 272, nvfp4: 144 };
+const MUSE_NVFP4_RING_CELL_BYTES = 512;
+const MUSE_RING_TOKENS = 4096;
+/** 引擎每位置额外计入的 KV 预留（字节/位置，v0.11.0 实测） */
+const MUSE_KV_EXTRA_BYTES_PER_TOKEN = 1024;
+/** 引擎固定开销（运行时 buffer / 草稿器状态等，不含 ring 与 KV，实测校准） */
+const MUSE_ENGINE_BASE_MB: Record<"auto" | "off", number> = { auto: 842, off: 584 };
+/** --vision dynamic 视觉塔 kernel 在卡上的固定预留 */
+const MUSE_VISION_DYNAMIC_MB = 106;
+/** nvidia-smi 可用显存与引擎判定可用显存之间的 WDDM/驱动差值安全垫 */
+const MUSE_LAUNCH_MARGIN_MB = 450;
+/** 取不到实时空闲显存时，按总显存的 85% 估算可用值（预留桌面/系统占用） */
+const MUSE_DEFAULT_FREE_RATIO = 0.85;
+const MUSE_CONTEXT_LADDER = [262144, 196608, 131072, 98304, 65536, 49152, 32768, 24576, 16384, 8192];
+
+interface MuseTierCandidate {
+  kv: string;
+  drafter: "auto" | "off";
+  /** 该候选希望达到的上下文上限 */
+  targetContext: number;
+  /** 该候选允许的最低上下文（达不到则换下一个候选，避免退化成极短上下文） */
+  minContext: number;
+  reserve: number;
+}
+
+const MUSE_TIER_CANDIDATES: Record<EstimateTier, MuseTierCandidate[]> = {
+  // 快速：int8 KV + DFlash 2 自动投机，低预留；显存紧张时优先降上下文而不是关投机
+  fast: [
+    { kv: "int8", drafter: "auto", targetContext: 131072, minContext: 16384, reserve: 300 },
+    { kv: "int8", drafter: "off", targetContext: 131072, minContext: 16384, reserve: 300 },
+  ],
+  // 均衡：显存充足时保留官方推荐的 int8 256K；16G 级显卡放不下草稿器 + 256K int8 时，
+  // 优先用 Meta NVFP4 KV（窗口层仍保持 FP16 ring）保住 128K 上下文与 DFlash 2 投机
+  balanced: [
+    { kv: "int8", drafter: "auto", targetContext: 262144, minContext: 262144, reserve: 300 },
+    { kv: "nvfp4", drafter: "auto", targetContext: 262144, minContext: 131072, reserve: 300 },
+    { kv: "int8", drafter: "auto", targetContext: 131072, minContext: 32768, reserve: 300 },
+    { kv: "int8", drafter: "off", targetContext: 262144, minContext: 32768, reserve: 512 },
+  ],
+  // 质量：优先 FP16 无损 KV；显存放不下草稿器时允许关闭投机换取更长上下文或更高 KV 精度
+  quality: [
+    { kv: "fp16", drafter: "auto", targetContext: 262144, minContext: 65536, reserve: 512 },
+    { kv: "int8", drafter: "auto", targetContext: 262144, minContext: 131072, reserve: 512 },
+    { kv: "fp16", drafter: "off", targetContext: 262144, minContext: 32768, reserve: 768 },
+    { kv: "int8", drafter: "off", targetContext: 262144, minContext: 32768, reserve: 512 },
+  ],
+};
+
+function museKvMb(kvType: string, fullLayers: number, slidingLayers: number, ringTokens: number, contextSize: number): number {
+  const cell = MUSE_KV_CELL_BYTES[kvType] ?? MUSE_KV_CELL_BYTES.int8;
+  const ringCell = kvType === "nvfp4" ? MUSE_NVFP4_RING_CELL_BYTES : cell;
+  const bytes =
+    (cell * 2 * fullLayers + MUSE_KV_EXTRA_BYTES_PER_TOKEN) * contextSize +
+    ringCell * 2 * slidingLayers * ringTokens;
+  return Math.ceil(bytes / MIB);
+}
+
+/** Muse Glimmer 1.5 专用档位：按当前可用显存与引擎实际口径选档，保证生成的档位能真实启动 */
+function solveMuseTier(
+  tier: EstimateTier,
+  capacity: GgufCapacity,
+  hardware: EstimatorHardware,
+): BasaltTierEstimate | null {
+  const vramMb = hardware.vramMb;
+  if (vramMb < 8192 || capacity.weightsBytes <= 0) return null;
+
+  const nativeContext = capacity.contextLength > 0 ? capacity.contextLength : 1_048_576;
+  const blockCount = Math.max(1, capacity.blockCount);
+  const fullLayers = capacity.attentionLayerCount > 0 && capacity.attentionLayerCount < blockCount
+    ? capacity.attentionLayerCount
+    : Math.max(1, Math.round(blockCount / 4));
+  const slidingLayers = capacity.slidingLayerCount && capacity.slidingLayerCount > 0
+    ? capacity.slidingLayerCount
+    : Math.max(0, blockCount - fullLayers);
+  const slidingWindowSize = capacity.slidingWindowSize && capacity.slidingWindowSize > 0 ? capacity.slidingWindowSize : 2048;
+  const ringTokens = Math.max(MUSE_RING_TOKENS, slidingWindowSize * 2);
+  const maxContext = Math.min(nativeContext, 262144);
+
+  const drafterBytes = Math.max(0, capacity.drafterBytes ?? 0);
+  const weightsWithDrafterMb = capacity.weightsBytes / MIB;
+  const weightsNoDrafterMb = Math.max(0, capacity.weightsBytes - drafterBytes) / MIB;
+  const freeReported =
+    typeof hardware.vramFreeMb === "number" && hardware.vramFreeMb > 0
+      ? hardware.vramFreeMb
+      : vramMb * MUSE_DEFAULT_FREE_RATIO;
+  const usableFreeMb = freeReported - MUSE_LAUNCH_MARGIN_MB;
+  if (usableFreeMb <= 0) return null;
+
+  for (const candidate of MUSE_TIER_CANDIDATES[tier]) {
+    if (candidate.drafter === "off" && drafterBytes <= 0) continue;
+    const weightsMb = candidate.drafter === "off" ? weightsNoDrafterMb : weightsWithDrafterMb;
+    const baseMb = MUSE_ENGINE_BASE_MB[candidate.drafter];
+    const targetContext = Math.min(maxContext, candidate.targetContext);
+    const context = MUSE_CONTEXT_LADDER.find((ctx) => {
+      if (ctx > targetContext || ctx < candidate.minContext) return false;
+      const kvMb = museKvMb(candidate.kv, fullLayers, slidingLayers, ringTokens, ctx);
+      const needMb = weightsMb + baseMb + MUSE_VISION_DYNAMIC_MB + kvMb + candidate.reserve;
+      return needMb <= usableFreeMb;
+    });
+    if (!context) continue;
+    const kvMb = museKvMb(candidate.kv, fullLayers, slidingLayers, ringTokens, context);
+    const usedMb = weightsMb + baseMb + MUSE_VISION_DYNAMIC_MB + kvMb;
+    const totalMb = Math.round(Math.min(vramMb - candidate.reserve, usedMb));
+    return {
+      tier,
+      contextSize: context,
+      kvDtype: candidate.kv,
+      maxRunning: 1,
+      vramReserveMib: candidate.reserve,
+      basaltDrafter: candidate.drafter,
+      basaltVision: "dynamic",
+      basaltMediaCache: true,
+      basaltPleIo: "auto",
+      basaltResidentBudgetGib: undefined,
+      basaltPoolWorkers: undefined,
+      basaltPleRowCache: 0,
+      basaltKvResident: undefined,
+      basaltFitMaxTokens: true,
+      basaltResidentExperts: false,
+      weightsMb: Math.round(weightsMb),
+      pleTableMb: 0,
+      kvMb,
+      totalMb,
+      residentPct: 100,
+      fullyResident: true,
+    };
+  }
+  return null;
+}
+
 /** 一次计算快速 / 均衡 / 质量三档 Basalt 推荐配置 */
 export function estimateBasaltTiers(
   capacity: GgufCapacity,
   hardware: EstimatorHardware,
 ): BasaltTierEstimate[] {
   if (!canEstimateBasalt(capacity) || hardware.vramMb <= 0) return [];
+  const muse = isMuseBasalt(capacity);
   return (["fast", "balanced", "quality"] as const)
-    .map((tier) => solveBasaltTier(tier, capacity, hardware))
+    .map((tier) => (muse ? solveMuseTier(tier, capacity, hardware) : solveBasaltTier(tier, capacity, hardware)))
     .filter((item): item is BasaltTierEstimate => item !== null);
 }
 

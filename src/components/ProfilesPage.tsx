@@ -229,11 +229,10 @@ export default function ProfilesPage({
       const mode = profile.basaltVision ?? "dynamic";
       if (mode !== "off") {
         const isCpu = mode === "cpu";
-        const isGpu = mode === "gpu";
         visionPill = {
-          label: isCpu ? "Vision·CPU" : isGpu ? "Vision·GPU" : "Vision",
+          label: isCpu ? "Vision·CPU" : "Vision",
           title: t("profile.tipVision", {
-            value: isCpu ? t("profile.tipVisionCpu") : isGpu ? t("profile.tipVisionGpu") : t("profile.tipVisionDynamic"),
+            value: isCpu ? t("profile.tipVisionCpu") : t("profile.tipVisionDynamic"),
           }),
           className: isCpu ? "cpu-vision-pill" : undefined,
         };

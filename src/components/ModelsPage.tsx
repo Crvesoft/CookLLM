@@ -618,12 +618,10 @@ function ModelCard({ model, profiles, engines, activeEngineId, selectedProfileId
           title={t("profile.tipVision", {
             value: selected?.basaltVision === "cpu"
               ? t("profile.tipVisionCpu")
-              : selected?.basaltVision === "gpu"
-                ? t("profile.tipVisionGpu")
-                : t("profile.tipVisionDynamic"),
+              : t("profile.tipVisionDynamic"),
           })}
         >
-          {selected?.basaltVision === "cpu" ? "Vision·CPU" : selected?.basaltVision === "gpu" ? "Vision·GPU" : "Vision"}
+          {selected?.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
         </span>
       )}
       {model.tags?.map((tag) => (
@@ -754,12 +752,10 @@ function ModelRow({ model, profiles, engines, activeEngineId, selectedProfileId,
             title={t("profile.tipVision", {
               value: selected?.basaltVision === "cpu"
                 ? t("profile.tipVisionCpu")
-                : selected?.basaltVision === "gpu"
-                  ? t("profile.tipVisionGpu")
-                  : t("profile.tipVisionDynamic"),
+                : t("profile.tipVisionDynamic"),
             })}
           >
-            {selected?.basaltVision === "cpu" ? "Vision·CPU" : selected?.basaltVision === "gpu" ? "Vision·GPU" : "Vision"}
+            {selected?.basaltVision === "cpu" ? "Vision·CPU" : "Vision"}
           </span>
         )}
         {model.tags?.map((tag) => (

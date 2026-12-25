@@ -3,7 +3,7 @@ import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
 import { isNgramAuxFile, parseSplitShardName } from "../components/explore/vramFit";
-import { findSplitGroup, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, removeLocalFile, revealInFolder } from "../tauri";
+import { findSplitGroup, getGpuVramStatus, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, removeLocalFile, revealInFolder } from "../tauri";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, DownloadErrorCode, DownloadErrorPayload, ModelAsset, ModelDownloadProgress } from "../types";
 import { ACCENTS, fileName, parseQuantization } from "../utils";
 import type { AppendLog, PersistConfig, Translate } from "./types";
@@ -197,6 +197,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
             const meta = await inspectGguf(splitGroup.primaryPath).catch(() => null);
             if (meta && (meta.architecture || meta.quantization || meta.parameters)) {
               const hardware = await getHardwareInfo().catch(() => null);
+              const vramStatus = await getGpuVramStatus().catch(() => null);
               const auto = buildAutoProfiles(
                 meta.blockCount > 0 && meta.weightsBytes > 0
                   ? {
@@ -207,10 +208,15 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
                       contextLength: meta.contextLength,
                       weightsBytes: meta.weightsBytes,
                       pleTableBytes: meta.pleTableBytes,
+                      architecture: meta.architecture,
+                      slidingLayerCount: meta.slidingLayerCount,
+                      slidingWindowSize: meta.slidingWindowSize,
+                      drafterBytes: meta.drafterBytes,
                     }
                   : null,
                 {
                   vramMb: hardware?.vramTotalMb ?? 0,
+                  vramFreeMb: vramStatus?.freeMb ?? undefined,
                   cpuThreads: hardware?.cpuThreads ?? 0,
                   systemRamMb: hardware?.systemRamMb ?? 0,
                   nvfp4Supported: nvfp4SupportedOf(hardware ?? {}),
@@ -258,13 +264,14 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
       }
 
       const ext = (path.split(".").pop() || "FILE").toUpperCase();
-      const meta = await inspectGguf(targetPath).catch(() => ({ architecture: "", parameters: "", quantization: "", blockCount: 0, attentionLayerCount: 0, headCount: 0, headCountKv: 0, headDim: 0, contextLength: 0, weightsBytes: 0, pleTableBytes: 0 }));
+      const meta = await inspectGguf(targetPath).catch(() => ({ architecture: "", parameters: "", quantization: "", blockCount: 0, attentionLayerCount: 0, headCount: 0, headCountKv: 0, headDim: 0, contextLength: 0, weightsBytes: 0, pleTableBytes: 0, slidingLayerCount: 0, slidingWindowSize: 0, drafterBytes: 0 }));
       const paramMatch = targetPath.match(/\d+(?:\.\d+)?B/i)?.[0]?.toUpperCase();
       const parameters = meta.parameters || paramMatch || "—";
       // 文件头首个张量常是 Q6_K 输出层，K-quant 文件会被标错，文件名更能代表整体量化
       const nameQuant = parseQuantization(targetPath, "");
       // 入库即用智能推荐生成三档预设；估算不出来（读不到头信息 / 无显存 / 缺引擎）退回默认的均衡配置
       const hardware = await getHardwareInfo().catch(() => null);
+      const vramStatus = await getGpuVramStatus().catch(() => null);
       const auto = buildAutoProfiles(
         meta.blockCount > 0 && meta.weightsBytes > 0
           ? {
@@ -275,10 +282,15 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
               contextLength: meta.contextLength,
               weightsBytes: meta.weightsBytes,
               pleTableBytes: meta.pleTableBytes,
+              architecture: meta.architecture,
+              slidingLayerCount: meta.slidingLayerCount,
+              slidingWindowSize: meta.slidingWindowSize,
+              drafterBytes: meta.drafterBytes,
             }
           : null,
         {
           vramMb: hardware?.vramTotalMb ?? 0,
+          vramFreeMb: vramStatus?.freeMb ?? undefined,
           cpuThreads: hardware?.cpuThreads ?? 0,
           systemRamMb: hardware?.systemRamMb ?? 0,
           nvfp4Supported: nvfp4SupportedOf(hardware ?? {}),

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
 import { parseSplitShardName } from "../components/explore/vramFit";
-import { deleteRegisteredModelFiles, findSplitGroup, getHardwareInfo, inspectGguf, linkSplitShard, preparePleMount, splitInfoFromGroup, unlinkSplitShard } from "../tauri";
+import { deleteRegisteredModelFiles, findSplitGroup, getGpuVramStatus, getHardwareInfo, inspectGguf, linkSplitShard, preparePleMount, splitInfoFromGroup, unlinkSplitShard } from "../tauri";
 import type { LinkSplitShardResult, PickedFile, UnlinkSplitShardResult } from "../tauri";
 import type { AppConfig, ModelAsset, Profile, ServerStatus } from "../types";
 import { ACCENTS, fileName, modelTitle, parseQuantization } from "../utils";
@@ -108,7 +108,9 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
       }
     }
     if (!fresh.length && !mergedById.size) return setToast(t("toast.alreadyInLibrary"));
-    const hardware = fresh.length ? await getHardwareInfo().catch(() => null) : null;
+    const [hardware, vramStatus] = fresh.length
+      ? await Promise.all([getHardwareInfo().catch(() => null), getGpuVramStatus().catch(() => null)])
+      : [null, null];
     const vramMb = hardware?.vramTotalMb ?? 0;
     const additions: ModelAsset[] = [];
     const processed = new Set<string>();
@@ -184,6 +186,9 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
         contextLength: 0,
         weightsBytes: 0,
         pleTableBytes: 0,
+        slidingLayerCount: 0,
+        slidingWindowSize: 0,
+        drafterBytes: 0,
       }));
 
       // 文件头首个张量常是 Q6_K 输出层，K-quant 文件会被标错，文件名更能代表整体量化
@@ -199,10 +204,15 @@ export function useModelLibrary({ config, configReady, status, persist, setToast
               contextLength: meta.contextLength,
               weightsBytes: meta.weightsBytes,
               pleTableBytes: meta.pleTableBytes,
+              architecture: meta.architecture,
+              slidingLayerCount: meta.slidingLayerCount,
+              slidingWindowSize: meta.slidingWindowSize,
+              drafterBytes: meta.drafterBytes,
             }
           : null,
         {
           vramMb,
+          vramFreeMb: vramStatus?.freeMb ?? undefined,
           cpuThreads: hardware?.cpuThreads ?? 0,
           systemRamMb: hardware?.systemRamMb ?? 0,
           nvfp4Supported: nvfp4SupportedOf(hardware ?? {}),

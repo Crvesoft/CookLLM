@@ -1,6 +1,6 @@
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "./data";
 import type { Translate } from "./hooks/types";
-import { applyBasaltEstimate, estimateBasaltTiers } from "./basaltEstimator";
+import { applyBasaltEstimate, estimateBasaltTiers, isMuseBasalt } from "./basaltEstimator";
 import { applyNinferEstimate, estimateNinferTiers, type NinferEngineKind } from "./ninferEstimator";
 import { type PolystrataEngineKind } from "./polystrataEstimator";
 import { applyEstimate, canEstimate, estimateTiers, type EstimateTier, type GgufCapacity } from "./profileEstimator";
@@ -92,7 +92,7 @@ export interface AutoProfileOutcome {
 /** 模型入库时的智能预设生成：GGUF / NINFER / BASALT 共用，估算不出来时由调用方退回默认预设 */
 export function buildAutoProfiles(
   capacity: GgufCapacity | null,
-  hardware: { vramMb: number; cpuThreads: number; systemRamMb?: number; nvfp4Supported?: boolean },
+  hardware: { vramMb: number; vramFreeMb?: number; cpuThreads: number; systemRamMb?: number; nvfp4Supported?: boolean },
   t: Translate,
   options: { isNinfer?: boolean; isBasalt?: boolean; engines?: LlamaEngine[] },
 ): AutoProfileOutcome | null {
@@ -101,12 +101,13 @@ export function buildAutoProfiles(
     const picked = pickBasaltEngine(options.engines ?? []);
     const tiers = estimateBasaltTiers(capacity, { ...hardware });
     if (!tiers.length) return null;
+    const muse = isMuseBasalt(capacity);
     const profiles = tiers.map((estimate) => applyBasaltEstimate(
       DEFAULT_BASALT_PROFILES[0],
       estimate,
       uid("profile"),
       autoProfileName("basalt", t(tierKey(estimate.tier, "name"))),
-      t(`autoProfile.basaltTier.${estimate.tier}.desc` as Parameters<Translate>[0]),
+      t(`autoProfile.${muse ? "basaltMuseTier" : "basaltTier"}.${estimate.tier}.desc` as Parameters<Translate>[0]),
       picked?.id,
     ));
     const preferred = profiles[tiers.findIndex((estimate) => estimate.tier === "balanced")] ?? profiles[0];

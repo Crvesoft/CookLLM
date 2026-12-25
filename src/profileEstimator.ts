@@ -13,11 +13,21 @@ export interface GgufCapacity {
   weightsBytes: number;
   /** Basalt 专属：PLE / Engram n-gram 嵌入表实际字节数（0 表示无表，undefined 表示未知） */
   pleTableBytes?: number;
+  /** 模型架构标识（来自模型头 meta，如 "Muse Glimmer" / "Qwen4Exp"），用于按架构选择估算策略 */
+  architecture?: string;
+  /** 滑动窗口注意力层数（Muse Glimmer：39 层窗口 + 13 层全局，窗口层使用固定 ring） */
+  slidingLayerCount?: number;
+  /** 滑动窗口大小（tokens） */
+  slidingWindowSize?: number;
+  /** Basalt Muse 专属：DFlash 2 草稿器权重字节数（已包含在 weightsBytes 内） */
+  drafterBytes?: number;
 }
 
 export interface EstimatorHardware {
   /** 可用显存（MiB），0 表示未知 */
   vramMb: number;
+  /** 当前系统空闲显存（MiB，来自 nvidia-smi / NVML）；缺省表示未知 */
+  vramFreeMb?: number;
   /** 逻辑 CPU 线程数，0 表示未知 */
   cpuThreads: number;
   /** 系统内存（MiB），KVMem 用它决定 Host KV 配额，0/缺省表示未知 */

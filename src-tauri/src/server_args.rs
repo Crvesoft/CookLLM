@@ -674,13 +674,29 @@ fn is_basalt_q4_removed_model(model_arch: &str, model_path: &str) -> bool {
         || hint.contains("qwen38")
 }
 
-/// 规范化 Basalt `--kv` 格式：v0.8.0 起 Qwen4-35B-A3B 与 Flash-Next 移除 `q4_0`（原为 `nvfp4` 别名），自动映射为 `nvfp4` 防拒启。
+/// 判断是否为 Basalt Muse Glimmer 1.5（稠密模型，不支持专家卸载 / 弹性 KV / 显式 --drafter / 数值 --kv-resident）
+fn is_basalt_muse_model(model_arch: &str, model_path: &str) -> bool {
+    let hint = format!("{model_arch} {model_path}").to_ascii_lowercase();
+    hint.contains("museglimmer") || hint.contains("muse glimmer") || hint.contains("muse-glimmer") || hint.contains("muse_glimmer")
+}
+
+/// 规范化 Basalt `--kv` 格式：
+/// - v0.8.0 起 Qwen4-35B-A3B 与 Flash-Next 移除 `q4_0`（原为 `nvfp4` 别名），自动映射为 `nvfp4` 防拒启；
+/// - Muse Glimmer 1.5 仅接受 `fp16` / `fp8` / `int8` / `nvfp4`（官方推荐 int8），旧的 q4_0/k8v4/k8v5 分别归一到 nvfp4/int8。
 fn resolve_basalt_kv_type(raw_kv: Option<&str>, model_arch: &str, model_path: &str) -> String {
     let normalized = raw_kv
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "int8".to_string());
+    if is_basalt_muse_model(model_arch, model_path) {
+        return match normalized.as_str() {
+            "fp16" | "fp8" | "int8" | "nvfp4" => normalized,
+            "q4_0" | "q4" => "nvfp4".to_string(),
+            "k8v4" | "k8v5" => "int8".to_string(),
+            _ => "int8".to_string(),
+        };
+    }
     if normalized == "q4_0" && is_basalt_q4_removed_model(model_arch, model_path) {
         "nvfp4".to_string()
     } else {
@@ -688,17 +704,32 @@ fn resolve_basalt_kv_type(raw_kv: Option<&str>, model_arch: &str, model_path: &s
     }
 }
 
-/// 解析 Basalt 视觉模式：`gpu` 常驻映射为模型所在 GPU 编号（`--vision <N>`，独立 sidecar 常驻显存）；
-/// 纯数字字符串直通（兼容旧的手填配置）；其余保持 dynamic / off / cpu，空值或非法值回退 dynamic。
-fn resolve_basalt_vision(raw_vision: Option<&str>, gpu_index: u32) -> String {
+/// 解析 Basalt 视觉模式：仅支持 dynamic / off / cpu；
+/// 已下线的 GPU 常驻（旧的 `gpu` / `resident` / 纯数字编号）统一回退 dynamic，空值或非法值同样回退 dynamic。
+fn resolve_basalt_vision(raw_vision: Option<&str>) -> String {
     match raw_vision.map(str::trim) {
-        Some("gpu") | Some("resident") => gpu_index.to_string(),
-        Some(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) => s.to_string(),
-        Some("dynamic") => "dynamic".to_string(),
         Some("off") => "off".to_string(),
         Some("cpu") => "cpu".to_string(),
         _ => "dynamic".to_string(),
     }
+}
+
+/// 引擎内编码视觉的架构（Muse Glimmer / Hy4-flash / Gemma 4）只支持 `--vision dynamic` 或 off，
+/// 传 cpu 或 GPU 编号会被引擎拒绝；这里统一收敛到 dynamic，避免按旧模型配置启动失败。
+fn is_basalt_dynamic_only_vision_model(model_arch: &str, model_path: &str) -> bool {
+    let hint = format!("{model_arch} {model_path}").to_ascii_lowercase();
+    is_basalt_muse_model(model_arch, model_path)
+        || hint.contains("hy4")
+        || hint.contains("gemma")
+}
+fn resolve_basalt_vision_for_model(raw_vision: Option<&str>, model_arch: &str, model_path: &str) -> String {
+    if is_basalt_dynamic_only_vision_model(model_arch, model_path) {
+        return match raw_vision.map(str::trim) {
+            Some("off") => "off".to_string(),
+            _ => "dynamic".to_string(),
+        };
+    }
+    resolve_basalt_vision(raw_vision)
 }
 
 /// 探测 Basalt 安装目录是否支持指定服务端配置键：
@@ -1071,17 +1102,8 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
 
         let kv_val = resolve_basalt_kv_type(profile.kv_dtype.as_deref(), &model.architecture, &model_path);
         let gpu_index = profile.device_index.unwrap_or(0);
-        let vision_val = resolve_basalt_vision(profile.basalt_vision.as_deref(), gpu_index);
-        if vision_val.chars().all(|c| c.is_ascii_digit()) {
-            let vision_exe = exe_dir.join(format!("basalt-vision{}", std::env::consts::EXE_SUFFIX));
-            if !vision_exe.is_file() {
-                return Err(format!(
-                    "已选择 Basalt GPU 常驻视觉（--vision {vision_val}），但未找到视觉编码器：{}。请确认 Basalt 目录包含 basalt-vision{}，或改用「按需动态」/「关闭」视觉。",
-                    vision_exe.display(),
-                    std::env::consts::EXE_SUFFIX
-                ));
-            }
-        }
+        let is_muse = is_basalt_muse_model(&model.architecture, &model_path);
+        let vision_val = resolve_basalt_vision_for_model(profile.basalt_vision.as_deref(), &model.architecture, &model_path);
         let max_running = profile.parallel.clamp(1, 64);
         let max_context = profile.context_size.max(1024);
         let vram_reserve = profile
@@ -1153,40 +1175,52 @@ pub(crate) fn build_server_launch(app: &AppHandle, model_id: &str, profile_id: &
 
         // 将可能随架构变化的引擎开关放在顶层 engine 中，Basalt 会自动忽略不适用于当前架构的字段而不报错；
         // 未显式开启或设为 0/auto 的高级参数一律省略，交给引擎内置自适应默认值（避免误传 ple-row-cache=0 禁用缓存）。
-        let mut engine_obj = serde_json::json!({
-            "expert-profile-save": ep_save_path,
-        });
-        if explicit_resident_experts {
+        let mut engine_obj = if is_muse {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({
+                "expert-profile-save": ep_save_path,
+            })
+        };
+        if !is_muse && explicit_resident_experts {
             engine_obj["resident-experts"] = serde_json::json!(true);
         }
         if let Some(vr) = vram_reserve {
             engine_obj["vram-reserve-mib"] = serde_json::json!(vr);
         }
-        if let Some(mode) = ple_io {
-            engine_obj["ple-io"] = serde_json::json!(mode);
-        }
-        if ple_io != Some("ram") {
-            if let Some(rc) = ple_row_cache {
-                engine_obj["ple-row-cache"] = serde_json::json!(rc);
+        if !is_muse {
+            if let Some(mode) = ple_io {
+                engine_obj["ple-io"] = serde_json::json!(mode);
             }
-        }
-        if let Some(bg) = resident_budget_gib {
-            engine_obj["resident-budget-gib"] = serde_json::json!(bg);
-        }
-        if let Some(pw) = pool_workers {
-            engine_obj["pool-workers"] = serde_json::json!(pw);
-        }
-        if let Some(kv_res) = profile.basalt_kv_resident {
-            if kv_res >= 20_480 && kv_res < max_context {
-                engine_obj["kv-resident"] = serde_json::json!(kv_res);
+            if ple_io != Some("ram") {
+                if let Some(rc) = ple_row_cache {
+                    engine_obj["ple-row-cache"] = serde_json::json!(rc);
+                }
+            }
+            if let Some(bg) = resident_budget_gib {
+                engine_obj["resident-budget-gib"] = serde_json::json!(bg);
+            }
+            if let Some(pw) = pool_workers {
+                engine_obj["pool-workers"] = serde_json::json!(pw);
+            }
+            // Muse 的 --kv-resident 只接受 host/auto，数值 N 会被拒绝；宁可不传，使用默认全显存 KV
+            if let Some(kv_res) = profile.basalt_kv_resident {
+                if kv_res >= 20_480 && kv_res < max_context {
+                    engine_obj["kv-resident"] = serde_json::json!(kv_res);
+                }
             }
         }
         let drafter_mode = profile.basalt_drafter.as_deref().unwrap_or("auto");
+        // --drafter 仅 Qwen4-35B-A3B 支持（flags.toml models = ["qwen4exp"]），其他架构只允许通过 --spec 控制开关/窗口
+        let explicit_drafter_supported = {
+            let hint = format!("{} {}", model.architecture, model_path).to_ascii_lowercase();
+            hint.contains("qwen4")
+        };
         match drafter_mode {
             "off" => {
                 engine_obj["spec"] = serde_json::json!(0);
             }
-            "dflash2" | "mtp" | "dmtp" => {
+            "dflash2" | "mtp" | "dmtp" if explicit_drafter_supported => {
                 engine_obj["drafter"] = serde_json::json!(drafter_mode);
                 if let Some(sp) = profile.basalt_spec {
                     engine_obj["spec"] = serde_json::json!(sp);
@@ -3078,22 +3112,45 @@ fn resolve_kvmem_poly_elastic_headroom(supports_dmtp: bool) -> &'static str {
 mod tests {
     use super::{
         basalt_supports_config_key, build_polystrata_vision_config, collect_polystrata_lib_dirs,
-        find_polystrata_dmtp_dir, resolve_basalt_kv_type, resolve_basalt_vision, resolve_kvmem_poly_drafts,
+        find_polystrata_dmtp_dir, resolve_basalt_kv_type, resolve_basalt_vision,
+        resolve_basalt_vision_for_model, resolve_kvmem_poly_drafts,
         resolve_kvmem_poly_elastic_headroom, resolve_polystrata_draft_vocab_file,
     };
     use std::fs;
 
     #[test]
-    fn basalt_vision_gpu_resident_maps_to_gpu_number() {
-        assert_eq!(resolve_basalt_vision(Some("gpu"), 0), "0");
-        assert_eq!(resolve_basalt_vision(Some("gpu"), 2), "2");
-        assert_eq!(resolve_basalt_vision(Some("resident"), 1), "1");
-        assert_eq!(resolve_basalt_vision(Some("0"), 1), "0");
-        assert_eq!(resolve_basalt_vision(Some("dynamic"), 0), "dynamic");
-        assert_eq!(resolve_basalt_vision(Some("off"), 0), "off");
-        assert_eq!(resolve_basalt_vision(Some("cpu"), 0), "cpu");
-        assert_eq!(resolve_basalt_vision(None, 0), "dynamic");
-        assert_eq!(resolve_basalt_vision(Some("invalid"), 0), "dynamic");
+    fn basalt_vision_gpu_resident_option_removed() {
+        // GPU 常驻视觉选项已下线，旧配置里的 gpu / resident / 数字编号统一回退 dynamic
+        assert_eq!(resolve_basalt_vision(Some("gpu")), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("resident")), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("0")), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("2")), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("dynamic")), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("off")), "off");
+        assert_eq!(resolve_basalt_vision(Some("cpu")), "cpu");
+        assert_eq!(resolve_basalt_vision(None), "dynamic");
+        assert_eq!(resolve_basalt_vision(Some("invalid")), "dynamic");
+    }
+
+    #[test]
+    fn basalt_muse_kv_and_vision_adapt_to_engine_rules() {
+        // Muse 官方仅接受 fp16/fp8/int8/nvfp4；旧预设的 q4_0/k8v4/k8v5 自动归一，未知值回退 int8
+        assert_eq!(resolve_basalt_kv_type(Some("int8"), "Muse Glimmer", "Muse-Glimmer-1.5-30B.basalt"), "int8");
+        assert_eq!(resolve_basalt_kv_type(Some("fp8"), "Muse Glimmer", ""), "fp8");
+        assert_eq!(resolve_basalt_kv_type(Some("q4_0"), "Muse Glimmer", ""), "nvfp4");
+        assert_eq!(resolve_basalt_kv_type(Some("k8v4"), "Muse Glimmer", ""), "int8");
+        assert_eq!(resolve_basalt_kv_type(Some("k8v5"), "Muse Glimmer", ""), "int8");
+        assert_eq!(resolve_basalt_kv_type(Some("weird"), "Muse Glimmer", ""), "int8");
+        // Muse 引擎内编码视觉只支持 dynamic / off，gpu / cpu / 数值统一收敛为 dynamic
+        assert_eq!(resolve_basalt_vision_for_model(Some("gpu"), "Muse Glimmer", ""), "dynamic");
+        assert_eq!(resolve_basalt_vision_for_model(Some("cpu"), "Muse Glimmer", ""), "dynamic");
+        assert_eq!(resolve_basalt_vision_for_model(Some("0"), "Muse Glimmer", ""), "dynamic");
+        assert_eq!(resolve_basalt_vision_for_model(Some("off"), "Muse Glimmer", ""), "off");
+        assert_eq!(resolve_basalt_vision_for_model(Some("dynamic"), "Muse Glimmer", ""), "dynamic");
+        // 其它模型同样不再支持 GPU 编号，保留 dynamic / off / cpu
+        assert_eq!(resolve_basalt_vision_for_model(Some("gpu"), "Qwen4Exp", ""), "dynamic");
+        assert_eq!(resolve_basalt_vision_for_model(Some("cpu"), "Qwen4Exp", ""), "cpu");
+        assert_eq!(resolve_basalt_vision_for_model(Some("off"), "Qwen4Exp", ""), "off");
     }
 
     #[test]
