@@ -291,6 +291,12 @@ export function splitInfoFromGroup(group: DetectedSplitGroup): ModelSplitInfo {
   };
 }
 
+/** 列出与给定文件同目录的普通文件路径（前端按文件名匹配 mmproj / 草稿等附属文件） */
+export async function findAuxSiblings(path: string): Promise<string[]> {
+  if (!isTauri()) return [];
+  return invoke<string[]>("find_aux_siblings", { path }).catch(() => []);
+}
+
 /** 探测指定路径是否为分卷 GGUF 模型，并自动收集同目录下所有分卷文件与缺失情况（传入 plePath 时将外置 PLE 文件体积并入 totalBytes） */
 export async function findSplitGroup(path: string, plePath?: string | null): Promise<DetectedSplitGroup | null> {
   if (!isTauri()) return null;

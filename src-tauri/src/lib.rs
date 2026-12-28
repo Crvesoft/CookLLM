@@ -1392,6 +1392,40 @@ fn ninfer_text_weights(value: &serde_json::Value) -> u64 {
     total
 }
 
+/// 列出与给定文件同目录的普通文件（供前端按文件名匹配 mmproj / 草稿等附属文件自动挂载）
+#[tauri::command]
+async fn find_aux_siblings(path: String) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = Path::new(&path).parent()?;
+        let mut files = Vec::new();
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let entry_path = entry.path();
+                if !entry_path.is_file() {
+                    continue;
+                }
+                let lower = entry_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if lower.ends_with(".part")
+                    || lower.ends_with(".part.json")
+                    || lower.ends_with(".part.json.tmp")
+                    || lower.ends_with(".part.done")
+                {
+                    continue;
+                }
+                files.push(entry_path.to_string_lossy().to_string());
+            }
+        }
+        Some(files)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
 #[tauri::command]
 async fn find_split_group(path: String, ple_path: Option<String>) -> Option<DetectedSplitGroup> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -3483,7 +3517,7 @@ pub fn run() {
             react_mounted_ms: None,
             reported: false,
         })))
-        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, engine_updates::check_official_engine_update, engine_updates::install_or_update_official_engine, engine_updates::cancel_official_engine_update, engine_updates::inspect_engine_env, engine_updates::launch_engine_env_init, engine_updates::pick_official_engine_install_dir, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, app_update::schedule_app_update_on_exit, app_update::cancel_scheduled_app_update, process::read_ninfer_request_log, process::fetch_engine_metrics, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::download_dflash2_drafter, convert_ninfer::cancel_dflash2_download, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files, config::link_split_shard, config::unlink_split_shard, config::prepare_ple_mount, config::find_split_shard_candidates])
+        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, engine_updates::check_official_engine_update, engine_updates::install_or_update_official_engine, engine_updates::cancel_official_engine_update, engine_updates::inspect_engine_env, engine_updates::launch_engine_env_init, engine_updates::pick_official_engine_install_dir, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, app_update::schedule_app_update_on_exit, app_update::cancel_scheduled_app_update, process::read_ninfer_request_log, process::fetch_engine_metrics, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, find_aux_siblings, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::download_dflash2_drafter, convert_ninfer::cancel_dflash2_download, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files, config::link_split_shard, config::unlink_split_shard, config::prepare_ple_mount, config::find_split_shard_candidates])
         .setup(|app| {
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()

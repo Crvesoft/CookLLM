@@ -180,7 +180,7 @@ export default function App() {
     }
   }, [toggleScheduleOnExit, setToast, setAppUpdateDialogOpen, t]);
   const {
-    downloads, modelProgress, diskUsage, justImportedIds,
+    downloads, modelProgress, diskUsage, justImportedIds, refreshDiskUsage,
     handleModelDownload, handlePauseTask, handleResumeTasks, handlePauseTasks,
     handleClearDone, handleCancelTask, handleDeleteTask, deleteTasksImpl,
     handleRetry, handleReveal,
@@ -622,7 +622,7 @@ export default function App() {
     <div className={cn("workspace", isDockPage && "dock-mode")}><Topbar page={page} status={status} abnormal={serviceAbnormal} busy={busy} serviceStarting={serviceStarting} onToggleService={handleToggleTopbarService} models={config.models} modelId={quickModelId || config.preferredModelId || config.models[0]?.id || ""} onSelectModel={setQuickModelId} zenMode={zenMode} onToggleZenMode={handleToggleZenMode} /><main className="main-content">
       {page === "models" && <ModelsPage config={config} models={filteredModels} status={status} selectedProfiles={selectedProfiles} busy={busy} serviceStarting={serviceStarting} startingModelId={startingModelId} query={query} onQuery={setQuery} onAddModel={openImport} onSelectProfile={handleSelectModelProfile} onStart={handleStart} onStop={handleStop} onEditProfile={handleEditModelProfile} onAddProfile={handleAddModelProfile} onRenameModel={renameModel} onUpdateModelTags={updateModelTags} onSetDefaultModel={setDefaultModel} onLinkSplitShard={linkModelSplitShard} onUnlinkSplitShard={unlinkModelSplitShard} onSetModelPlePath={setModelPlePath} onOpenProfiles={handleOpenProfiles} menuModelId={menuModelId} onMenuModel={setMenuModelId} onRemoveModel={removeModel} onReorderModel={reorderModels} onDeleteMultipleModels={removeMultipleModels} justImportedIds={justImportedIds} onToast={setToast} />}
       <Suspense fallback={null}>
-        {exploreMounted && <ExplorePage visible={page === "explore"} config={config} onPersist={persist} onToast={setToast} onLog={appendLog} diskUsage={diskUsage} onDownload={handleModelDownload} activeDownloads={downloads} progressMap={modelProgress} onPauseTask={handlePauseTask} onResumeTasks={handleResumeTasks} onPauseTasks={handlePauseTasks} onClearDone={handleClearDone} onCancelTask={handleCancelTask} onDeleteTask={handleDeleteTask} onDeleteTasks={deleteTasksImpl} onRetry={handleRetry} onReveal={handleReveal} onGoSettings={handleGoSettings} />}
+        {exploreMounted && <ExplorePage visible={page === "explore"} config={config} onPersist={persist} onToast={setToast} onLog={appendLog} diskUsage={diskUsage} onRefreshDiskUsage={refreshDiskUsage} onDownload={handleModelDownload} activeDownloads={downloads} progressMap={modelProgress} onPauseTask={handlePauseTask} onResumeTasks={handleResumeTasks} onPauseTasks={handlePauseTasks} onClearDone={handleClearDone} onCancelTask={handleCancelTask} onDeleteTask={handleDeleteTask} onDeleteTasks={deleteTasksImpl} onRetry={handleRetry} onReveal={handleReveal} onGoSettings={handleGoSettings} />}
         {page === "profiles" && <ProfilesPage models={config.models} engines={config.engines} activeEngineId={config.activeEngineId} onEdit={(modelId, profile) => setProfileEditing({ modelId, profile })} onDelete={deleteProfile} onDuplicate={duplicateProfile} onSetDefault={setDefaultProfile} onReorderProfile={reorderProfiles} onDeleteProfiles={deleteMultipleProfiles} onCreateProfiles={createProfiles} />}
       </Suspense>
       {/* 会话页保持常驻（隐藏而非卸载）：切换菜单不销毁内嵌 WebUI，回来时无需从聊天记录重新进入；WebUI 始终填满 Dock 下全部剩余高度 */}

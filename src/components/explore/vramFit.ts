@@ -1,6 +1,6 @@
 import type { MessageKey } from "../../i18n";
 import type { GpuVramStatus, HardwareInfo } from "../../tauri";
-import type { HfFile } from "../../types";
+import type { HfFile, Profile } from "../../types";
 
 export type ExploreVramLevel = "fit" | "tight" | "partial" | "exceed" | "aux";
 
@@ -85,6 +85,74 @@ export function isDraftAuxFile(name: string): boolean {
   if (!lower.endsWith(".gguf") && !lower.endsWith(".ninfer") && !lower.endsWith(".basalt")) return false;
   const base = lower.split(/[\\/]/).pop() || lower;
   return /^(mtp|dspark|dflash\d?|draft)[-_]/i.test(base);
+}
+
+const DRAFT_SPEC_RE = /^(dflash\d?|dspark)[-_]/i;
+const DRAFT_SIMPLE_RE = /^(mtp|draft)[-_]/i;
+
+/** 草稿文件对应的投机采样模式：DFlash 家族走 dflash，传统外置 / MTP GGUF 走 draft */
+export function draftSpecModeForAux(name: string): "dflash" | "draft" | null {
+  const base = name.toLowerCase().split(/[\\/]/).pop() || name.toLowerCase();
+  if (DRAFT_SPEC_RE.test(base)) return "dflash";
+  if (DRAFT_SIMPLE_RE.test(base)) return "draft";
+  return null;
+}
+
+function stemTokens(name: string): string[] {
+  const base = (name.split(/[\\/]/).pop() || name).replace(/\.[^.\\/]+$/, "");
+  return base.toLowerCase().split(/[-_.\s]+/).filter(Boolean);
+}
+
+/** 统计主模型与附属文件去掉类型标记后的公共词缀长度（量化后缀不同不影响匹配） */
+function auxMatchScore(mainPath: string, auxPath: string, kind: "mmproj" | "draft"): number {
+  const mainTokens = stemTokens(mainPath);
+  let auxTokens = stemTokens(auxPath);
+  if (kind === "mmproj") {
+    const idx = auxTokens.indexOf("mmproj");
+    if (idx >= 0) auxTokens = auxTokens.filter((_, i) => i !== idx);
+  } else if (auxTokens.length && (DRAFT_SPEC_RE.test(auxTokens[0] + "-") || DRAFT_SIMPLE_RE.test(auxTokens[0] + "-"))) {
+    auxTokens = auxTokens.slice(1);
+  }
+  let score = 0;
+  while (score < Math.min(mainTokens.length, auxTokens.length) && mainTokens[score] === auxTokens[score]) score++;
+  return score;
+}
+
+/** 在同目录候选中挑选与主模型最匹配的附属文件（mmproj / 草稿）；无足够共同词缀时返回 null */
+export function matchAuxSibling(mainPath: string, candidates: string[], kind: "mmproj" | "draft"): string | null {
+  const mainTokens = stemTokens(mainPath);
+  const need = Math.min(3, mainTokens.length);
+  let best: string | null = null;
+  let bestScore = need - 1;
+  for (const candidate of candidates) {
+    if (candidate.toLowerCase() === mainPath.toLowerCase()) continue;
+    const base = candidate.split(/[\\/]/).pop() || candidate;
+    if (kind === "mmproj" ? !isMmprojAuxFile(base) : !isDraftAuxFile(base)) continue;
+    const score = auxMatchScore(mainPath, candidate, kind);
+    if (score >= need && (score > bestScore || (score === bestScore && best !== null && candidate.toLowerCase() < best.toLowerCase()))) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/** 把同目录附属文件挂到预设上：仅补空字段，不覆盖已手动设置的路径与投机模式 */
+export function applyAuxMountToProfile(profile: Profile, auxPath: string, kind: "mmproj" | "draft"): Profile {
+  if (kind === "mmproj") {
+    if (profile.mmprojPath?.trim()) return profile;
+    return { ...profile, mmprojPath: auxPath };
+  }
+  if (profile.mtpDraftPath?.trim() || profile.mtp || (profile.specType && profile.specType !== "none")) return profile;
+  const mode = draftSpecModeForAux(auxPath);
+  if (!mode) return profile;
+  return {
+    ...profile,
+    mtpDraftPath: auxPath,
+    specType: mode,
+    mtp: false,
+    ...(mode === "dflash" ? { specDraftNMax: 4 } : {}),
+  };
 }
 
 /** 判断是否为可直接加载的主模型权重文件（用于弹窗内「主权重 / 附属组件」分组） */

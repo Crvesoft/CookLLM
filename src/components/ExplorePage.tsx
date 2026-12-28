@@ -50,6 +50,8 @@ interface Props {
   onToast: (message: string) => void;
   onLog: (line: string, stream?: "stdout" | "stderr" | "system") => void;
   diskUsage: DiskUsage | null;
+  /** 重新读取磁盘可用空间（页面可见 / 文件弹窗打开及停留期间定时刷新） */
+  onRefreshDiskUsage: () => void;
   onDownload: (repo: string, file: string, sizeBytes: number, source?: CommunitySource) => void;
   activeDownloads: ActiveDownload[];
   progressMap: Record<string, ModelDownloadProgress>;
@@ -389,6 +391,19 @@ const ExplorePage = memo(function ExplorePage(props: Props) {
     }
   };
   const openFiles = useCallback((model: HfModel) => openFilesRef.current(model), []);
+
+  // 进入社区探索页时刷新一次磁盘空间（期间用户可能在其他程序里清理过文件）
+  useEffect(() => {
+    if (props.visible) props.onRefreshDiskUsage();
+  }, [props.visible, props.onRefreshDiskUsage]);
+
+  // 文件弹窗打开期间定时刷新剩余空间与进度条，保证外部删除文件后无需重启即可看到最新值
+  useEffect(() => {
+    if (!modalModel) return;
+    props.onRefreshDiskUsage();
+    const timer = window.setInterval(() => props.onRefreshDiskUsage(), 3000);
+    return () => window.clearInterval(timer);
+  }, [modalModel, props.onRefreshDiskUsage]);
 
   const diskGuard = (sizeBytes: number): boolean => {
     if (!props.diskUsage || sizeBytes <= 0) return true;

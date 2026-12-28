@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { DEFAULT_BASALT_PROFILES, DEFAULT_NINFER_PROFILES, DEFAULT_PROFILES, uid } from "../data";
 import { buildAutoProfiles, nvfp4SupportedOf, pickBasaltEngine } from "../autoProfiles";
-import { isNgramAuxFile, parseSplitShardName } from "../components/explore/vramFit";
-import { findSplitGroup, getGpuVramStatus, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, removeLocalFile, revealInFolder } from "../tauri";
+import { applyAuxMountToProfile, isDraftAuxFile, isMmprojAuxFile, isNgramAuxFile, matchAuxSibling, parseSplitShardName } from "../components/explore/vramFit";
+import { findAuxSiblings, findSplitGroup, getGpuVramStatus, getHardwareInfo, getModelsDir, hfCancelDownload, hfClearDownload, hfDownload, hfDownloadUrl, hfPauseDownload, inspectGguf, isTauri, msDownload, onModelDownloadProgress, removeLocalFile, revealInFolder } from "../tauri";
+import type { Profile } from "../types";
 import type { ActiveDownload, AppConfig, CommunitySource, DiskUsage, DownloadErrorCode, DownloadErrorPayload, ModelAsset, ModelDownloadProgress } from "../types";
 import { ACCENTS, fileName, parseQuantization } from "../utils";
 import type { AppendLog, PersistConfig, Translate } from "./types";
@@ -67,6 +68,17 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
   const pauseRequestedRef = useRef<Set<string>>(new Set());
   const cancelledTaskIdsRef = useRef<Set<string>>(new Set());
 
+  /** 重新读取模型存储目录的实时可用空间（外部删文件 / 断点清理 / 下载完成后都会变化，不能只靠启动时读一次） */
+  const refreshDiskUsage = useCallback(() => {
+    if (!isTauri()) return;
+    void getModelsDir().then((usage) => { if (usage) setDiskUsage(usage); }).catch(() => undefined);
+  }, []);
+
+  /** 删除本地文件是异步派发的，稍等落盘后再刷新空间，避免读到删前快照 */
+  const scheduleDiskRefresh = useCallback(() => {
+    window.setTimeout(refreshDiskUsage, 400);
+  }, [refreshDiskUsage]);
+
   const clearProgressKey = (repo: string, file: string) => {
     const key = repo + "::" + file;
     setModelProgress((previous) => {
@@ -129,20 +141,58 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
     }
   };
 
-  /** 下载完成：仅把主模型登记为本地资产（mmproj 图识模型仅保存文件供预设挂载，不自动入库），badge 打上「刚刚下载」 */
+  /** 扫描主模型同目录，把已下载的 mmproj / 草稿挂到预设上（仅补空字段） */
+  const mountSiblingAux = async (mainPath: string, profiles: Profile[]): Promise<Profile[]> => {
+    if (!mainPath.toLowerCase().endsWith(".gguf")) return profiles;
+    const siblings = await findAuxSiblings(mainPath).catch(() => [] as string[]);
+    if (!siblings.length) return profiles;
+    let next = profiles;
+    for (const kind of ["mmproj", "draft"] as const) {
+      const matched = matchAuxSibling(mainPath, siblings, kind);
+      if (matched) next = next.map((profile) => applyAuxMountToProfile(profile, matched, kind));
+    }
+    return next;
+  };
+
+  /** 附属文件后下载时，回填同目录已入库主模型的预设（返回是否改动） */
+  const backfillAuxMount = async (auxPath: string, kind: "mmproj" | "draft"): Promise<boolean> => {
+    const currentConfig = configRef.current;
+    const parentOf = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"))).toLowerCase();
+    let changed = false;
+    const updatedModels = currentConfig.models.map((model) => {
+      if (!model.path.toLowerCase().endsWith(".gguf") || parentOf(model.path) !== parentOf(auxPath)) return model;
+      if (!matchAuxSibling(model.path, [auxPath], kind)) return model;
+      const profiles = model.profiles.map((profile) => applyAuxMountToProfile(profile, auxPath, kind));
+      if (profiles.every((profile, i) => profile === model.profiles[i])) return model;
+      changed = true;
+      return { ...model, profiles };
+    });
+    if (changed) await persist({ ...currentConfig, models: updatedModels });
+    return changed;
+  };
+
+  /** 下载完成：仅把主模型登记为本地资产（mmproj 图识模型与草稿模型仅保存文件供预设挂载，不自动入库），badge 打上「刚刚下载」 */
   const importDownloadedModel = async (download: ActiveDownload, path: string, sizeBytes?: number) => {
     try {
       const fileBaseName = fileName(path);
       // 图识视觉模型（mmproj）是辅助模型，需通过启动参数 --mmproj 挂载在主模型预设下，不作为独立模型入库
       if (fileBaseName.toLowerCase().includes("mmproj")) {
         patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
-        setToast(t("toast.downloadDoneMmproj", { name: fileBaseName }));
+        const mounted = isMmprojAuxFile(fileBaseName) && await backfillAuxMount(path, "mmproj").catch(() => false);
+        setToast(t(mounted ? "toast.downloadDoneMmprojMounted" : "toast.downloadDoneMmproj", { name: fileBaseName }));
         return;
       }
       // 独立 N-gram / Engram 共享嵌入表（如 Qwen4-35B-A3B-ngram-BF16.gguf）不作为独立模型入库，供模型仓库手动关联为分卷
       if (isNgramAuxFile(fileBaseName)) {
         patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
         setToast(t("toast.downloadDoneNgram", { name: fileBaseName }));
+        return;
+      }
+      // 独立投机解码草稿权重（dflash-* / mtp-* 等）不作为独立模型入库，文件保留供主模型预设挂载草稿
+      if (isDraftAuxFile(fileBaseName)) {
+        patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
+        const mounted = await backfillAuxMount(path, "draft").catch(() => false);
+        setToast(t(mounted ? "toast.downloadDoneDraftMounted" : "toast.downloadDoneDraft", { name: fileBaseName }));
         return;
       }
 
@@ -236,6 +286,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
               };
             }
           }
+          merged = { ...merged, profiles: await mountSiblingAux(merged.path, merged.profiles) };
           const updatedModels = currentConfig.models.map((m) => (m.id === existingSplitModel.id ? merged : m));
           patchByTaskId(download.taskId, { status: "done" as const, path, finishedAt: Date.now() });
           await persist(
@@ -304,6 +355,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
         : { ...(isNinfer ? DEFAULT_NINFER_PROFILES[0] : DEFAULT_PROFILES[0]), id: uid("profile") };
       const initialProfiles = auto?.profiles ?? [fallbackProfile];
       const defaultProfileId = auto?.defaultProfileId ?? initialProfiles[0].id;
+      const mountedProfiles = isGguf ? await mountSiblingAux(targetPath, initialProfiles) : initialProfiles;
       const model: ModelAsset = {
         id: uid("model"),
         name: targetName,
@@ -313,7 +365,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
         quantization: nameQuant || meta.quantization || t("model.unknownQuant"),
         parameters,
         metadataSource: meta.architecture || meta.quantization || meta.parameters ? (isBasalt ? "basalt" : isNinfer ? "ninfer" : isGguf ? "gguf" : "filename") : "filename",
-        profiles: initialProfiles,
+        profiles: mountedProfiles,
         defaultProfileId,
         accent: ACCENTS[currentConfig.models.length % ACCENTS.length],
         splitInfo: splitGroup
@@ -363,7 +415,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
         : hfDownload(entry.repo, entry.file, entry.taskId);
       void run.then((result) => {
         appendLog(t("explore.downloaded") + ": " + result.path, "system");
-        void importDownloadedModel(entry, result.path, result.sizeBytes);
+        void importDownloadedModel(entry, result.path, result.sizeBytes).finally(scheduleDiskRefresh);
       }).catch((error) => {
         const isCancelled = cancelledTaskIdsRef.current.has(entry.taskId);
         cancelledTaskIdsRef.current.delete(entry.taskId);
@@ -486,9 +538,23 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
 
   // 读取模型存储目录与可用空间（配置加载完成后）
   useEffect(() => {
+    refreshDiskUsage();
+  }, [config.modelsDir, refreshDiskUsage]);
+
+  // 窗口重新获得焦点 / 标签页恢复可见时刷新磁盘空间：用户可能刚在资源管理器里删完文件切回来
+  useEffect(() => {
     if (!isTauri()) return;
-    void getModelsDir().then((usage) => setDiskUsage(usage)).catch(() => undefined);
-  }, [config.modelsDir]);
+    const onFocus = () => refreshDiskUsage();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") refreshDiskUsage();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [refreshDiskUsage]);
 
   /** 社区探索：点击下载 → 登记任务（task 池，附唯一 taskId）+ 提示，进度由后端事件推送 */
   const handleModelDownload = (repo: string, file: string, sizeBytes: number, source?: CommunitySource) => {
@@ -522,6 +588,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
     ));
 
     if (withDelete) removeTaskFiles(targetTask);
+    if (withDelete) scheduleDiskRefresh();
     clearProgressKey(targetTask.repo, targetTask.file);
     setToast(t("toast.downloadCancelled"));
   };
@@ -584,13 +651,14 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
       if (nextModels.length !== config.models.length) {
         await persist({ ...config, models: nextModels });
       }
-      void getModelsDir().then(setDiskUsage).catch(() => undefined);
+      scheduleDiskRefresh();
       setToast(t("toast.tasksAndFilesDeleted", { count: targets.length }));
     } else {
       for (const task of targets) {
         if (task.status === "done" && task.path) continue; // 已同步进模型仓库，不删库内文件
         removeTaskFiles(task);
       }
+      scheduleDiskRefresh();
       setToast(t("toast.tasksDeleted", { count: targets.length }));
     }
   };
@@ -609,7 +677,7 @@ export function useDownloads({ config, configRef, configReady, persist, setToast
   const handleReveal = async (path: string) => { await revealInFolder(path); };
 
   return {
-    downloads, modelProgress, diskUsage, justImportedIds,
+    downloads, modelProgress, diskUsage, justImportedIds, refreshDiskUsage,
     handleModelDownload, handlePauseTask, handleResumeTasks, handlePauseTasks,
     handleClearDone, handleCancelTask, handleDeleteTask, deleteTasksImpl,
     handleRetry, handleReveal,
