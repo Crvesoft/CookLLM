@@ -2,6 +2,7 @@ import { memo } from "react";
 import type { UpdateCheckResult } from "../tauri";
 import type { AppConfig, AppUpdatePhase, LlamaEngine, LlamaLogPayload } from "../types";
 import AboutCard from "./settings/AboutCard";
+import DynamicLoadCard from "./settings/DynamicLoadCard";
 import EngineCard from "./settings/EngineCard";
 import HfTokenCard from "./settings/HfTokenCard";
 import NetworkCard from "./settings/NetworkCard";
@@ -41,6 +42,7 @@ const SettingsPage = memo(
           <PerformanceCard config={config} onPersist={onPersist} />
           <ShortcutsCard config={config} onPersist={onPersist} />
           <NetworkCard config={config} onPersist={onPersist} />
+          <DynamicLoadCard config={config} onPersist={onPersist} />
           <HfTokenCard config={config} onPersist={onPersist} />
           <AboutCard config={config} appUpdate={appUpdate} updatePhase={updatePhase} updatePercent={updatePercent} scheduledOnExit={scheduledOnExit} checkingUpdate={checkingUpdate} onCheckUpdate={onCheckUpdate} onOpenUpdateDialog={onOpenUpdateDialog} onPersist={onPersist} onLog={onLog} />
         </section>

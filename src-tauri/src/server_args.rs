@@ -34,7 +34,7 @@ pub(crate) struct ServerLaunchPlan {
 
 /// 解析引擎实际生效的 API Key：extra_args 中的 --api-key 优先，其次取预设密钥。
 /// 代理需要与命令行完全一致的密钥，否则补上的鉴权头会被引擎拒绝。
-fn resolve_api_key(extra_args: &str, profile_key: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_api_key(extra_args: &str, profile_key: Option<&str>) -> Option<String> {
     let tokens = shlex::split(extra_args).unwrap_or_default();
     let mut iter = tokens.iter();
     while let Some(token) = iter.next() {

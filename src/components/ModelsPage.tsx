@@ -329,6 +329,12 @@ const ModelsPage = memo(function ModelsPage(props: Props) {
         port={props.status.running && props.status.modelId === lanModalTarget.model.id ? (props.status.port || lanModalTarget.profile?.port || 9931) : (lanModalTarget.profile?.port || 9931)}
         isRunning={props.status.running && props.status.modelId === lanModalTarget.model.id}
         onToast={props.onToast}
+        dynamicLoad={{
+          enabled: props.config.dynamicLoadEnabled === true,
+          port: props.config.dynamicLoadPort || 9930,
+          host: props.config.dynamicLoadHost,
+          apiKey: props.config.dynamicLoadApiKey,
+        }}
       />
     )}
   </>;

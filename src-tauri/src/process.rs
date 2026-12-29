@@ -20,12 +20,14 @@ use crate::{
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServerStatus {
-    running: bool,
-    pid: Option<u32>,
+    pub(crate) running: bool,
+    /// 引擎 HTTP 接口已确认可服务（由启动探测线程在首次就绪时置位）；`running` 仅表示进程存活。
+    pub(crate) ready: bool,
+    pub(crate) pid: Option<u32>,
     pub(crate) port: Option<u16>,
     pub(crate) model_id: Option<String>,
     model_name: Option<String>,
-    profile_id: Option<String>,
+    pub(crate) profile_id: Option<String>,
     profile_name: Option<String>,
     started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +100,7 @@ enum ProbeVerdict {
 /// llama.cpp 系服务在模型/CUDA graph 加载完成前对 /health 返回 503，只有真正可服务时才回 200。
 /// 未实现 /health 的引擎（NInfer）回退到 OpenAI 兼容的 /v1/models。
 /// 仅靠 TCP 可连接无法判断就绪（端口在权重加载前就已监听），必须走 HTTP 语义。
-fn http_probe_ready(port: u16, api_key: Option<&str>) -> bool {
+pub(crate) fn http_probe_ready(port: u16, api_key: Option<&str>) -> bool {
     use std::{
         io::{Read, Write},
         net::{SocketAddr, TcpStream},
@@ -1406,6 +1408,7 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
     let probe_api_key = plan.api_key.clone();
     let status = ServerStatus {
         running: true,
+        ready: false,
         pid: Some(pid),
         port: Some(plan.port),
         model_id: Some(plan.model_id),
@@ -1526,6 +1529,16 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
                     if TRAY_PULSE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == probe_gen {
                         if let TrayServerState::Starting { ref model_name, port } = get_tray_state() {
                             if model_name == &probe_model_name && port == probe_port {
+                                // 先标记就绪再切托盘状态，保证动态换载路由看到 Running 时 ready 已写入
+                                if let Some(state) = app_probe.try_state::<ProcessState>() {
+                                    if let Ok(mut guard) = state.0.lock() {
+                                        if let Some(managed) = guard.as_mut() {
+                                            if managed.status.pid == Some(probe_pid) {
+                                                managed.status.ready = true;
+                                            }
+                                        }
+                                    }
+                                }
                                 set_tray_state(TrayServerState::Running {
                                     model_name: probe_model_name.clone(),
                                     port: probe_port,

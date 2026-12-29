@@ -374,6 +374,11 @@ fn default_reasoning() -> String { "auto".into() }
 fn default_load_mode() -> String { "mmap".into() }
 fn default_spec_draft_n_max() -> u32 { 3 }
 
+fn default_dynamic_load_port() -> u16 { 9930 }
+fn default_dynamic_load_host() -> String { "127.0.0.1".into() }
+fn default_dynamic_load_mode() -> String { "wait".into() }
+fn default_dynamic_load_list_presets() -> bool { true }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppConfig {
@@ -486,6 +491,24 @@ pub(crate) struct AppConfig {
     /// NInfer 转换历史记录
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) ninfer_convert_history: Vec<NinferConvertHistoryItem>,
+    /// 动态换载：按 API 请求中的 model 自动切换模型与引擎（默认关闭，独立端口）。
+    #[serde(default)]
+    pub(crate) dynamic_load_enabled: bool,
+    /// 动态换载常驻监听端口（默认 9930，预设端口保持不变）。
+    #[serde(default = "default_dynamic_load_port")]
+    pub(crate) dynamic_load_port: u16,
+    /// 动态换载监听地址：127.0.0.1（默认）或 0.0.0.0（局域网）。
+    #[serde(default = "default_dynamic_load_host")]
+    pub(crate) dynamic_load_host: String,
+    /// 动态换载切换策略：wait（等待新引擎就绪后转发）或 reject（立即返回 503）。
+    #[serde(default = "default_dynamic_load_mode")]
+    pub(crate) dynamic_load_mode: String,
+    /// 动态换载统一 API Key（可选；留空则路由不要求客户端鉴权，转发时使用目标引擎自身密钥）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dynamic_load_api_key: Option<String>,
+    /// 动态换载：`/v1/models` 是否列出各预设别名（`模型@预设名`）；关闭后仅返回默认别名。
+    #[serde(default = "default_dynamic_load_list_presets")]
+    pub(crate) dynamic_load_list_presets: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -725,6 +748,12 @@ impl Default for AppConfig {
             sidebar_nav_order: None,
             sidebar_hidden_pages: None,
             ninfer_convert_history: Vec::new(),
+            dynamic_load_enabled: false,
+            dynamic_load_port: default_dynamic_load_port(),
+            dynamic_load_host: default_dynamic_load_host(),
+            dynamic_load_mode: default_dynamic_load_mode(),
+            dynamic_load_api_key: None,
+            dynamic_load_list_presets: default_dynamic_load_list_presets(),
         }
     }
 }
@@ -810,6 +839,8 @@ fn save_config_internal(app: &AppHandle, config: &AppConfig, sync_shortcuts: boo
     if sync_shortcuts {
         sync_global_shortcuts(app, config);
     }
+    // 动态换载路由随配置即时生效（开关、端口、密钥变更无需重启应用）
+    crate::api_router::sync_router(app);
     Ok(())
 }
 
@@ -828,13 +859,14 @@ pub(crate) struct ConfigBackupEnvelope {
     config: AppConfig,
 }
 
-/// 导出当前配置。去掉 Hugging Face Token 及绑定用户名、预设 API Key，避免令牌与隐私信息外泄。
+/// 导出当前配置。去掉 Hugging Face Token 及绑定用户名、预设 API Key、动态换载密钥，避免令牌与隐私信息外泄。
 #[tauri::command]
 pub(crate) async fn export_config_backup(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut config = read_config(&app)?;
         config.hf_token = None;
         config.hf_token_user = None;
+        config.dynamic_load_api_key = None;
         for model in &mut config.models {
             for profile in &mut model.profiles {
                 profile.api_key = None;
@@ -1838,6 +1870,12 @@ mod tests {
             sidebar_nav_order: None,
             sidebar_hidden_pages: None,
             ninfer_convert_history: Vec::new(),
+            dynamic_load_enabled: false,
+            dynamic_load_port: default_dynamic_load_port(),
+            dynamic_load_host: default_dynamic_load_host(),
+            dynamic_load_mode: default_dynamic_load_mode(),
+            dynamic_load_api_key: None,
+            dynamic_load_list_presets: default_dynamic_load_list_presets(),
         }
     }
 

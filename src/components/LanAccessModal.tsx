@@ -13,6 +13,13 @@ interface LanAccessModalProps {
   port: number;
   isRunning: boolean;
   onToast?: (msg: string) => void;
+  /** 动态换载配置：启用时在弹窗中提供「动态换载路由 / 直连当前引擎」切换 */
+  dynamicLoad?: {
+    enabled: boolean;
+    port: number;
+    host?: string;
+    apiKey?: string;
+  };
 }
 
 export default function LanAccessModal({
@@ -23,6 +30,7 @@ export default function LanAccessModal({
   port,
   isRunning,
   onToast,
+  dynamicLoad,
 }: LanAccessModalProps) {
   const { t } = useI18n();
   const [localIp, setLocalIp] = useState<string>("127.0.0.1");
@@ -30,6 +38,9 @@ export default function LanAccessModal({
   const [showApiKey, setShowApiKey] = useState(false);
   const [activeTab, setActiveTab] = useState<"curl" | "python">("curl");
   const [endpointMode, setEndpointMode] = useState<"local" | "lan">("local");
+  const [accessMode, setAccessMode] = useState<"router" | "direct">("direct");
+  /** 路由模式下选中的预设；null 表示不指定（走模型默认预设，模型名不带 @预设） */
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
 
   const host = profile?.host?.trim() || "0.0.0.0";
   // 除回环地址外都视为已开启局域网共享；0.0.0.0 / :: 表示监听全部网卡
@@ -47,7 +58,14 @@ export default function LanAccessModal({
   useEffect(() => {
     if (!isOpen) return;
     setEndpointMode(isLanEnabled ? "lan" : "local");
-  }, [isOpen, isLanEnabled]);
+    setAccessMode(dynamicLoad?.enabled ? "router" : "direct");
+  }, [isOpen, isLanEnabled, dynamicLoad?.enabled]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    // 每次打开默认不带预设名（走默认预设）
+    setSelectedPresetId(null);
+  }, [isOpen, model?.id]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -61,13 +79,27 @@ export default function LanAccessModal({
   if (!isOpen || !model) return null;
 
   const currentPort = port || profile?.port || 9931;
-  const apiKey = profile?.apiKey?.trim();
+  const profileApiKey = profile?.apiKey?.trim();
   const modelName = modelTitle(model);
   const lanHost = isAllInterfaces || isLoopbackHost ? localIp : host;
 
   const localEndpoint = `http://${isLoopbackHost || isAllInterfaces ? "127.0.0.1" : host}:${currentPort}/v1`;
   const lanEndpoint = `http://${lanHost}:${currentPort}/v1`;
-  const activeEndpoint = endpointMode === "lan" && isLanEnabled ? lanEndpoint : localEndpoint;
+  const usingRouter = Boolean(dynamicLoad?.enabled) && accessMode === "router";
+  // 目标预设：默认不指定（路由用模型默认预设）；选定后模型名变成 别名@预设名
+  const presetList = model.profiles ?? [];
+  const defaultPreset = presetList.find((item) => item.id === model.defaultProfileId) ?? presetList[0] ?? null;
+  const activePreset = usingRouter && selectedPresetId
+    ? presetList.find((item) => item.id === selectedPresetId) ?? null
+    : null;
+  const requestModelName = activePreset ? `${modelName}@${activePreset.name}` : modelName;
+  const routerLanEnabled = dynamicLoad?.host === "0.0.0.0";
+  const routerHost = routerLanEnabled && endpointMode === "lan" ? localIp : "127.0.0.1";
+  const routerEndpoint = `http://${routerHost}:${dynamicLoad?.port || 9930}/v1`;
+  const activeEndpoint = usingRouter ? routerEndpoint : (endpointMode === "lan" && isLanEnabled ? lanEndpoint : localEndpoint);
+  const apiKey = usingRouter ? dynamicLoad?.apiKey?.trim() : profileApiKey;
+  const showAddressSection = !usingRouter || routerLanEnabled;
+  const lanStatusEnabled = usingRouter ? routerLanEnabled : isLanEnabled;
 
   const handleCopy = async (text: string, key: string, label: string) => {
     await copyTextToClipboard(text);
@@ -79,7 +111,7 @@ export default function LanAccessModal({
   const curlSnippet = `curl ${activeEndpoint}/chat/completions \\
   -H "Content-Type: application/json" \\${apiKey ? `\n  -H "Authorization: Bearer ${apiKey}" \\` : ""}
   -d '{
-    "model": "${modelName}",
+    "model": "${requestModelName}",
     "messages": [
       {"role": "user", "content": "Hello!"}
     ]
@@ -93,7 +125,7 @@ client = OpenAI(
 )
 
 response = client.chat.completions.create(
-    model="${modelName}",
+    model="${requestModelName}",
     messages=[{"role": "user", "content": "Hello!"}],
 )
 print(response.choices[0].message.content)`;
@@ -108,19 +140,98 @@ print(response.choices[0].message.content)`;
             </div>
             <div>
               <h2>{t("lan.modalTitle")}</h2>
-              <p>{modelName} · {isRunning ? t("statusRunning") : t("statusStopped")}</p>
+              <p>{modelName} · {usingRouter ? t("lan.modeRouter") : (isRunning ? t("statusRunning") : t("statusStopped"))}</p>
             </div>
           </div>
           <button className="ghost-icon" onClick={onClose} aria-label={t("close")}><X size={18} /></button>
         </header>
 
         <div className="lan-modal-body">
+          {dynamicLoad?.enabled && (
+            <section className="lan-endpoint-section">
+              <div className="lan-section-head">
+                <span className="lan-section-label">{t("st.dynamicLoadTitle")}</span>
+                <span className="apikey-status-pill">{t("lan.recommended")}</span>
+              </div>
+              <div className="lan-endpoint-options" role="group" aria-label={t("st.dynamicLoadTitle")}>
+                <button
+                  type="button"
+                  className={cn("lan-endpoint-option", usingRouter && "active")}
+                  aria-pressed={usingRouter}
+                  onClick={() => setAccessMode("router")}
+                >
+                  <Globe size={13} />
+                  <span>{t("lan.modeRouter")}</span>
+                  <code>:{dynamicLoad.port}</code>
+                </button>
+                <button
+                  type="button"
+                  className={cn("lan-endpoint-option", !usingRouter && "active")}
+                  aria-pressed={!usingRouter}
+                  onClick={() => setAccessMode("direct")}
+                >
+                  <Monitor size={13} />
+                  <span>{t("lan.modeDirect")}</span>
+                  <code>:{currentPort}</code>
+                </button>
+              </div>
+              <p className="lan-endpoint-hint"><Info size={12} />{usingRouter ? t("lan.routerHint") : t("lan.directHint")}</p>
+            </section>
+          )}
+
+          {/* 目标预设：路由模式下可选，默认不指定（走模型默认预设） */}
+          {usingRouter && presetList.length > 0 && (
+            <section className="lan-endpoint-section">
+              <div className="lan-section-head">
+                <span className="lan-section-label">{t("lan.presetSection")}</span>
+                {activePreset && (
+                  <span className="lan-pin-pill"><Check size={10} strokeWidth={2.8} />{t("lan.presetPinned")}</span>
+                )}
+              </div>
+              <div className="lan-preset-options" role="group" aria-label={t("lan.presetSection")}>
+                <button
+                  type="button"
+                  className={cn("lan-preset-chip", !activePreset && "active")}
+                  aria-pressed={!activePreset}
+                  onClick={() => setSelectedPresetId(null)}
+                >
+                  {!activePreset && <Check size={12} className="lan-preset-check" />}
+                  <span>{t("lan.presetAuto")}</span>
+                </button>
+                {presetList.map((preset) => {
+                  const isActive = activePreset?.id === preset.id;
+                  const isDefault = defaultPreset?.id === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={cn("lan-preset-chip", isActive && "active")}
+                      aria-pressed={isActive}
+                      title={isDefault ? `${preset.name} · ${t("lan.presetDefaultTag")}` : preset.name}
+                      onClick={() => setSelectedPresetId(preset.id)}
+                    >
+                      {isActive && <Check size={12} className="lan-preset-check" />}
+                      <span>{preset.name}</span>
+                      {isDefault && <span className="lan-preset-tag">{t("lan.presetDefaultTag")}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="lan-preset-hint">
+                <Info size={12} />
+                {activePreset
+                  ? t("lan.presetHintPinned", { model: requestModelName })
+                  : t("lan.presetHintAuto", { preset: defaultPreset?.name ?? "", model: modelName })}
+              </p>
+            </section>
+          )}
+
           {/* 接入地址：本机 / 局域网二选一，参数区只展示选中的地址 */}
-          <section className="lan-endpoint-section">
+          {showAddressSection && <section className="lan-endpoint-section">
             <div className="lan-section-head">
               <span className="lan-section-label">{t("lan.addressSection")}</span>
-              <span className={cn("apikey-status-pill", isLanEnabled ? "enabled" : "public")}>
-                {isLanEnabled ? t("lan.lanReady") : t("lan.localOnly")}
+              <span className={cn("apikey-status-pill", lanStatusEnabled ? "enabled" : "public")}>
+                {lanStatusEnabled ? t("lan.lanReady") : t("lan.localOnly")}
               </span>
             </div>
             <div className="lan-endpoint-options" role="group" aria-label={t("lan.addressSection")}>
@@ -138,19 +249,19 @@ print(response.choices[0].message.content)`;
                 type="button"
                 className={cn("lan-endpoint-option", endpointMode === "lan" && "active")}
                 aria-pressed={endpointMode === "lan"}
-                disabled={!isLanEnabled}
-                title={isLanEnabled ? undefined : t("lan.lanBlockedHint")}
+                disabled={!lanStatusEnabled}
+                title={lanStatusEnabled ? undefined : t("lan.lanBlockedHint")}
                 onClick={() => setEndpointMode("lan")}
               >
                 <Wifi size={13} />
                 <span>{t("lan.optLan")}</span>
-                <code>{isLanEnabled ? lanHost : "0.0.0.0"}</code>
+                <code>{lanStatusEnabled ? lanHost : "0.0.0.0"}</code>
               </button>
             </div>
-            {!isLanEnabled && (
+            {!lanStatusEnabled && (
               <p className="lan-endpoint-hint"><Info size={12} />{t("lan.lanBlockedHint")}</p>
             )}
-          </section>
+          </section>}
 
           {/* 接入参数：地址 / 密钥 / 模型各一行，只出现一次 */}
           <section className="lan-params-card">
@@ -195,12 +306,12 @@ print(response.choices[0].message.content)`;
               )}
             </div>
             <div className="lan-param-row">
-              <span className="lan-param-label">{t("lan.clientModelName")}</span>
-              <code className="lan-param-value" title={modelName}>{modelName}</code>
+              <span className="lan-param-label">{usingRouter ? t("lan.modelAny") : t("lan.clientModelName")}</span>
+              <code className="lan-param-value" title={requestModelName}>{requestModelName}</code>
               <button
                 type="button"
                 className="copy-btn"
-                onClick={() => handleCopy(modelName, "model", t("lan.clientModelName"))}
+                onClick={() => handleCopy(requestModelName, "model", usingRouter ? t("lan.modelAny") : t("lan.clientModelName"))}
                 title={t("copy")}
               >
                 {copiedKey === "model" ? <Check size={14} className="copied" /> : <Copy size={14} />}

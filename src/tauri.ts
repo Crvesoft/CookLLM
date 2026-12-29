@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { APP_REPO, APP_VERSION, DEFAULT_NINFER_CONVERTER_REPO, PROJECT_URL } from "./data";
 import { isNewerVersion } from "./utils";
-import type { AppConfig, ConvertTargetFormat, DiskUsage, EngineEnvInitMode, EngineEnvStatus, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, LlamaReleaseChannel, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, OfficialEngineInstallResult, OfficialEngineRelease, OfficialManagedEngineType, PerformanceStats, ProxyMode, ServerStatus } from "./types";
+import type { AppConfig, ConvertTargetFormat, DiskUsage, DynamicLoadStatus, EngineEnvInitMode, EngineEnvStatus, EngineType, HfDownloadResult, HfFile, HfModel, LlamaBackend, LlamaLogPayload, LlamaReleaseChannel, ModelDownloadProgress, ModelSplitInfo, NinferAuxConfigFetchResult, NinferConvertInspection, NinferConvertLogEvent, NinferConvertOptions, NinferConvertProgress, NinferConvertResult, NinferConverterDownloadProgress, NinferConverterRelease, NinferConverterStatus, OfficialEngineInstallResult, OfficialEngineRelease, OfficialManagedEngineType, PerformanceStats, ProxyMode, ServerStatus } from "./types";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -46,6 +46,12 @@ export async function stopServer(): Promise<ServerStatus> {
 
 export async function getServerStatus(): Promise<ServerStatus> {
   return invoke<ServerStatus>("get_server_status");
+}
+
+/** 动态换载常驻路由的实际运行状态（应用启动与配置保存后由后端同步） */
+export async function getDynamicLoadStatus(): Promise<DynamicLoadStatus> {
+  if (!isTauri()) return { enabled: false, port: 9930, host: "127.0.0.1", running: false };
+  return invoke<DynamicLoadStatus>("get_dynamic_load_status");
 }
 
 /** NInfer --request-log-jsonl 增量记录（server_start / request_start / request_done）；llama.cpp 或未运行返回空 */

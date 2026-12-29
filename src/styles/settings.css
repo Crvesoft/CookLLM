@@ -1783,3 +1783,254 @@
   color: #b4620a;
   background: #fdf1dd;
 }
+
+/* ===== 动态换载设置卡片 ===== */
+.dynamic-load-header {
+  padding: 14px 22px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.dynamic-load-icon {
+  color: #fb923c;
+  background: rgba(249, 115, 22, 0.12);
+}
+
+.dynamic-load-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dynamic-load-heading h3 {
+  margin: 0;
+}
+
+.dynamic-load-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: #7f8a9d;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dynamic-load-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.dl-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 22px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.dl-row:last-child {
+  border-bottom: 0;
+}
+
+.dl-row-label {
+  flex: none;
+  width: 82px;
+  font-size: 13px;
+  color: #94a3b8;
+}
+
+.dl-row-label-split {
+  width: 72px;
+  margin-left: 16px;
+}
+
+.dl-field {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.dl-field:focus-within {
+  border-color: #fb923c;
+  box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.14);
+}
+
+.dl-field.invalid {
+  border-color: #e06c75;
+}
+
+.dl-field.invalid:focus-within {
+  box-shadow: 0 0 0 3px rgba(224, 108, 117, 0.14);
+}
+
+.dl-field input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0 10px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #e4e4e7;
+  font: 12.5px var(--font-mono, monospace);
+}
+
+.dl-field input::placeholder {
+  color: #6b7488;
+}
+
+.dl-port-field {
+  flex: none;
+  width: 96px;
+}
+
+.dl-key-field {
+  flex: 1;
+  min-width: 0;
+  max-width: 320px;
+}
+
+.dl-key-btn {
+  flex: none;
+  width: 30px;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  background: transparent;
+  color: #8b96a9;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.dl-key-btn:hover {
+  color: #fb923c;
+}
+
+.dl-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.dl-seg button {
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #8b96a9;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.dl-seg button:hover:not(.on) {
+  color: #e4e4e7;
+}
+
+.dl-seg button.on {
+  background: rgba(249, 115, 22, 0.16);
+  color: #fb923c;
+}
+
+/* 动态换载：浅色主题 */
+[data-theme="light"] .dynamic-load-header,
+[data-theme="light"] .dl-row {
+  border-bottom-color: #f1f5f9;
+}
+
+[data-theme="light"] .dynamic-load-icon {
+  color: #ea580c;
+  background: #fff1e6;
+}
+
+[data-theme="light"] .dynamic-load-sub {
+  color: #94a3b8;
+}
+
+[data-theme="light"] .dl-row-label {
+  color: #64748b;
+}
+
+[data-theme="light"] .dl-field {
+  border-color: #e2e8f0;
+  background: #ffffff;
+}
+
+[data-theme="light"] .dl-field:focus-within {
+  border-color: #f97316;
+  box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.12);
+}
+
+[data-theme="light"] .dl-field.invalid {
+  border-color: #ef4444;
+}
+
+[data-theme="light"] .dl-field input {
+  color: #0f172a;
+}
+
+[data-theme="light"] .dl-field input::placeholder {
+  color: #a3aebf;
+}
+
+[data-theme="light"] .dl-key-btn {
+  border-left-color: #eef2f7;
+  color: #94a3b8;
+}
+
+[data-theme="light"] .dl-key-btn:hover {
+  color: #ea580c;
+}
+
+[data-theme="light"] .dl-seg {
+  border-color: #e2e8f0;
+  background: #eef2f7;
+}
+
+[data-theme="light"] .dl-seg button {
+  color: #64748b;
+}
+
+[data-theme="light"] .dl-seg button:hover:not(.on) {
+  color: #0f172a;
+}
+
+[data-theme="light"] .dl-seg button.on {
+  background: #ffffff;
+  color: #ea580c;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+
+@media (max-width: 760px) {
+  .dl-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .dl-row-label {
+    width: 64px;
+  }
+
+  .dl-row-label-split {
+    width: auto;
+    margin-left: 8px;
+  }
+}

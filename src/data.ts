@@ -745,6 +745,18 @@ export function migrateConfig(config: AppConfig): AppConfig {
     labEnabled: typeof config.labEnabled === "boolean" ? config.labEnabled : true,
     ninferConverterRepo: migratedConverterRepo,
     ninferConvertHistory: Array.isArray(config.ninferConvertHistory) ? config.ninferConvertHistory : undefined,
+    dynamicLoadEnabled: config.dynamicLoadEnabled === true,
+    dynamicLoadPort:
+      typeof config.dynamicLoadPort === "number" &&
+      Number.isInteger(config.dynamicLoadPort) &&
+      config.dynamicLoadPort > 0 &&
+      config.dynamicLoadPort <= 65535
+        ? config.dynamicLoadPort
+        : 9930,
+    dynamicLoadHost: config.dynamicLoadHost === "0.0.0.0" ? "0.0.0.0" : "127.0.0.1",
+    dynamicLoadMode: "wait",
+    dynamicLoadApiKey: config.dynamicLoadApiKey?.trim() || undefined,
+    dynamicLoadListPresets: config.dynamicLoadListPresets !== false,
   };
 }
 export const INITIAL_LOGS: LlamaLogPayload[] = [

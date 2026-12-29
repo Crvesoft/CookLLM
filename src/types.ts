@@ -345,6 +345,25 @@ export interface AppConfig {
   sidebarHiddenPages?: Page[];
   /** NInfer 模型转换历史记录（按时间倒序保留最近记录） */
   ninferConvertHistory?: NinferConvertHistoryItem[];
+  /** 动态换载：按 API 请求中的 model 自动切换模型与引擎（默认关闭，独立端口） */
+  dynamicLoadEnabled?: boolean;
+  /** 动态换载常驻监听端口（默认 9930，预设端口保持不变） */
+  dynamicLoadPort?: number;
+  /** 动态换载监听地址：127.0.0.1（默认）或 0.0.0.0（局域网） */
+  dynamicLoadHost?: "127.0.0.1" | "0.0.0.0";
+  /** 动态换载切换策略：wait（等待就绪后转发）/ reject（立即返回 503） */
+  dynamicLoadMode?: "wait" | "reject";
+  /** 动态换载统一 API Key（可选；留空则路由不要求客户端鉴权） */
+  dynamicLoadApiKey?: string;
+  /** 动态换载：模型列表是否列出各预设别名（模型@预设名），默认开启 */
+  dynamicLoadListPresets?: boolean;
+}
+
+export interface DynamicLoadStatus {
+  enabled: boolean;
+  port: number;
+  host: string;
+  running: boolean;
 }
 
 export type ShortcutActionKey = "toggleWindow" | "startServer" | "stopServer" | "switchEngine";

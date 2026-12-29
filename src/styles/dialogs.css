@@ -1628,6 +1628,125 @@ body.reordering .profile-card:hover {
   color: #b45309;
 }
 
+/* 目标预设选择（路由模式） */
+.lan-preset-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.lan-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 29px;
+  padding: 0 11px;
+  border: 1px solid #3a3a42;
+  border-radius: 8px;
+  background: #26262b;
+  color: #a7b0bf;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.lan-preset-chip:hover {
+  border-color: #4b4b55;
+  background: #2d2d33;
+  color: #eef2f8;
+}
+
+.lan-preset-chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.35);
+}
+
+.lan-preset-chip.active {
+  border-color: rgba(249, 115, 22, 0.6);
+  background: rgba(249, 115, 22, 0.13);
+  color: #fb923c;
+}
+
+.lan-preset-check {
+  flex: none;
+  color: inherit;
+}
+
+/* 默认预设标识：无底色小字，仅以细分隔线弱提示 */
+.lan-preset-tag {
+  flex: none;
+  margin-left: 1px;
+  padding-left: 6px;
+  border-left: 1px solid currentColor;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  opacity: 0.5;
+  white-space: nowrap;
+}
+
+.lan-pin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.14);
+  color: #fb923c;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.lan-preset-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #7f8a9d;
+}
+
+.lan-preset-hint svg {
+  flex: none;
+  margin-top: 3px;
+  opacity: 0.75;
+}
+
+[data-theme="light"] .lan-preset-chip {
+  border-color: #e2e8f0;
+  background: #ffffff;
+  color: #475569;
+}
+
+[data-theme="light"] .lan-preset-chip:hover {
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+[data-theme="light"] .lan-preset-chip.active {
+  border-color: #fdba74;
+  background: #fff7ed;
+  color: #c2410c;
+}
+
+[data-theme="light"] .lan-pin-pill {
+  background: #fff1e6;
+  color: #c2410c;
+}
+
+[data-theme="light"] .lan-preset-hint {
+  color: #64748b;
+}
+
 /* 接入参数表 */
 .lan-params-card {
   gap: 0;

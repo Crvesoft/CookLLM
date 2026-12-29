@@ -10,3 +10,5 @@ src-tauri/target/
 .tmp/
 .test-dist/
 mockups/
+
+.workbuddy/

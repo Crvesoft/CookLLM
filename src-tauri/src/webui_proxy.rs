@@ -169,7 +169,7 @@ fn bind_listener(preferred: Option<u16>) -> Option<TcpListener> {
 }
 
 /// 引擎监听地址 → 代理连接地址：通配地址回落到回环地址，其余按原地址连接。
-fn connect_host(engine_host: &str) -> &str {
+pub(crate) fn connect_host(engine_host: &str) -> &str {
     match engine_host.trim() {
         "" | "0.0.0.0" => "127.0.0.1",
         "::" | "[::]" => "::1",

@@ -14,6 +14,7 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
+mod api_router;
 mod app_update;
 mod config;
 mod convert_ninfer;
@@ -2866,10 +2867,27 @@ fn configure_main_window(app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// 动态换载路由入口地址：按监听范围给本机地址，监听全网卡时优先使用局域网地址。
+fn dynamic_router_endpoint(config: &AppConfig) -> String {
+    let port = if config.dynamic_load_port > 0 { config.dynamic_load_port } else { 9930 };
+    let host = if config.dynamic_load_host == "0.0.0.0" {
+        system::get_local_ip()
+            .primary_ip
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    } else {
+        "127.0.0.1".to_string()
+    };
+    format!("http://{}:{}/v1", host, port)
+}
+
 fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
 
     let config = read_config(app).ok();
+    let dynamic_load_enabled = config
+        .as_ref()
+        .map(|c| c.dynamic_load_enabled)
+        .unwrap_or(false);
     let models = config.as_ref().map(|c| c.models.as_slice()).unwrap_or_default();
 
     let get_format_tag = |name: &str| -> &'static str {
@@ -2911,8 +2929,13 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
             let stop_item = MenuItem::with_id(app, "stop_service", "⏹ 取消启动", true, None::<&str>)?;
             menu.append(&stop_item)?;
 
-            let copy_item = MenuItem::with_id(app, "copy_endpoint", "📋 复制 API 接口", true, None::<&str>)?;
+            let copy_item = MenuItem::with_id(app, "copy_endpoint", "📋 复制直连 API", true, None::<&str>)?;
             menu.append(&copy_item)?;
+
+            if dynamic_load_enabled {
+                let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制动态换载 API", true, None::<&str>)?;
+                menu.append(&copy_router)?;
+            }
 
             let sep_ctrl = PredefinedMenuItem::separator(app)?;
             menu.append(&sep_ctrl)?;
@@ -2932,8 +2955,13 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
             let webui_item = MenuItem::with_id(app, "open_webui", "🌐 打开会话界面 (WebUI)", true, None::<&str>)?;
             menu.append(&webui_item)?;
 
-            let copy_item = MenuItem::with_id(app, "copy_endpoint", "📋 复制 API 接口", true, None::<&str>)?;
+            let copy_item = MenuItem::with_id(app, "copy_endpoint", "📋 复制直连 API", true, None::<&str>)?;
             menu.append(&copy_item)?;
+
+            if dynamic_load_enabled {
+                let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制动态换载 API", true, None::<&str>)?;
+                menu.append(&copy_router)?;
+            }
 
             let sep_ctrl = PredefinedMenuItem::separator(app)?;
             menu.append(&sep_ctrl)?;
@@ -2949,6 +2977,19 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
         TrayServerState::Stopped => {
             // 未运行时不显示任何服务状态项，与刚打开软件时完全一致
         }
+    }
+
+    // 动态换载路由是常驻的：启用后即使模型未运行（启动中/运行中已在状态区提供），也保留复制入口
+    if dynamic_load_enabled
+        && !matches!(
+            tray_state,
+            TrayServerState::Starting { .. } | TrayServerState::Running { .. }
+        )
+    {
+        let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制动态换载 API", true, None::<&str>)?;
+        menu.append(&copy_router)?;
+        let sep_router = PredefinedMenuItem::separator(app)?;
+        menu.append(&sep_router)?;
     }
 
     // 3. 模型子菜单：处于启动中或运行中时传达“切换”语义
@@ -3090,6 +3131,21 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                 emit_log(app, "system", &format!("已复制 API 接口到剪贴板: {}", endpoint));
                 if let Some(tray) = app.tray_by_id("main-tray") {
                     let _ = tray.set_tooltip(Some(format!("已复制 API 接口: {}", endpoint)));
+                }
+            }
+        }
+        "copy_router_endpoint" => {
+            let config = read_config(app).ok();
+            let endpoint = match config.as_ref() {
+                Some(cfg) => dynamic_router_endpoint(cfg),
+                None => "http://127.0.0.1:9930/v1".to_string(),
+            };
+            if let Err(e) = set_system_clipboard(&endpoint) {
+                emit_log(app, "stderr", &format!("复制动态换载 API 失败: {}", e));
+            } else {
+                emit_log(app, "system", &format!("已复制动态换载 API 到剪贴板: {}", endpoint));
+                if let Some(tray) = app.tray_by_id("main-tray") {
+                    let _ = tray.set_tooltip(Some(format!("已复制动态换载 API: {}", endpoint)));
                 }
             }
         }
@@ -3506,6 +3562,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .manage(ProcessState::default())
+        .manage(api_router::RouterState::default())
         .manage(DownloadRegistry::default())
         .manage(app_update::PendingUpdateState::default())
         .manage(TimingState(Mutex::new(StartupTiming {
@@ -3517,7 +3574,7 @@ pub fn run() {
             react_mounted_ms: None,
             reported: false,
         })))
-        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, engine_updates::check_official_engine_update, engine_updates::install_or_update_official_engine, engine_updates::cancel_official_engine_update, engine_updates::inspect_engine_env, engine_updates::launch_engine_env_init, engine_updates::pick_official_engine_install_dir, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, app_update::schedule_app_update_on_exit, app_update::cancel_scheduled_app_update, process::read_ninfer_request_log, process::fetch_engine_metrics, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, find_aux_siblings, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::download_dflash2_drafter, convert_ninfer::cancel_dflash2_download, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files, config::link_split_shard, config::unlink_split_shard, config::prepare_ple_mount, config::find_split_shard_candidates])
+        .invoke_handler(tauri::generate_handler![downloads::hf_trending, downloads::hf_search, downloads::hf_list_files, downloads::hf_whoami, downloads::hf_avatar, downloads::hf_download, downloads::hf_download_url, downloads::hf_cancel_download, downloads::hf_pause_download, downloads::hf_clear_download, downloads::ms_trending, downloads::ms_search, downloads::ms_list_files, downloads::ms_avatar, downloads::ms_download, downloads::remove_local_file, downloads::reveal_in_folder, downloads::get_models_dir, downloads::pick_models_dir, config::load_config, config::save_config, process::validate_model_ready, process::start_server, process::stop_server, process::retry_webui, process::get_server_status, process::check_orphan_server, process::kill_orphan_server, system::get_performance_stats, system::get_gpu_info, system::get_gpu_vram_status, system::hardware_info, system::detect_hardware, system::test_proxy_connection, system::get_system_proxy, system::get_local_ip, engines::get_llamacpp_status, engines::check_llamacpp_update, engines::download_llamacpp, engines::cancel_llamacpp_update, engine_updates::check_official_engine_update, engine_updates::install_or_update_official_engine, engine_updates::cancel_official_engine_update, engine_updates::inspect_engine_env, engine_updates::launch_engine_env_init, engine_updates::pick_official_engine_install_dir, app_update::check_app_update, app_update::download_app_update, app_update::cancel_app_update, app_update::install_app_update, app_update::schedule_app_update_on_exit, app_update::cancel_scheduled_app_update, process::read_ninfer_request_log, process::fetch_engine_metrics, pick_files, pick_folder, engines::pick_server_dir, engines::pick_server_file, expand_paths, inspect_gguf, find_split_group, find_aux_siblings, paths_exist, config::export_config_backup, config::pick_config_backup, pick_directory, open_url, open_config_dir, clipboard_write, set_window_theme, show_main_window, report_startup_timing, set_shortcuts_recording_mode, convert_ninfer::get_ninfer_converter_status, convert_ninfer::check_ninfer_converter_release, convert_ninfer::download_ninfer_converter, convert_ninfer::cancel_ninfer_converter_download, convert_ninfer::import_ninfer_converter_zip, convert_ninfer::pick_ninfer_converter_dir, convert_ninfer::remove_ninfer_converter, convert_ninfer::inspect_gguf_for_ninfer, convert_ninfer::fetch_hf_aux_configs, convert_ninfer::download_dflash2_drafter, convert_ninfer::cancel_dflash2_download, convert_ninfer::pick_ninfer_output_file, convert_ninfer::convert_gguf_to_ninfer, convert_ninfer::cancel_ninfer_convert, config::delete_registered_model_files, config::link_split_shard, config::unlink_split_shard, config::prepare_ple_mount, config::find_split_shard_candidates, api_router::get_dynamic_load_status])
         .setup(|app| {
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()
@@ -3529,6 +3586,7 @@ pub fn run() {
             if let Ok(config) = read_config(app.handle()) {
                 sync_global_shortcuts(app.handle(), &config);
             }
+            api_router::sync_router(app.handle());
             Ok(())
         });
 
@@ -3576,6 +3634,9 @@ pub fn run() {
                         kill_managed_child(&mut managed);
                     }
                 };
+                if let Ok(mut guard) = app_handle.state::<api_router::RouterState>().0.lock() {
+                    drop(guard.take());
+                }
                 // 若用户选择了「退出时自动更新」，仅在真正的 Exit 阶段静默拉起更新程序（take() 保证至多执行一次）
                 if matches!(event, tauri::RunEvent::Exit) {
                     app_update::run_pending_update_on_exit(app_handle);
