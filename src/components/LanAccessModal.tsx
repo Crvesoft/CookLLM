@@ -13,7 +13,7 @@ interface LanAccessModalProps {
   port: number;
   isRunning: boolean;
   onToast?: (msg: string) => void;
-  /** 动态换载配置：启用时在弹窗中提供「动态换载路由 / 直连当前引擎」切换 */
+  /** 热切换路由配置：启用时在弹窗中提供「热切换路由 / 直连当前引擎」切换 */
   dynamicLoad?: {
     enabled: boolean;
     port: number;

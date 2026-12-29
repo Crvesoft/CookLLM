@@ -2867,7 +2867,7 @@ fn configure_main_window(app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 动态换载路由入口地址：按监听范围给本机地址，监听全网卡时优先使用局域网地址。
+/// 热切换路由入口地址：按监听范围给本机地址，监听全网卡时优先使用局域网地址。
 fn dynamic_router_endpoint(config: &AppConfig) -> String {
     let port = if config.dynamic_load_port > 0 { config.dynamic_load_port } else { 9930 };
     let host = if config.dynamic_load_host == "0.0.0.0" {
@@ -2933,7 +2933,7 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
             menu.append(&copy_item)?;
 
             if dynamic_load_enabled {
-                let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制动态换载 API", true, None::<&str>)?;
+                let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制热切换 API", true, None::<&str>)?;
                 menu.append(&copy_router)?;
             }
 
@@ -2959,7 +2959,7 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
             menu.append(&copy_item)?;
 
             if dynamic_load_enabled {
-                let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制动态换载 API", true, None::<&str>)?;
+                let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制热切换 API", true, None::<&str>)?;
                 menu.append(&copy_router)?;
             }
 
@@ -2979,14 +2979,14 @@ fn build_tray_menu(app: &AppHandle, tray_state: &TrayServerState) -> tauri::Resu
         }
     }
 
-    // 动态换载路由是常驻的：启用后即使模型未运行（启动中/运行中已在状态区提供），也保留复制入口
+    // 热切换路由是常驻的：启用后即使模型未运行（启动中/运行中已在状态区提供），也保留复制入口
     if dynamic_load_enabled
         && !matches!(
             tray_state,
             TrayServerState::Starting { .. } | TrayServerState::Running { .. }
         )
     {
-        let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制动态换载 API", true, None::<&str>)?;
+        let copy_router = MenuItem::with_id(app, "copy_router_endpoint", "📋 复制热切换 API", true, None::<&str>)?;
         menu.append(&copy_router)?;
         let sep_router = PredefinedMenuItem::separator(app)?;
         menu.append(&sep_router)?;
@@ -3141,11 +3141,11 @@ fn handle_tray_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                 None => "http://127.0.0.1:9930/v1".to_string(),
             };
             if let Err(e) = set_system_clipboard(&endpoint) {
-                emit_log(app, "stderr", &format!("复制动态换载 API 失败: {}", e));
+                emit_log(app, "stderr", &format!("复制热切换 API 失败: {}", e));
             } else {
-                emit_log(app, "system", &format!("已复制动态换载 API 到剪贴板: {}", endpoint));
+                emit_log(app, "system", &format!("已复制热切换 API 到剪贴板: {}", endpoint));
                 if let Some(tray) = app.tray_by_id("main-tray") {
-                    let _ = tray.set_tooltip(Some(format!("已复制动态换载 API: {}", endpoint)));
+                    let _ = tray.set_tooltip(Some(format!("已复制热切换 API: {}", endpoint)));
                 }
             }
         }

@@ -1786,7 +1786,7 @@
 
 /* ===== 动态换载设置卡片 ===== */
 .dynamic-load-header {
-  padding: 14px 22px;
+  padding: 12px 22px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
 
@@ -1795,22 +1795,11 @@
   background: rgba(249, 115, 22, 0.12);
 }
 
-.dynamic-load-heading {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.dynamic-load-heading h3 {
+.dynamic-load-desc {
   margin: 0;
-}
-
-.dynamic-load-sub {
-  margin: 0;
+  padding: 9px 22px 0;
   font-size: 12px;
-  line-height: 1.35;
+  line-height: 1.45;
   color: #7f8a9d;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1826,8 +1815,8 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 48px;
-  padding: 10px 22px;
+  min-height: 44px;
+  padding: 8px 22px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
 }
 
@@ -1961,7 +1950,7 @@
   background: #fff1e6;
 }
 
-[data-theme="light"] .dynamic-load-sub {
+[data-theme="light"] .dynamic-load-desc {
   color: #94a3b8;
 }
 

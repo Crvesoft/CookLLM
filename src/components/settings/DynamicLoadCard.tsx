@@ -98,10 +98,7 @@ export default function DynamicLoadCard({ config, onPersist }: Props) {
     <div className="settings-card dynamic-load-card">
       <div className="settings-card-header dynamic-load-header">
         <div className="settings-card-icon dynamic-load-icon"><Route size={16} /></div>
-        <div className="dynamic-load-heading">
-          <h3>{t("st.dynamicLoadTitle")}</h3>
-          <p className="dynamic-load-sub">{t("st.dynamicLoadDesc")}</p>
-        </div>
+        <h3>{t("st.dynamicLoadTitle")}</h3>
         <div className="settings-card-header-actions">
           <button
             type="button"
@@ -116,6 +113,7 @@ export default function DynamicLoadCard({ config, onPersist }: Props) {
           </button>
         </div>
       </div>
+      <p className="dynamic-load-desc">{t("st.dynamicLoadDesc")}</p>
 
       <div className="dynamic-load-body">
         <div className="dl-row">

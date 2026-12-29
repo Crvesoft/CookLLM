@@ -53,6 +53,14 @@ export default function AboutCard({ config, appUpdate, updatePhase, updatePercen
       <div className="settings-card-header">
         <div className="settings-card-icon"><Github size={16} /></div>
         <h3>{t("st.aboutTitle")}</h3>
+        <div className="settings-card-header-actions">
+          <label className="auto-update-toggle" title={t("st.autoUpdate")}>
+            <span>{t("st.autoUpdate")}</span>
+            <button className={cn("switch", autoUpdateEnabled && "on")} role="switch" aria-checked={autoUpdateEnabled} aria-label={t("st.autoUpdate")} onClick={() => void onPersist({ ...config, autoUpdateEnabled: !autoUpdateEnabled }, t("toast.settingsSaved"))}>
+              <span className="switch-knob" />
+            </button>
+          </label>
+        </div>
       </div>
       <div className="settings-card-body">
         <p className="about-desc">{t("st.aboutDesc")}</p>
@@ -68,12 +76,6 @@ export default function AboutCard({ config, appUpdate, updatePhase, updatePercen
           <button className="repo-link" title={PROJECT_URL} onClick={() => void openExternal(PROJECT_URL)}><Github size={13} />{APP_REPO}</button>
           <button className="ghost-link" onClick={() => onLog("diagnostics: UI event bridge is working", "system")}><Activity size={12} />{t("sendTestLog")}</button>
           <div className="about-update-control">
-            <label className="auto-update-toggle">
-              <span>{t("st.autoUpdate")}</span>
-              <button className={cn("switch", autoUpdateEnabled && "on")} role="switch" aria-checked={autoUpdateEnabled} aria-label={t("st.autoUpdate")} onClick={() => void onPersist({ ...config, autoUpdateEnabled: !autoUpdateEnabled }, t("toast.settingsSaved"))}>
-                <span className="switch-knob" />
-              </button>
-            </label>
             {updatePhase === "ready" ? (
               <button className="primary-button compact settings-action-btn" onClick={onOpenUpdateDialog}>
                 {scheduledOnExit ? <Clock size={14} /> : <RotateCw size={14} />}

@@ -134,7 +134,7 @@ pub(crate) fn sync_router(app: &AppHandle) {
         Ok(config) => config,
         Err(error) => {
             trace_router(app, format!("sync: read_config failed: {error}"));
-            process::emit_log(app, "stderr", format!("动态换载：读取配置失败：{error}"));
+            process::emit_log(app, "stderr", format!("热切换路由：读取配置失败：{error}"));
             return;
         }
     };
@@ -162,7 +162,7 @@ pub(crate) fn sync_router(app: &AppHandle) {
     }
     if let Err(error) = validate_router_config(&config) {
         trace_router(app, format!("sync: validate failed: {error}"));
-        process::emit_log(app, "stderr", format!("动态换载未启动：{error}"));
+        process::emit_log(app, "stderr", format!("热切换路由未启动：{error}"));
         return;
     }
     let bind_addr = match (host.as_str(), port).to_socket_addrs() {
@@ -170,13 +170,13 @@ pub(crate) fn sync_router(app: &AppHandle) {
             Some(addr) => addr,
             None => {
                 trace_router(app, "sync: bind address invalid (no address)");
-                process::emit_log(app, "stderr", "动态换载未启动：监听地址无效");
+                process::emit_log(app, "stderr", "热切换路由未启动：监听地址无效");
                 return;
             }
         },
         Err(error) => {
             trace_router(app, format!("sync: bind address invalid: {error}"));
-            process::emit_log(app, "stderr", format!("动态换载未启动：监听地址无效：{error}"));
+            process::emit_log(app, "stderr", format!("热切换路由未启动：监听地址无效：{error}"));
             return;
         }
     };
@@ -195,7 +195,7 @@ pub(crate) fn sync_router(app: &AppHandle) {
                 process::emit_log(
                     app,
                     "stderr",
-                    format!("动态换载未启动：端口 {port} 绑定失败（{error}），请修改动态换载端口或检查端口占用"),
+                    format!("热切换路由未启动：端口 {port} 绑定失败（{error}），请修改热切换路由端口或检查端口占用"),
                 );
                 return;
             }
@@ -203,7 +203,7 @@ pub(crate) fn sync_router(app: &AppHandle) {
     };
     if let Err(error) = listener.set_nonblocking(true) {
         trace_router(app, format!("sync: set_nonblocking failed: {error}"));
-        process::emit_log(app, "stderr", format!("动态换载未启动：设置非阻塞监听失败：{error}"));
+        process::emit_log(app, "stderr", format!("热切换路由未启动：设置非阻塞监听失败：{error}"));
         return;
     }
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -216,13 +216,13 @@ pub(crate) fn sync_router(app: &AppHandle) {
         Ok(handle) => handle,
         Err(error) => {
             trace_router(app, format!("sync: spawn accept thread failed: {error}"));
-            process::emit_log(app, "stderr", format!("动态换载未启动：监听线程创建失败：{error}"));
+            process::emit_log(app, "stderr", format!("热切换路由未启动：监听线程创建失败：{error}"));
             return;
         }
     };
     *guard = Some(DynamicLoadRouter { shutdown, handle: Some(handle) });
     trace_router(app, format!("sync: router listening on {bind_addr}"));
-    process::emit_log(app, "system", format!("动态换载路由已就绪：http://{host}:{port}/v1"));
+    process::emit_log(app, "system", format!("热切换路由已就绪：http://{host}:{port}/v1"));
 }
 
 fn validate_router_config(config: &AppConfig) -> Result<(), String> {
@@ -576,7 +576,7 @@ fn perform_switch(
     }
     if let Some(status) = matching_status(state, route) {
         let target = target_for(route, &status)
-            .ok_or_else(|| EnsureError::Failed("动态换载：新引擎未返回监听端口".into()))?;
+            .ok_or_else(|| EnsureError::Failed("热切换路由：新引擎未返回监听端口".into()))?;
         if reject_immediately {
             return Ok(SwitchOutcome::Loading);
         }
@@ -598,7 +598,7 @@ fn perform_switch(
         .map_err(|error| EnsureError::Failed(format!("启动模型「{}」失败：{error}", route.alias)))?;
     let port = status
         .port
-        .ok_or_else(|| EnsureError::Failed("动态换载：新引擎未返回监听端口".into()))?;
+        .ok_or_else(|| EnsureError::Failed("热切换路由：新引擎未返回监听端口".into()))?;
     let target = Target {
         host: connect_host(&route.host).to_string(),
         port,
@@ -727,7 +727,7 @@ fn handle_client(mut client: TcpStream, app: &AppHandle, shutdown: &AtomicBool) 
             let _ = write_json(
                 &mut client,
                 401,
-                &error_response("动态换载 API Key 无效或缺失", "authentication_error"),
+                &error_response("热切换路由 API Key 无效或缺失", "authentication_error"),
             );
             return;
         }
@@ -756,7 +756,7 @@ fn handle_client(mut client: TcpStream, app: &AppHandle, shutdown: &AtomicBool) 
         let _ = write_json(
             &mut client,
             404,
-            &error_response("动态换载仅提供 /v1 兼容接口", "not_found_error"),
+            &error_response("热切换路由仅提供 /v1 兼容接口", "not_found_error"),
         );
         return;
     }
@@ -786,7 +786,7 @@ fn handle_client(mut client: TcpStream, app: &AppHandle, shutdown: &AtomicBool) 
             let _ = write_json(
                 &mut client,
                 400,
-                &error_response("请求体缺少 model 字段，动态换载无法选择模型", "invalid_request_error"),
+                &error_response("请求体缺少 model 字段，热切换路由无法选择模型", "invalid_request_error"),
             );
             return;
         }
@@ -817,7 +817,7 @@ fn handle_client(mut client: TcpStream, app: &AppHandle, shutdown: &AtomicBool) 
     process::emit_log(
         app,
         "system",
-        format!("动态换载：请求 model={requested_model} → {} / {}", route.alias, route.profile_id),
+        format!("热切换路由：请求 model={requested_model} → {} / {}", route.alias, route.profile_id),
     );
     trace_router(
         app,
