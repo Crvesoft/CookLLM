@@ -1281,6 +1281,28 @@ pub(crate) async fn kill_orphan_server(app: AppHandle, state: State<'_, ProcessS
 /// 不再长时间持有 ProcessState 锁，避免重启/停止期间状态轮询全部卡住。
 static PROCESS_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
+/// 手动停止冷却时长：期间热切换路由不会自动拉起引擎，避免客户端持续重试导致服务关不掉；
+/// 到期后自动恢复，用户重新手动启动服务时也会立即解除。
+pub(crate) const MANUAL_STOP_COOLDOWN_MS: u64 = 120_000;
+
+/// 最近一次用户主动停止/取消启动服务的时间戳（Unix 毫秒，0 表示未置位或已解除）。
+static MANUAL_STOP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 手动停止冷却期内的路由拒绝文案：既是内部错误标识，也是返回给客户端的提示。
+pub(crate) const MANUAL_STOP_ERROR: &str = "服务已在 CookLLM 中手动停止，热切换路由已暂停自动启动（2 分钟后恢复），也可在 CookLLM 中手动启动服务";
+
+/// 当前是否处于「手动停止」冷却期内。
+pub(crate) fn manual_stop_active() -> bool {
+    use std::sync::atomic::Ordering;
+    let stopped_at = MANUAL_STOP_AT.load(Ordering::SeqCst);
+    stopped_at != 0 && now_ms().saturating_sub(stopped_at) < MANUAL_STOP_COOLDOWN_MS
+}
+
+fn set_manual_stop(active: bool) {
+    use std::sync::atomic::Ordering;
+    MANUAL_STOP_AT.store(if active { now_ms() } else { 0 }, Ordering::SeqCst);
+}
+
 #[tauri::command]
 pub(crate) async fn validate_model_ready(
     app: AppHandle,
@@ -1313,14 +1335,29 @@ pub(crate) async fn start_server(app: AppHandle, model_id: String, profile_id: S
     .map_err(|error| format!("启动服务任务已中断：{error}"))?
 }
 
+/// 用户手动启动（主界面 / 托盘 / 快捷键）：解除「手动停止」闸门后正常启动。
 pub(crate) fn start_server_internal(app: &AppHandle, state: &ProcessState, model_id: &str, profile_id: &str) -> Result<ServerStatus, String> {
-    match start_server_core(app, state, model_id, profile_id) {
+    set_manual_stop(false);
+    start_server_impl(app, state, model_id, profile_id, true)
+}
+
+/// 热切换路由按请求自动启动：用户手动停止后的冷却期内拒绝拉起，避免把刚关掉的服务又带起来。
+pub(crate) fn start_server_auto(app: &AppHandle, state: &ProcessState, model_id: &str, profile_id: &str) -> Result<ServerStatus, String> {
+    start_server_impl(app, state, model_id, profile_id, false)
+}
+
+fn start_server_impl(app: &AppHandle, state: &ProcessState, model_id: &str, profile_id: &str, manual: bool) -> Result<ServerStatus, String> {
+    match start_server_core(app, state, model_id, profile_id, manual) {
         Ok(status) => {
             // 广播 starting：无论从主界面还是托盘启动，前端都立即进入启动过渡动画并同步状态
             emit_server_lifecycle(app, "starting", Some(status.clone()), None);
             Ok(status)
         }
         Err(err) => {
+            // 手动停止后路由被拒绝不是启动失败：不改写托盘状态、不向界面广播 failed
+            if err == MANUAL_STOP_ERROR {
+                return Err(err);
+            }
             let model_name = read_config(app).ok().and_then(|c| {
                 c.models.iter().find(|m| m.id == model_id).map(|m| {
                     m.display_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&m.name).to_string()
@@ -1338,11 +1375,15 @@ pub(crate) fn start_server_internal(app: &AppHandle, state: &ProcessState, model
     }
 }
 
-fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, profile_id: &str) -> Result<ServerStatus, String> {
+fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, profile_id: &str, manual: bool) -> Result<ServerStatus, String> {
     let plan = build_server_launch(app, model_id, profile_id)?;
 
     // 进程生命周期串行化：kill 旧进程的等待在专用锁内进行，ProcessState 锁只做短暂存取
     let lifecycle = PROCESS_LIFECYCLE_LOCK.lock().map_err(|_| "进程生命周期锁已损坏")?;
+    // 进锁后再检查一次手动停止：避免「路由检查通过 → 用户点停止 → 路由随后拿到锁又拉起引擎」的竞态
+    if !manual && manual_stop_active() {
+        return Err(MANUAL_STOP_ERROR.to_string());
+    }
     let previous = {
         let mut guard = state.0.lock().map_err(|_| "进程状态锁已损坏")?;
         let prev = guard.take();
@@ -1434,13 +1475,18 @@ fn start_server_core(app: &AppHandle, state: &ProcessState, model_id: &str, prof
             webui_ui,
         });
     }
-    drop(lifecycle);
-
+    // 托盘状态切换放进生命周期锁内：避免与并发的手动停止交错（停止流程总是后置停止状态并清理子进程）
     set_tray_state(TrayServerState::Starting {
         model_name: plan.model_name.clone(),
         port,
     });
     update_tray_status(app, None);
+    drop(lifecycle);
+
+    // 路由自动启动期间用户点了停止：不再启动探测线程，刚拉起的子进程交由停止流程清理
+    if !manual && manual_stop_active() {
+        return Err(MANUAL_STOP_ERROR.to_string());
+    }
 
     let app_probe = app.clone();
     let probe_model_name = plan.model_name.clone();
@@ -1611,6 +1657,11 @@ pub(crate) async fn stop_server(app: AppHandle) -> Result<ServerStatus, String> 
 }
 
 pub(crate) fn stop_server_internal(app: &AppHandle, state: &ProcessState) -> Result<ServerStatus, String> {
+    // 0. 先记录「用户手动停止」冷却：2 分钟内热切换路由不再自动拉起引擎，
+    //    并唤醒所有排队/等待就绪的路由请求让它们立刻以 503 退出
+    set_manual_stop(true);
+    crate::api_router::notify_service_stopped();
+
     let lifecycle = PROCESS_LIFECYCLE_LOCK.lock().map_err(|_| "进程生命周期锁已损坏")?;
 
     // 1. 立即重置托盘状态为 Stopped 并递增代数，使正在运行的呼吸灯与端口探测线程瞬间失效退出，
@@ -1903,6 +1954,34 @@ mod tests {
             win_proc_tree::ProcessLiveness::Dead,
             "descendant process should be terminated by kernel on job handle close"
         );
+    }
+}
+
+#[cfg(test)]
+mod manual_stop_tests {
+    use super::*;
+
+    #[test]
+    fn manual_stop_gate_blocks_auto_start_until_cleared() {
+        use std::sync::atomic::Ordering;
+
+        set_manual_stop(true);
+        assert!(manual_stop_active());
+        assert!(!MANUAL_STOP_ERROR.is_empty());
+
+        // 冷却期未到：仍阻止路由自动拉起
+        MANUAL_STOP_AT.store(now_ms().saturating_sub(MANUAL_STOP_COOLDOWN_MS - 1_000), Ordering::SeqCst);
+        assert!(manual_stop_active());
+
+        // 冷却期已到：自动恢复
+        MANUAL_STOP_AT.store(now_ms().saturating_sub(MANUAL_STOP_COOLDOWN_MS + 1), Ordering::SeqCst);
+        assert!(!manual_stop_active());
+
+        // 手动启动立即解除
+        set_manual_stop(true);
+        assert!(manual_stop_active());
+        set_manual_stop(false);
+        assert!(!manual_stop_active());
     }
 }
 

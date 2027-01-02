@@ -1,8 +1,9 @@
 //! 动态换载（Dynamic Load）常驻路由。
 //!
 //! 在独立端口提供 OpenAI 兼容入口：解析请求体中的 `model` 字段，映射到已配置的
-//! `(modelId, profileId)`，必要时复用 `process::start_server_internal` 关闭旧引擎进程树
+//! `(modelId, profileId)`，必要时复用 `process::start_server_auto` 关闭旧引擎进程树
 //! 并按目标预设启动新引擎（可跨引擎），等待引擎就绪后转发请求，响应（含 SSE）按字节透传。
+//! 用户在主界面手动停止服务后，路由只返回 503 拒绝，不再自动拉起引擎。
 //!
 //! 仅依赖标准库 + serde_json；不改动任何预设端口与启动参数。
 
@@ -429,7 +430,14 @@ enum EnsureError {
     Loading(String),
     /// 已加载的模型仍有在途请求，暂时不切换，客户端可稍后重试
     Busy(String),
+    /// 用户已在主界面手动停止服务：路由不得再自动拉起引擎，等待用户手动重新启动
+    Stopped,
     Failed(String),
+}
+
+/// 用户手动停止服务时由 `process::stop_server_internal` 调用：唤醒所有排队/等待中的切换请求立即检查闸门退出。
+pub(crate) fn notify_service_stopped() {
+    SWITCH_COND.notify_all();
 }
 
 /// 当前进程状态是否对应该路由（只看模型/预设，不看是否就绪）。
@@ -481,6 +489,10 @@ fn wait_until_ready(
 ) -> Result<Target, EnsureError> {
     let started = Instant::now();
     loop {
+        // 用户手动停止服务后立即放弃等待，不再把刚关掉的引擎重新带起来
+        if process::manual_stop_active() {
+            return Err(EnsureError::Stopped);
+        }
         match current_status(state) {
             Some(current)
                 if current.running
@@ -531,6 +543,7 @@ fn finish_ready(app: &AppHandle, ready: Result<Target, EnsureError>) -> Result<S
         Err(EnsureError::Failed(message)) => trace_router(app, format!("ensure: failed: {message}")),
         Err(EnsureError::Busy(message)) => trace_router(app, format!("ensure: busy: {message}")),
         Err(EnsureError::Loading(alias)) => trace_router(app, format!("ensure: loading {alias}")),
+        Err(EnsureError::Stopped) => trace_router(app, "ensure: aborted, service manually stopped"),
     }
     ready.map(SwitchOutcome::Ready)
 }
@@ -562,12 +575,22 @@ fn perform_switch(
     timeout: Duration,
     reject_immediately: bool,
 ) -> Result<SwitchOutcome, EnsureError> {
+    if process::manual_stop_active() {
+        return Err(EnsureError::Stopped);
+    }
     // 1. 等在途请求归零；超时返回明确错误而不是强行杀引擎
     if !wait_for_drain(DRAIN_TIMEOUT) {
+        if process::manual_stop_active() {
+            return Err(EnsureError::Stopped);
+        }
         return Err(EnsureError::Busy(format!(
             "当前有请求正在使用已加载的模型，暂时无法切换到「{}」，请稍后重试",
             route.alias
         )));
+    }
+    // 等待排空期间用户可能已点击停止服务：此时绝不继续拉起新引擎
+    if process::manual_stop_active() {
+        return Err(EnsureError::Stopped);
     }
 
     // 2. 等待期间目标可能已由界面或上一路请求启动：就绪则复用，加载中则只等不重启
@@ -594,8 +617,14 @@ fn perform_switch(
             ),
         );
     }
-    let status = process::start_server_internal(app, state, &route.model_id, &route.profile_id)
-        .map_err(|error| EnsureError::Failed(format!("启动模型「{}」失败：{error}", route.alias)))?;
+    let status = process::start_server_auto(app, state, &route.model_id, &route.profile_id)
+        .map_err(|error| {
+            if error == process::MANUAL_STOP_ERROR || process::manual_stop_active() {
+                EnsureError::Stopped
+            } else {
+                EnsureError::Failed(format!("启动模型「{}」失败：{error}", route.alias))
+            }
+        })?;
     let port = status
         .port
         .ok_or_else(|| EnsureError::Failed("热切换路由：新引擎未返回监听端口".into()))?;
@@ -633,7 +662,14 @@ fn ensure_target(
     // 判定与登记放在同一临界区，避免与正在进行的切换竞争
     {
         let mut guard = switch_state();
-        while guard.switching {
+        loop {
+            // 用户手动停止服务后，路由请求立即以 503 拒绝，不排队、不拉起引擎
+            if process::manual_stop_active() {
+                return Err(EnsureError::Stopped);
+            }
+            if !guard.switching {
+                break;
+            }
             // 「返回 503」模式下不排队：目标不是正在加载的那个时直接提示
             if reject_immediately && guard.loading_alias.as_deref() != Some(route.alias.as_str()) {
                 let loading = guard
@@ -841,6 +877,16 @@ fn handle_client(mut client: TcpStream, app: &AppHandle, shutdown: &AtomicBool) 
                 503,
                 &error_response(&message, "model_busy"),
                 "Retry-After: 5\r\n",
+            );
+            return;
+        }
+        Err(EnsureError::Stopped) => {
+            trace_router(app, format!("req: rejected, service manually stopped ({})", route.alias));
+            let _ = write_json_with_header(
+                &mut client,
+                503,
+                &error_response(process::MANUAL_STOP_ERROR, "service_stopped"),
+                "Retry-After: 30\r\n",
             );
             return;
         }
